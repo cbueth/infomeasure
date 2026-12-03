@@ -51,24 +51,3 @@ jobs:
           files: ./coverage.xml
           token: ${{ secrets.CODECOV_TOKEN }}
         if: matrix.mode == 'latest'
-
-  codspeed:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          show-progress: false
-
-      - uses: astral-sh/setup-uv@v5
-
-      - name: Install, sync
-        run: uv sync --extra test
-
-      - name: Run benchmarks
-        uses: CodSpeedHQ/action@v5
-        with:
-          mode: simulation
-          run: uv run pytest tests/benchmarks/ --codspeed
