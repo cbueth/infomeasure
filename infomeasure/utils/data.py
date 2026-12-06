@@ -152,7 +152,11 @@ class StatisticalTestResult:
     n_tests : int
         Number of tests performed (permutations or bootstrap samples).
     method : str
-        The statistical test method used ("permutation_test" or "bootstrap").
+        The statistical test method used (e.g., ``"permutation_test"``,
+        ``"bootstrap"``, ``"block_bootstrap"``, ``"block_permutation"``,
+        or ``"circular_shift"``).
+    block_len : int | None, optional
+        Block length used for block-based resampling methods, if applicable.
     """
 
     p_value: float
@@ -163,6 +167,7 @@ class StatisticalTestResult:
     null_std: float
     n_tests: int
     method: str
+    block_len: int | None = None
 
     def percentile(self, q, method="linear"):
         """Compute the q-th percentile of the test values.

@@ -17,9 +17,12 @@ Statistical tests in `infomeasure` help answer the critical question: *Is the ob
 - **Quantifying uncertainty**: Providing confidence intervals and effect sizes
 - **Comparing different estimation methods**: Evaluating the statistical properties of various estimators
 
-The package implements two primary statistical testing approaches:
-1. **Permutation tests** (default): Non-parametric tests that shuffle data embeddings to break up temporal patterns
+The package implements five statistical testing approaches:
+1. **Permutation tests** (default): Non-parametric tests that shuffle data embeddings to break up cross-variable dependencies
 2. **Bootstrap tests**: Resampling methods that generate null distributions through sampling with replacement
+3. **Block permutation tests** (`"block_permutation"`): Shuffle contiguous blocks of length `block_len` to preserve short-range source autocorrelation
+4. **Block bootstrap tests** (`"block_bootstrap"`): Resample contiguous blocks of length `block_len` with replacement
+5. **Circular shift tests** (`"circular_shift"`): Rotate the source series by a uniformly random offset, preserving circular autocorrelation
 
 ## Theoretical Background
 
@@ -51,6 +54,16 @@ Bootstrap tests generate the null distribution through resampling with replaceme
 
 The bootstrap procedure involves resampling data points with replacement to create bootstrap samples, calculating the information measure for each bootstrap sample, and building the null distribution from these bootstrap statistics. This method provides insight into estimator variability, is particularly useful for small sample sizes, and can be combined with bias correction techniques to improve the accuracy of statistical inference.
 
+### Block-Based Surrogates for Autocorrelated Series
+
+For autocorrelated time series, an independent shuffle destroys the serial structure of the source variable. Three block-based surrogate methods preserve source dynamics while breaking cross-variable coupling:
+
+- **Block permutation (`method="block_permutation"`, `block_len`)**: Splits the source into contiguous blocks of `block_len` samples (the last block may be shorter) and shuffles the block order. Within-block order and the marginal multiset are preserved exactly.
+- **Block bootstrap (`method="block_bootstrap"`, `block_len`)**: Draws contiguous non-wrapping blocks of `min(block_len, n)` samples with replacement until `n` samples are collected, then truncates to `n`.
+- **Circular shift (`method="circular_shift"`)**: Rotates the source by a uniformly random offset in `0..n`, preserving circular autocorrelation (note that offset `0`, the identity rotation, is included).
+
+`block_len` must be a positive integer (`>= 1`). Values `>= n` reduce to a single block (the identity order) for both `"block_permutation"` and `"block_bootstrap"`, matching the Rust `infomeasure-rs` crate. Unlike `infomeasure-rs`, where `block_len` is embedded in the `TestMethod` enum variant, the Python API keeps `method` as a string and accepts `block_len` as a separate parameter (or via `Config.set("statistical_test_block_len", ...)`).
+
 ## Statistical Test Results
 
 The {func}`~infomeasure.estimators.mixins.StatisticalTestingMixin.statistical_test` method returns a comprehensive {class}`~infomeasure.utils.data.StatisticalTestResult` object containing:
@@ -61,7 +74,7 @@ The result object provides essential statistical measures including the `p-value
 
 ### Additional Information
 
-The result also contains comprehensive metadata about the statistical test procedure. The `test_values` array holds all values from the resampling procedure, `n_tests` records the number of permutations or bootstrap samples performed, and `method` indicates the statistical test method used ("permutation_test" or "bootstrap").
+The result also contains comprehensive metadata about the statistical test procedure. The `test_values` array holds all values from the resampling procedure, `n_tests` records the number of permutations or bootstrap samples performed, `method` indicates the statistical test method used (e.g., `"permutation_test"`, `"bootstrap"`, `"block_bootstrap"`, `"block_permutation"`, or `"circular_shift"`), and `block_len` stores the block length when a block-based method is used.
 
 ### Advanced Analysis Methods
 
@@ -88,7 +101,10 @@ import infomeasure as im
 import numpy as np
 
 # Set default statistical test method
-im.Config.set("statistical_test_method", "permutation_test")  # or "bootstrap"
+im.Config.set("statistical_test_method", "permutation_test")  # or "bootstrap", "block_bootstrap", "block_permutation", "circular_shift"
+
+# Optionally set a default block length for block-based methods
+im.Config.set("statistical_test_block_len", 5)
 
 # Set default number of tests
 im.Config.set("statistical_test_n_tests", 1000)

@@ -79,5 +79,45 @@ class TestConfig:
     def test_reset(self):
         """Test the reset method of the Config class."""
         Config.set("base", 10)
+        Config.set("statistical_test_method", "block_bootstrap")
+        Config.set("statistical_test_block_len", 4)
         Config.reset()
         assert Config.get("base") == "e"
+        assert Config.get("statistical_test_method") == "permutation_test"
+        assert Config.get("statistical_test_block_len") is None
+
+    @pytest.mark.parametrize(
+        "method",
+        [
+            "permutation_test",
+            "bootstrap",
+            "block_bootstrap",
+            "block_permutation",
+            "circular_shift",
+        ],
+    )
+    def test_statistical_test_method_options(self, method):
+        """All statistical test methods are accepted by Config."""
+        try:
+            Config.set("statistical_test_method", method)
+            assert Config.get("statistical_test_method") == method
+        finally:
+            Config.reset()
+
+    def test_statistical_test_block_len_validation(self):
+        """statistical_test_block_len accepts >= 1 ints or None, and rejects invalid values."""
+        try:
+            Config.set("statistical_test_block_len", 5)
+            assert Config.get("statistical_test_block_len") == 5
+            Config.set("statistical_test_block_len", None)
+            assert Config.get("statistical_test_block_len") is None
+
+            for bad_val in (0, -3):
+                with pytest.raises(ValueError):
+                    Config.set("statistical_test_block_len", bad_val)
+
+            for bad_type in (True, False, 1.5, "4"):
+                with pytest.raises(TypeError):
+                    Config.set("statistical_test_block_len", bad_type)
+        finally:
+            Config.reset()
