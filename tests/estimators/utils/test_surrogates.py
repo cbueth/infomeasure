@@ -1,0 +1,58 @@
+"""Tests for the surrogate index helpers used by the statistical tests."""
+
+import numpy as np
+import pytest
+
+from infomeasure.estimators.utils.surrogates import (
+    block_bootstrap_indices,
+    validate_block_len,
+)
+
+
+@pytest.mark.parametrize(
+    "n, block_len", [(10, 3), (10, 5), (11, 4), (100, 7), (6, 1), (2, 1)]
+)
+def test_block_bootstrap_indices_shape_and_contiguity(n, block_len):
+    """Indices have length n, stay in range, and come in contiguous blocks."""
+    idx = block_bootstrap_indices(n, block_len, np.random.default_rng(0))
+    assert len(idx) == n
+    assert idx.min() >= 0
+    assert idx.max() <= n - 1
+    # Every full block (and the cut last block) is a run of consecutive indices.
+    for start in range(0, n, block_len):
+        block = idx[start : start + block_len]
+        assert np.all(np.diff(block) == 1)
+
+
+@pytest.mark.parametrize("n, block_len", [(5, 5), (5, 7), (1, 1), (1, 3)])
+def test_block_bootstrap_indices_identity_when_block_covers_series(n, block_len):
+    """A block at least as long as the series gives back the original order."""
+    idx = block_bootstrap_indices(n, block_len, np.random.default_rng(0))
+    np.testing.assert_array_equal(idx, np.arange(n))
+
+
+def test_block_bootstrap_indices_seeded_reproducible():
+    """The same seed gives the same indices."""
+    a = block_bootstrap_indices(50, 4, np.random.default_rng(42))
+    b = block_bootstrap_indices(50, 4, np.random.default_rng(42))
+    np.testing.assert_array_equal(a, b)
+
+
+def test_block_bootstrap_indices_resamples():
+    """With several blocks the result is not always the identity."""
+    rng = np.random.default_rng(1)
+    draws = [block_bootstrap_indices(30, 3, rng) for _ in range(20)]
+    assert any(not np.array_equal(d, np.arange(30)) for d in draws)
+
+
+@pytest.mark.parametrize("block_len", [1, 5, np.int64(3)])
+def test_validate_block_len_valid(block_len):
+    """Positive integers, including NumPy integers, are accepted."""
+    assert validate_block_len(block_len) == int(block_len)
+
+
+@pytest.mark.parametrize("block_len", [0, -1, 2.0, "3", None, True, False])
+def test_validate_block_len_invalid(block_len):
+    """Zero, negatives, floats, strings, None and booleans are rejected."""
+    with pytest.raises(ValueError):
+        validate_block_len(block_len)

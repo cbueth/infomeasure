@@ -18,6 +18,10 @@ from numpy.random import default_rng
 from infomeasure import Config
 from infomeasure.utils.config import logger
 from infomeasure.utils.data import StatisticalTestResult
+from infomeasure.estimators.utils.surrogates import (
+    block_bootstrap_indices,
+    validate_block_len,
+)
 
 
 class RandomGeneratorMixin:
@@ -84,15 +88,18 @@ class StatisticalTestingMixin(RandomGeneratorMixin):
             )
 
     def statistical_test(
-        self, n_tests: int = None, method: str = None
+        self, n_tests: int = None, method: str = None, block_len: int = None
     ) -> StatisticalTestResult:
         """Perform comprehensive statistical test including *p*-value, *t*-score,
         and confidence intervals.
 
-        Method can be "permutation_test" or "bootstrap".
+        Method can be "permutation_test", "bootstrap" or "block_bootstrap".
 
         - Permutation test: shuffle the data and calculate the measure.
         - Bootstrap: resample the data and calculate the measure.
+        - Block bootstrap: resample contiguous blocks of ``block_len`` samples
+          of the source with replacement, which keeps its short-range
+          autocorrelation. Use it for autocorrelated time series.
 
         Parameters
         ----------
@@ -102,8 +109,13 @@ class StatisticalTestingMixin(RandomGeneratorMixin):
             Default is the value set in the configuration.
         method : str, optional
             The method to calculate the statistical test.
-            Options are "permutation_test" or "bootstrap".
+            Options are "permutation_test", "bootstrap" or "block_bootstrap".
             Default is the value set in the configuration.
+        block_len : int, optional
+            Block length for ``method="block_bootstrap"``. Required for that
+            method and ignored otherwise. Must be a positive integer; values
+            greater than or equal to the number of samples give the original
+            order.
 
         Returns
         -------
@@ -119,7 +131,9 @@ class StatisticalTestingMixin(RandomGeneratorMixin):
         io.UnsupportedOperation
             If the statistical test is not supported for the estimator type.
         """
-        method, n_tests, test_values = self._statistical_test(method, n_tests)
+        method, n_tests, test_values = self._statistical_test(
+            method, n_tests, block_len
+        )
         # Make a test result
         return self._statistical_test_result(
             observed_value=self.global_val(),
@@ -128,7 +142,7 @@ class StatisticalTestingMixin(RandomGeneratorMixin):
             method=method,
         )
 
-    def _statistical_test(self, method, n_tests):
+    def _statistical_test(self, method, n_tests, block_len=None):
         # Set defaults
         if n_tests is None:
             n_tests = Config.get("statistical_test_n_tests")
@@ -145,6 +159,12 @@ class StatisticalTestingMixin(RandomGeneratorMixin):
                 "Number of tests must be a positive integer, "
                 f"not {n_tests} ({type(n_tests)})."
             )
+        if method == "block_bootstrap":
+            if block_len is None:
+                raise ValueError(
+                    "block_len is required for the block_bootstrap method."
+                )
+            block_len = validate_block_len(block_len)
         class_names = [cls.__name__ for cls in self.__class__.__mro__]
         if any(
             name in class_names
@@ -172,7 +192,7 @@ class StatisticalTestingMixin(RandomGeneratorMixin):
                 "Statistical test is not implemented for this estimator."
             )
         # Generate test values and calculate comprehensive result
-        test_values = test_method(n_tests, method)
+        test_values = test_method(n_tests, method, block_len)
         return method, n_tests, test_values
 
     @staticmethod
@@ -257,16 +277,19 @@ class StatisticalTestingMixin(RandomGeneratorMixin):
             res_permuted if isinstance(res_permuted, float) else np_mean(res_permuted)
         )
 
-    def _test_mi(self, n_tests: int, method: str) -> ndarray:
-        """Generate test values for mutual information using permutation test or
-        bootstrap.
+    def _test_mi(self, n_tests: int, method: str, block_len: int = None) -> ndarray:
+        """Generate test values for mutual information using permutation test,
+        bootstrap or block bootstrap.
 
         Parameters
         ----------
         n_tests : int
             The number of permutations or bootstrap samples.
         method : str
-            The method to use ("permutation_test" or "bootstrap").
+            The method to use ("permutation_test", "bootstrap" or
+            "block_bootstrap").
+        block_len : int, optional
+            Block length, used only by "block_bootstrap".
 
         Returns
         -------
@@ -290,6 +313,10 @@ class StatisticalTestingMixin(RandomGeneratorMixin):
             method_resample_src = lambda data_src: self.rng.choice(
                 data_src, size=data_src.shape[0], replace=True, axis=0
             )
+        elif method == "block_bootstrap":
+            method_resample_src = lambda data_src: data_src[
+                block_bootstrap_indices(data_src.shape[0], block_len, self.rng)
+            ]
         else:
             raise ValueError(f"Invalid statistical test method: {method}.")
 
@@ -303,16 +330,20 @@ class StatisticalTestingMixin(RandomGeneratorMixin):
         self.data = self.original_data
         return asarray(permuted_values)
 
-    def _test_te(self, n_tests: int, method: str) -> ndarray:
-        """Generate test values for transfer entropy using permutation test or
-        bootstrap.
+    def _test_te(self, n_tests: int, method: str, block_len: int = None) -> ndarray:
+        """Generate test values for transfer entropy using permutation test,
+        bootstrap or block bootstrap.
 
         Parameters
         ----------
         n_tests : int
             The number of permutations or bootstrap samples.
         method : str
-            The method to use ("permutation_test" or "bootstrap").
+            The method to use ("permutation_test", "bootstrap" or
+            "block_bootstrap").
+        block_len : int, optional
+            Block length, used only by "block_bootstrap". Blocks are counted in
+            rows of the embedded source history (one row per time step used).
 
         Returns
         -------
@@ -331,6 +362,11 @@ class StatisticalTestingMixin(RandomGeneratorMixin):
         elif method == "bootstrap":
             self.permute_src = False
             self.resample_src = self.rng
+        elif method == "block_bootstrap":
+            self.permute_src = False
+            self.resample_src = lambda n: block_bootstrap_indices(
+                n, block_len, self.rng
+            )
         else:
             raise ValueError(f"Invalid statistical test method: {method}.")
 
@@ -502,18 +538,27 @@ class EffectiveValueMixin(StatisticalTestingMixin):
         self.res_effective = None
         super().__init__(*args, **kwargs)
 
-    def effective_val(self, method: str = None):
+    def effective_val(self, method: str = None, block_len: int = None):
         """Return the effective value.
 
         Calculates the effective value if not already done,
         otherwise returns the stored value.
+
+        Parameters
+        ----------
+        method : str, optional
+            Resampling method, see :meth:`statistical_test`.
+        block_len : int, optional
+            Block length, required for ``method="block_bootstrap"``.
 
         Returns
         -------
         effective : float
             The effective value.
         """
-        _, _, test_values = self._statistical_test(n_tests=1, method=method)
+        _, _, test_values = self._statistical_test(
+            n_tests=1, method=method, block_len=block_len
+        )
         return self.global_val() - test_values[0]
 
 

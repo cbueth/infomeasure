@@ -62,7 +62,7 @@ Two statistical test methods are available:
 The choice depends on your data characteristics and sample size. You can set the default method globally:
 
 ```{code-cell}
-im.Config.set("statistical_test_method", "permutation_test")  # or "bootstrap"
+im.Config.set("statistical_test_method", "permutation_test")  # or "bootstrap", "block_bootstrap"
 im.Config.get("statistical_test_method")
 ```
 

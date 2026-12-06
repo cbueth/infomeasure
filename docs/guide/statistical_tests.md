@@ -51,6 +51,16 @@ Bootstrap tests generate the null distribution through resampling with replaceme
 
 The bootstrap procedure involves resampling data points with replacement to create bootstrap samples, calculating the information measure for each bootstrap sample, and building the null distribution from these bootstrap statistics. This method provides insight into estimator variability, is particularly useful for small sample sizes, and can be combined with bias correction techniques to improve the accuracy of statistical inference.
 
+### Block Bootstrap Tests
+
+For autocorrelated time series, a plain permutation or bootstrap destroys the temporal structure of the source, which makes the null hypothesis "no coupling, and the source loses its own dynamics" rather than "no coupling, but the source keeps its own dynamics". The block bootstrap (`method="block_bootstrap"`) instead resamples contiguous blocks of `block_len` source samples with replacement, concatenates them and cuts the result to the original length. Short-range autocorrelation within each block is kept.
+
+```python
+result = est.statistical_test(n_tests=200, method="block_bootstrap", block_len=10)
+```
+
+`block_len` is required for this method and must be a positive integer. A value of `1` behaves like the ordinary bootstrap, and values greater than or equal to the number of samples return the original order. Choose `block_len` from the autocorrelation time of the source. For transfer entropy, blocks are counted in rows of the embedded source history (one row per time step used). Only the source is resampled; this is a null distribution, not a joint bootstrap or confidence interval for the measure. The same method is available for {func}`~infomeasure.estimators.mixins.EffectiveValueMixin.effective_val` with `effective_val(method="block_bootstrap", block_len=...)`.
+
 ## Statistical Test Results
 
 The {func}`~infomeasure.estimators.mixins.StatisticalTestingMixin.statistical_test` method returns a comprehensive {class}`~infomeasure.utils.data.StatisticalTestResult` object containing:
@@ -61,7 +71,7 @@ The result object provides essential statistical measures including the `p-value
 
 ### Additional Information
 
-The result also contains comprehensive metadata about the statistical test procedure. The `test_values` array holds all values from the resampling procedure, `n_tests` records the number of permutations or bootstrap samples performed, and `method` indicates the statistical test method used ("permutation_test" or "bootstrap").
+The result also contains comprehensive metadata about the statistical test procedure. The `test_values` array holds all values from the resampling procedure, `n_tests` records the number of permutations or bootstrap samples performed, and `method` indicates the statistical test method used ("permutation_test", "bootstrap" or "block_bootstrap").
 
 ### Advanced Analysis Methods
 
@@ -88,7 +98,7 @@ import infomeasure as im
 import numpy as np
 
 # Set default statistical test method
-im.Config.set("statistical_test_method", "permutation_test")  # or "bootstrap"
+im.Config.set("statistical_test_method", "permutation_test")  # or "bootstrap", "block_bootstrap"
 
 # Set default number of tests
 im.Config.set("statistical_test_n_tests", 1000)
