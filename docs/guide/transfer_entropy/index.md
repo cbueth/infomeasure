@@ -71,6 +71,7 @@ $$
 
 Directly shuffling the entire source series might not be the valid approach as it destroys the source history vector $\mathbf{x}_n^{(k)}$ for $k > 1$.
 Instead, we shuffle the $\mathbf{x}_n^{(k)}$ vector itself, and compute the surrogate TE, subsequently the eTE {cite:p}`lizierJIDTInformationTheoreticToolkit2014`.
+For autocorrelated source series, `effective_val(method=..., block_len=...)` also supports `"block_permutation"`, `"block_bootstrap"`, and `"circular_shift"` surrogates that preserve short-range source dynamics while breaking cross-variable coupling.
 
 ```{tip}
 The package has an option to obtain eTE computation, see {ref}`Effective value`.
