@@ -488,3 +488,76 @@ def test_confidence_interval_comprehensive():
         assert isinstance(ci, np.ndarray)
         assert len(ci) == 2
         assert ci[0] <= ci[1]
+
+
+@pytest.mark.parametrize("block_len", [1, 5, 1000])
+def test_mi_statistical_test_block_bootstrap(mi_estimator, block_len):
+    """MI statistical test with block bootstrap runs for every MI estimator."""
+    rng = np.random.default_rng(42)
+    data_x = rng.normal(0, 1, 60)
+    data_y = data_x + rng.normal(0, 0.5, 60)
+    estimator, kwargs = mi_estimator
+    estimator = estimator(data_x, data_y, **kwargs)
+    result = estimator.statistical_test(
+        5, method="block_bootstrap", block_len=block_len
+    )
+    assert isinstance(result, StatisticalTestResult)
+    assert result.method == "block_bootstrap"
+    assert result.n_tests == 5
+    assert 0 <= result.p_value <= 1
+
+
+@pytest.mark.parametrize("block_len", [1, 4, 1000])
+def test_te_statistical_test_block_bootstrap(te_estimator, block_len):
+    """TE statistical test with block bootstrap runs for every TE estimator."""
+    rng = np.random.default_rng(789)
+    source = rng.integers(0, 2, 100)
+    dest = np.roll(source, 1)
+    estimator, kwargs = te_estimator
+    estimator = estimator(source, dest, **kwargs)
+    result = estimator.statistical_test(
+        5, method="block_bootstrap", block_len=block_len
+    )
+    assert isinstance(result, StatisticalTestResult)
+    assert result.method == "block_bootstrap"
+    assert result.n_tests == 5
+    assert 0 <= result.p_value <= 1
+
+
+def test_te_block_bootstrap_seeded_reproducible():
+    """Two estimators with the same seed give the same block bootstrap values."""
+    from infomeasure import estimator
+
+    rng = np.random.default_rng(3)
+    source = rng.integers(0, 3, 200)
+    dest = np.roll(source, 1)
+    values = [
+        estimator(source, dest, measure="te", approach="discrete", seed=7)
+        .statistical_test(10, method="block_bootstrap", block_len=4)
+        .test_values
+        for _ in range(2)
+    ]
+    np.testing.assert_array_equal(values[0], values[1])
+
+
+def test_effective_val_block_bootstrap():
+    """Effective TE accepts the block bootstrap method."""
+    from infomeasure import estimator
+
+    rng = np.random.default_rng(5)
+    source = rng.integers(0, 3, 200)
+    dest = np.roll(source, 1)
+    est = estimator(source, dest, measure="te", approach="discrete", seed=1)
+    assert np.isfinite(est.effective_val(method="block_bootstrap", block_len=5))
+
+
+@pytest.mark.parametrize("block_len", [None, 0, -3, 2.5, True])
+def test_block_bootstrap_invalid_block_len(block_len):
+    """A missing or invalid block length raises a ValueError."""
+    from infomeasure import estimator
+
+    rng = np.random.default_rng(0)
+    source = rng.integers(0, 2, 50)
+    est = estimator(source, np.roll(source, 1), measure="te", approach="discrete")
+    with pytest.raises(ValueError):
+        est.statistical_test(3, method="block_bootstrap", block_len=block_len)
