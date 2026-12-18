@@ -5,11 +5,15 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "infomeasure"
 authors = [
-    { name = "Carlson Büth", email = "code@cbueth.de" },
-    { name = "Kishor Achary" },
-    { name = "Massimilliano Zanin" },
+    { name = "Carlson Büth" },
+    { name = "Kishor Acharya" },
+    { name = "Massimiliano Zanin" },
+    { email = "code@cbueth.de" },
 ]
-maintainers = [{ name = "Carlson Büth", email = "code@cbueth.de" }]
+maintainers = [
+    { name = "Carlson Büth" },
+    { email = "code@cbueth.de" },
+]
 license = "AGPL-3.0-or-later"
 readme = "README.md"
 description = "Comprehensive collection of information measures."
