@@ -4,6 +4,9 @@ import numpy as np
 import pytest
 
 from infomeasure.estimators.mixins import StatisticalTestingMixin
+from infomeasure.estimators.mutual_information.discrete import DiscreteMIEstimator
+from infomeasure.estimators.transfer_entropy.discrete import DiscreteTEEstimator
+from infomeasure.utils import Config
 from infomeasure.utils.data import StatisticalTestResult
 
 
@@ -488,3 +491,164 @@ def test_confidence_interval_comprehensive():
         assert isinstance(ci, np.ndarray)
         assert len(ci) == 2
         assert ci[0] <= ci[1]
+
+
+@pytest.mark.parametrize(
+    "method,block_len",
+    [
+        ("block_bootstrap", 4),
+        ("block_permutation", 4),
+        ("circular_shift", None),
+    ],
+)
+def test_mi_and_te_block_surrogate_methods(method, block_len):
+    """Test block_bootstrap, block_permutation, and circular_shift on MI and TE."""
+    rng = np.random.default_rng(101)
+    n = 60
+    x = rng.integers(0, 3, size=n)
+    y = np.roll(x, 1)
+
+    mi_est = DiscreteMIEstimator(x, y, seed=7)
+    mi_res = mi_est.statistical_test(n_tests=10, method=method, block_len=block_len)
+    assert isinstance(mi_res, StatisticalTestResult)
+    assert mi_res.method == method
+    assert mi_res.n_tests == 10
+    assert mi_res.block_len == block_len
+    assert 0.0 <= mi_res.p_value <= 1.0
+
+    te_est = DiscreteTEEstimator(x, y, seed=7)
+    te_res = te_est.statistical_test(n_tests=10, method=method, block_len=block_len)
+    assert isinstance(te_res, StatisticalTestResult)
+    assert te_res.method == method
+    assert te_res.n_tests == 10
+    assert te_res.block_len == block_len
+    assert 0.0 <= te_res.p_value <= 1.0
+
+    ete = te_est.effective_val(method=method, block_len=block_len)
+    assert isinstance(ete, float)
+
+
+@pytest.mark.parametrize("method", ["block_bootstrap", "block_permutation"])
+@pytest.mark.parametrize("bad_block_len", [None, 0, -2, 1.5, True, "3"])
+def test_statistical_test_invalid_block_len_raises(method, bad_block_len):
+    """Invalid or missing block_len raises ValueError in statistical_test and effective_val."""
+    x = np.array([0, 1, 0, 1, 1, 0, 1, 0])
+    y = np.array([1, 0, 1, 0, 1, 1, 0, 1])
+    est = DiscreteTEEstimator(x, y, seed=1)
+
+    with pytest.raises(ValueError):
+        est.statistical_test(n_tests=5, method=method, block_len=bad_block_len)
+    with pytest.raises(ValueError):
+        est.effective_val(method=method, block_len=bad_block_len)
+
+
+@pytest.mark.parametrize("method", ["block_bootstrap", "block_permutation"])
+def test_short_series_block_len_ge_n_reduces_to_identity(method):
+    """For short series, block_len >= n yields the identity surrogate (zero null variance)."""
+    x = np.array([0, 1, 0, 1])
+    y = np.array([1, 0, 1, 0])
+
+    mi_est = DiscreteMIEstimator(x, y, seed=42)
+    mi_res = mi_est.statistical_test(n_tests=5, method=method, block_len=10)
+    assert np.allclose(mi_res.test_values, mi_est.global_val())
+    assert mi_res.p_value == 0.0
+    assert np.isnan(mi_res.t_score)
+
+    te_est = DiscreteTEEstimator(x, y, seed=42)
+    te_res = te_est.statistical_test(n_tests=5, method=method, block_len=10)
+    assert np.allclose(te_res.test_values, te_est.global_val())
+    assert te_est.effective_val(method=method, block_len=10) == pytest.approx(0.0)
+
+
+def test_statistical_test_uses_config_block_len():
+    """Config statistical_test_method and statistical_test_block_len drive defaults."""
+    x = np.array([0, 1, 1, 0, 1, 0, 0, 1, 1, 0])
+    y = np.array([1, 0, 1, 1, 0, 1, 0, 0, 1, 1])
+    est = DiscreteTEEstimator(x, y, seed=3)
+    try:
+        Config.set("statistical_test_method", "block_permutation")
+        Config.set("statistical_test_block_len", 3)
+        res = est.statistical_test(n_tests=4)
+        assert res.method == "block_permutation"
+        assert res.block_len == 3
+    finally:
+        Config.reset()
+
+
+@pytest.mark.parametrize(
+    "method,block_len",
+    [
+        ("block_bootstrap", 5),
+        ("block_permutation", 5),
+        ("circular_shift", None),
+    ],
+)
+def test_mi_and_te_block_based_methods(method, block_len):
+    """Block-based surrogates work end-to-end on MI and TE estimators and effective_val."""
+    import infomeasure as im
+    from infomeasure.utils import Config
+
+    rng = np.random.default_rng(42)
+    x = rng.integers(0, 3, size=80)
+    y = np.roll(x, 1)
+
+    mi_est = im.estimator(x, y, measure="mi", approach="discrete", seed=12)
+    mi_res = mi_est.statistical_test(n_tests=10, method=method, block_len=block_len)
+    assert isinstance(mi_res, StatisticalTestResult)
+    assert mi_res.method == method
+    assert mi_res.n_tests == 10
+    assert mi_res.block_len == block_len
+    assert 0.0 <= mi_res.p_value <= 1.0
+
+    te_est = im.estimator(x, y, measure="te", approach="discrete", seed=12)
+    te_res = te_est.statistical_test(n_tests=10, method=method, block_len=block_len)
+    assert isinstance(te_res, StatisticalTestResult)
+    assert te_res.method == method
+    assert te_res.block_len == block_len
+    assert isinstance(te_est.effective_val(method=method, block_len=block_len), float)
+
+    # Also verify Config-driven defaults work and reset cleanly.
+    try:
+        Config.set("statistical_test_method", method)
+        Config.set("statistical_test_block_len", block_len)
+        cfg_res = te_est.statistical_test(n_tests=5)
+        assert cfg_res.method == method
+        assert cfg_res.block_len == block_len
+    finally:
+        Config.reset()
+
+
+@pytest.mark.parametrize("method", ["block_bootstrap", "block_permutation"])
+@pytest.mark.parametrize("bad_block_len", [None, 0, -1, 1.5, True, False, "2"])
+def test_statistical_test_invalid_block_len_raises(method, bad_block_len):
+    """Invalid or missing block_len raises ValueError in statistical_test and effective_val."""
+    import infomeasure as im
+
+    x = np.array([0, 1, 0, 1, 0, 1, 0, 1])
+    y = np.array([1, 0, 1, 0, 1, 0, 1, 0])
+    est = im.estimator(x, y, measure="te", approach="discrete", seed=3)
+
+    with pytest.raises(ValueError):
+        est.statistical_test(n_tests=5, method=method, block_len=bad_block_len)
+    with pytest.raises(ValueError):
+        est.effective_val(method=method, block_len=bad_block_len)
+
+
+@pytest.mark.parametrize("method", ["block_bootstrap", "block_permutation"])
+def test_short_series_block_len_ge_n_reduces_to_identity(method):
+    """When block_len >= n on a short series, resampling reduces to the identity."""
+    import infomeasure as im
+
+    x = np.array([0, 1, 2, 0, 1])
+    y = np.array([1, 2, 0, 1, 2])
+
+    mi_est = im.estimator(x, y, measure="mi", approach="discrete", seed=9)
+    mi_res = mi_est.statistical_test(n_tests=4, method=method, block_len=len(x))
+    assert np.allclose(mi_res.test_values, mi_est.global_val())
+    assert mi_res.p_value == 0.0
+
+    # Short TE series: 4 embedded observations for src_hist_len=1, dest_hist_len=1.
+    te_est = im.estimator(x, y, measure="te", approach="discrete", seed=9)
+    te_res = te_est.statistical_test(n_tests=4, method=method, block_len=10)
+    assert np.allclose(te_res.test_values, te_est.global_val())
+    assert te_est.effective_val(method=method, block_len=10) == pytest.approx(0.0)

@@ -46,6 +46,7 @@ class Config:
     - ``base``: "e" (nats)
     - ``statistical_test_method``: "permutation_test"
     - ``statistical_test_n_tests``: 200
+    - ``statistical_test_block_len``: None
 
     Attributes
     ----------
@@ -63,12 +64,23 @@ class Config:
         "statistical_test_method": {
             "value": "permutation_test",
             "types": None,
-            "explicitly_allowed": ["permutation_test", "bootstrap"],
+            "explicitly_allowed": [
+                "permutation_test",
+                "bootstrap",
+                "block_bootstrap",
+                "block_permutation",
+                "circular_shift",
+            ],
         },
         "statistical_test_n_tests": {
             "value": 200,
             "types": int,
             "explicitly_allowed": None,
+        },
+        "statistical_test_block_len": {
+            "value": None,
+            "types": int,
+            "explicitly_allowed": [None],
         },
     }
     _settings = {key: value["value"] for key, value in __default_settings.items()}
@@ -113,8 +125,9 @@ class Config:
         if (
             cls.__default_settings[key]["types"] is None
             or not isinstance(value, cls.__default_settings[key]["types"])
+            or (cls.__default_settings[key]["types"] is int and isinstance(value, bool))
         ) and (
-            "explicitly_allowed" not in cls.__default_settings[key]
+            not cls.__default_settings[key]["explicitly_allowed"]
             or value not in cls.__default_settings[key]["explicitly_allowed"]
         ):
             raise TypeError(
@@ -122,9 +135,17 @@ class Config:
                 f"Expected type: {cls.__default_settings[key]['types']}"
                 + (
                     f" or one of {cls.__default_settings[key]['explicitly_allowed']}"
-                    if "explicitly_allowed" in cls.__default_settings[key]
+                    if cls.__default_settings[key]["explicitly_allowed"]
                     else ""
                 )
+            )
+        if key == "statistical_test_block_len" and value is not None and value < 1:
+            raise ValueError(
+                f"statistical_test_block_len must be at least 1, got {value}."
+            )
+        if key == "statistical_test_n_tests" and value < 1:
+            raise ValueError(
+                f"statistical_test_n_tests must be at least 1, got {value}."
             )
         cls._settings[key] = value
 

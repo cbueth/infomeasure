@@ -55,14 +55,18 @@ This method returns a {class}`~infomeasure.utils.data.StatisticalTestResult` obj
 
 ### Statistical Test Methods
 
-Two statistical test methods are available:
-- **Permutation test** (default): Uses permuted data to generate null distribution
-- **Bootstrap test**: Uses resampled data with repetition
+Five statistical test methods are available:
+- **Permutation test** (`"permutation_test"`, default): Uses permuted data to generate null distribution
+- **Bootstrap test** (`"bootstrap"`): Uses resampled data with repetition
+- **Block permutation** (`"block_permutation"`): Shuffles contiguous blocks of length `statistical_test_block_len`
+- **Block bootstrap** (`"block_bootstrap"`): Resamples contiguous blocks of length `statistical_test_block_len` with replacement
+- **Circular shift** (`"circular_shift"`): Rotates the source by a uniformly random offset
 
-The choice depends on your data characteristics and sample size. You can set the default method globally:
+The choice depends on your data characteristics and sample size. You can set the default method and optional block length globally:
 
 ```{code-cell}
-im.Config.set("statistical_test_method", "permutation_test")  # or "bootstrap"
+im.Config.set("statistical_test_method", "permutation_test")  # or "bootstrap", "block_bootstrap", "block_permutation", "circular_shift"
+im.Config.set("statistical_test_block_len", 5)  # positive integer (>= 1) or None
 im.Config.get("statistical_test_method")
 ```
 

@@ -286,10 +286,13 @@ The {py:class}`~infomeasure.utils.data.StatisticalTestResult` object
 contains comprehensive statistical information including _p_-value, _t_-score, and metadata
 about the test performed.
 
-Two methods for resampling are available for hypothesis testing:
+Five methods for resampling are available for hypothesis testing:
 
-* **Permutation test**: This method shuffles the first random variable.
-* **Bootstrap**: This method resamples the first random variable with replacement.
+* **Permutation test** (`"permutation_test"`): This method shuffles the first random variable.
+* **Bootstrap** (`"bootstrap"`): This method resamples the first random variable with replacement.
+* **Block permutation** (`"block_permutation"`, with `block_len`): Shuffles contiguous blocks of the source while preserving within-block order.
+* **Block bootstrap** (`"block_bootstrap"`, with `block_len`): Resamples contiguous blocks of the source with replacement.
+* **Circular shift** (`"circular_shift"`): Rotates the source by a uniformly random offset, preserving circular autocorrelation.
 
 Resampling one of the two random variables is removing the relationships between the variables,
 and thus used as null hypothesis.
@@ -333,6 +336,8 @@ est = im.estimator(a, b, measure="transfer_entropy", approach="metric",
                    k = 4, step_size = 1, offset = 0,
                    src_hist_len = 1, dest_hist_len = 1, noise_level=1e-8)
 est.effective_val()
+# Or use a block-based surrogate for autocorrelated series:
+est.effective_val(method="block_permutation", block_len=5)
 ```
 
 ### Available approaches
