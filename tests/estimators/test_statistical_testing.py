@@ -832,3 +832,167 @@ def test_statistical_test_restores_state_on_resampling_error(measure, monkeypatc
         assert not hasattr(est, "data")
         assert est.permute_src == previous_permute_src
         assert est.resample_src == previous_resample_src
+
+
+@pytest.mark.parametrize("block_len", [1, 5, 1000])
+def test_mi_statistical_test_block_permutation(mi_estimator, block_len):
+    """MI statistical test with block permutation runs for every MI estimator."""
+    rng = np.random.default_rng(42)
+    data_x = rng.normal(0, 1, 60)
+    data_y = data_x + rng.normal(0, 0.5, 60)
+    estimator, kwargs = mi_estimator
+    estimator = estimator(data_x, data_y, **kwargs)
+    result = estimator.statistical_test(
+        5, method="block_permutation", block_len=block_len
+    )
+    assert isinstance(result, StatisticalTestResult)
+    assert result.method == "block_permutation"
+    assert result.n_tests == 5
+    assert 0 <= result.p_value <= 1
+
+
+@pytest.mark.parametrize("block_len", [1, 4, 1000])
+def test_te_statistical_test_block_permutation(te_estimator, block_len):
+    """TE statistical test with block permutation runs for every TE estimator."""
+    rng = np.random.default_rng(789)
+    source = rng.integers(0, 2, 100)
+    dest = np.roll(source, 1)
+    estimator, kwargs = te_estimator
+    estimator = estimator(source, dest, **kwargs)
+    result = estimator.statistical_test(
+        5, method="block_permutation", block_len=block_len
+    )
+    assert isinstance(result, StatisticalTestResult)
+    assert result.method == "block_permutation"
+    assert result.n_tests == 5
+    assert 0 <= result.p_value <= 1
+
+
+def test_te_block_permutation_seeded_reproducible():
+    """Two estimators with the same seed give the same block permutation values."""
+    from infomeasure import estimator
+
+    rng = np.random.default_rng(3)
+    source = rng.integers(0, 3, 200)
+    dest = np.roll(source, 1)
+    values = [
+        estimator(source, dest, measure="te", approach="discrete", seed=7)
+        .statistical_test(10, method="block_permutation", block_len=4)
+        .test_values
+        for _ in range(2)
+    ]
+    np.testing.assert_array_equal(values[0], values[1])
+
+
+def test_effective_val_block_permutation():
+    """Effective TE accepts the block permutation method."""
+    from infomeasure import estimator
+
+    rng = np.random.default_rng(5)
+    source = rng.integers(0, 3, 200)
+    dest = np.roll(source, 1)
+    est = estimator(source, dest, measure="te", approach="discrete", seed=1)
+    assert np.isfinite(est.effective_val(method="block_permutation", block_len=5))
+
+
+@pytest.mark.parametrize("block_len", [None, 0, -3, 2.5, True])
+def test_block_permutation_invalid_block_len(block_len):
+    """A missing or invalid block length raises a ValueError."""
+    from infomeasure import estimator
+
+    rng = np.random.default_rng(0)
+    source = rng.integers(0, 2, 50)
+    est = estimator(source, np.roll(source, 1), measure="te", approach="discrete")
+    with pytest.raises(ValueError):
+        est.statistical_test(3, method="block_permutation", block_len=block_len)
+
+
+@pytest.mark.parametrize(
+    "src_hist_len,step_size,prop_time",
+    [
+        (1, 1, 0),
+        (2, 1, 0),
+        (1, 2, 0),
+        (2, 2, 0),
+        (1, 1, 1),
+        (2, 1, 1),
+        (1, 2, 1),
+        (2, 2, 1),
+    ],
+)
+def test_te_block_permutation_with_embedding_parameters(
+    src_hist_len, step_size, prop_time
+):
+    """Block permutation works with TE history, step size, and propagation time."""
+    from infomeasure import estimator
+
+    rng = np.random.default_rng(123)
+    source = rng.integers(0, 3, 300)
+    dest = np.roll(source, 1)
+
+    est = estimator(
+        source,
+        dest,
+        measure="te",
+        approach="discrete",
+        seed=42,
+        src_hist_len=src_hist_len,
+        step_size=step_size,
+        prop_time=prop_time,
+    )
+
+    result = est.statistical_test(
+        5,
+        method="block_permutation",
+        block_len=4,
+    )
+
+    assert isinstance(result, StatisticalTestResult)
+    assert result.method == "block_permutation"
+    assert result.n_tests == 5
+    assert len(result.test_values) == 5
+    assert np.all(np.isfinite(result.test_values))
+    assert 0 <= result.p_value <= 1
+
+
+@pytest.mark.parametrize("block_len", [1, 4, 1000])
+def test_cte_statistical_test_block_permutation(block_len):
+    """CTE statistical test accepts block permutation."""
+    rng = np.random.default_rng(321)
+    source = rng.integers(0, 3, 150)
+    dest = np.roll(source, 1)
+    cond = rng.integers(0, 2, 150)
+    est = im.estimator(
+        source,
+        dest,
+        cond=cond,
+        measure="cte",
+        approach="discrete",
+        seed=42,
+    )
+    result = est.statistical_test(5, method="block_permutation", block_len=block_len)
+    assert isinstance(result, StatisticalTestResult)
+    assert result.method == "block_permutation"
+    assert result.n_tests == 5
+    assert 0 <= result.p_value <= 1
+
+
+def test_cte_effective_val_block_permutation():
+    """Effective CTE accepts block permutation."""
+    rng = np.random.default_rng(654)
+    source = rng.integers(0, 3, 150)
+    dest = np.roll(source, 1)
+    cond = rng.integers(0, 2, 150)
+    est = im.estimator(
+        source,
+        dest,
+        cond=cond,
+        measure="cte",
+        approach="discrete",
+        seed=42,
+    )
+    value = est.effective_val(
+        method="block_permutation",
+        block_len=4,
+    )
+    assert np.isfinite(value)

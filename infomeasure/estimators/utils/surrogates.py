@@ -1,6 +1,6 @@
 """Surrogate index generation for time-series-aware statistical tests."""
 
-from numpy import arange, integer, issubdtype, ndarray
+from numpy import arange, concatenate, integer, issubdtype, ndarray
 from numpy.random import Generator
 
 
@@ -64,3 +64,24 @@ def block_bootstrap_indices(n: int, block_len: int, rng: Generator) -> ndarray:
     starts = rng.integers(0, n - block_len + 1, size=n_blocks)
     indices = (starts[:, None] + arange(block_len)).ravel()
     return indices[:n]
+
+
+def block_permutation_indices(n: int, block_len: int, rng: Generator) -> ndarray:
+    """Generate indices for a non-overlapping block permutation.
+
+    Divide ``0, ..., n - 1`` into consecutive, non-overlapping blocks.
+    Randomly permute the order of the blocks while preserving the order
+    of indices within each block. The final block may be shorter.
+
+    If ``block_len >= n``, there is only one block and the identity
+    ``0, ..., n - 1`` is returned.
+    """
+    block_len = validate_block_len(block_len)
+    if block_len >= n:
+        return arange(n)
+
+    blocks = [
+        arange(start, min(start + block_len, n)) for start in range(0, n, block_len)
+    ]
+    order = rng.permutation(len(blocks))
+    return concatenate([blocks[i] for i in order])

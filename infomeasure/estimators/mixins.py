@@ -20,6 +20,7 @@ from infomeasure.utils.config import logger
 from infomeasure.utils.data import StatisticalTestResult
 from infomeasure.estimators.utils.surrogates import (
     block_bootstrap_indices,
+    block_permutation_indices,
     validate_block_len,
 )
 
@@ -103,7 +104,7 @@ class StatisticalTestingMixin(RandomGeneratorMixin):
         """Perform comprehensive statistical test including *p*-value, *t*-score,
         and confidence intervals.
 
-        Method can be "permutation_test", "bootstrap" or "block_bootstrap".
+        Method can be "permutation_test", "bootstrap", "block_bootstrap" or "block_permutation".
 
         - Permutation test: shuffle the data and calculate the measure.
         - Bootstrap: resample the data and calculate the measure.
@@ -119,7 +120,7 @@ class StatisticalTestingMixin(RandomGeneratorMixin):
             Default is the value set in the configuration.
         method : str, optional
             The method to calculate the statistical test.
-            Options are "permutation_test", "bootstrap" or "block_bootstrap".
+            Options are "permutation_test", "bootstrap", "block_bootstrap" or "block_permutation".
             Default is the value set in the configuration.
         block_len : int, optional
             Block length for ``method="block_bootstrap"``. Required for that
@@ -175,10 +176,10 @@ class StatisticalTestingMixin(RandomGeneratorMixin):
                 "Number of tests must be a positive integer, "
                 f"not {n_tests} ({type(n_tests)})."
             )
-        if method == "block_bootstrap":
+        if method in ("block_bootstrap", "block_permutation"):
             if block_len is None:
                 raise ValueError(
-                    "block_len is required for the block_bootstrap method; "
+                    f"block_len is required for the {method} method; "
                     "pass it per call (Config only stores the default method)."
                 )
             block_len = validate_block_len(block_len)
@@ -332,6 +333,10 @@ class StatisticalTestingMixin(RandomGeneratorMixin):
             method_resample_src = lambda data_src: data_src[
                 block_bootstrap_indices(data_src.shape[0], block_len, self.rng)
             ]
+        elif method == "block_permutation":
+            method_resample_src = lambda data_src: data_src[
+                block_permutation_indices(data_src.shape[0], block_len, self.rng)
+            ]
         else:
             raise ValueError(f"Invalid statistical test method: {method}.")
 
@@ -407,6 +412,11 @@ class StatisticalTestingMixin(RandomGeneratorMixin):
         elif method == "block_bootstrap":
             self.permute_src = False
             self.resample_src = lambda n: block_bootstrap_indices(
+                n, block_len, self.rng
+            )
+        elif method == "block_permutation":
+            self.permute_src = False
+            self.resample_src = lambda n: block_permutation_indices(
                 n, block_len, self.rng
             )
         else:
