@@ -49,11 +49,14 @@ class StatisticalTestingMixin(RandomGeneratorMixin):
     - Bootstrap: resample the data and calculate the measure.
     - Block bootstrap: resample contiguous blocks of ``block_len`` rows of the
       source (or embedded source history for transfer entropy) with replacement.
+      Block starts are drawn independently and uniformly from all valid starts,
+      so sampled blocks can overlap or leave gaps.
       ``block_len`` is required per call and is not stored in the configuration.
       For transfer and conditional transfer entropy, blocks are counted in rows
       of the embedded source history (not raw samples when ``step_size > 1``).
       Values greater than or equal to the number of rows return the identity
-      order, producing a degenerate null distribution.
+      order, producing a degenerate null distribution where ``p_value`` is
+      ``0.0`` and ``t_score`` is ``nan``.
 
     The :func:`statistical_test` method provides comprehensive statistical analysis
     including *p*-value, *t*-score, and confidence intervals in a single call.
@@ -124,9 +127,11 @@ class StatisticalTestingMixin(RandomGeneratorMixin):
             stored in :class:`~infomeasure.utils.config.Config`. Must be a
             positive integer. For transfer and conditional transfer entropy,
             blocks are counted in rows of the embedded source history (not raw
-            samples when ``step_size > 1``). Values greater than or equal to the
-            number of rows give the identity order, yielding a degenerate null
-            distribution.
+            samples when ``step_size > 1``). Block starts are drawn independently
+            and uniformly from all valid starts, so sampled blocks can overlap or
+            leave gaps. Values greater than or equal to the number of rows give
+            the identity order, yielding a degenerate null distribution with
+            ``p_value=0.0`` and ``t_score=nan``.
 
         Returns
         -------
@@ -602,7 +607,8 @@ class EffectiveValueMixin(StatisticalTestingMixin):
             call; it is not stored in :class:`~infomeasure.utils.config.Config`.
             For transfer and conditional transfer entropy, blocks are counted in
             rows of the embedded source history; values greater than or equal to
-            the number of rows yield the identity (a degenerate null).
+            the number of rows yield the identity (a degenerate null with
+            ``p_value=0.0`` and ``t_score=nan`` in ``statistical_test``).
 
         Returns
         -------

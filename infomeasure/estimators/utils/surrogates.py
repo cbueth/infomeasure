@@ -32,13 +32,16 @@ def validate_block_len(block_len) -> int:
 
 
 def block_bootstrap_indices(n: int, block_len: int, rng: Generator) -> ndarray:
-    """Draw indices for a non-overlapping block bootstrap of a series of length ``n``.
+    """Draw indices for a moving-block bootstrap of a series of length ``n``.
 
-    Non-overlapping, non-wrapping contiguous blocks of ``block_len`` indices are
-    drawn with replacement and concatenated, then cut to length ``n``. The block
-    starts are drawn uniformly from ``[0, n - block_len]`` and
-    ``ceil(n / block_len)`` blocks are used. If ``block_len >= n`` there is only
-    one possible block, so the identity ``0, ..., n - 1`` is returned.
+    Contiguous, non-wrapping blocks of ``block_len`` indices are drawn with
+    replacement and concatenated, then cut to length ``n``. Each block start is
+    drawn independently and uniformly from ``[0, n - block_len]`` and
+    ``ceil(n / block_len)`` blocks are used, so sampled blocks can overlap or
+    leave gaps. If ``block_len >= n`` the identity ``0, ..., n - 1`` is
+    returned. In ``statistical_test`` this makes every resampled value equal the
+    observed value, which yields a ``p_value`` of ``0.0`` and a ``t_score`` of
+    ``nan`` rather than a meaningful test.
 
     Parameters
     ----------

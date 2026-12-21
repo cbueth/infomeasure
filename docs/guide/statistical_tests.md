@@ -54,13 +54,13 @@ The bootstrap procedure involves resampling data points with replacement to crea
 
 ### Block Bootstrap Tests
 
-For autocorrelated time series, a plain permutation or bootstrap destroys the temporal structure of the source, which makes the null hypothesis "no coupling, and the source loses its own dynamics" rather than "no coupling, but the source keeps its own dynamics". The block bootstrap (`method="block_bootstrap"`) instead resamples non-overlapping, non-wrapping contiguous blocks of `block_len` source samples with replacement, concatenates them and cuts the result to the original length. Block starts are drawn uniformly from the valid range. Short-range autocorrelation within each block is kept.
+For autocorrelated time series, a plain permutation or bootstrap destroys the temporal structure of the source, which makes the null hypothesis "no coupling, and the source loses its own dynamics" rather than "no coupling, but the source keeps its own dynamics". The block bootstrap (`method="block_bootstrap"`) is a moving-block bootstrap: it resamples contiguous, non-wrapping blocks of `block_len` source samples with replacement, concatenates them and cuts the result to the original length. Each block start is drawn independently and uniformly from all valid positions, so sampled blocks can overlap or leave gaps. Short-range autocorrelation within each block is kept.
 
 ```python
 result = est.statistical_test(n_tests=200, method="block_bootstrap", block_len=10)
 ```
 
-`block_len` is required for this method and must be a positive integer; it is passed per call and is not stored in `Config`, even when `Config` sets `"block_bootstrap"` as the default method. A value of `1` behaves like the ordinary bootstrap. Choose `block_len` from the autocorrelation time of the source. For transfer and conditional transfer entropy, blocks are counted in rows of the embedded source history (not raw samples when `step_size > 1`). Values greater than or equal to the number of rows return the identity order, which makes the null distribution degenerate (equal to the observed value) and the test meaningless, so use a `block_len` smaller than the number of rows. Only the source is resampled; this is a null distribution, not a joint bootstrap or confidence interval for the measure. The same method is available for {func}`~infomeasure.estimators.mixins.EffectiveValueMixin.effective_val` with `effective_val(method="block_bootstrap", block_len=...)`.
+`block_len` is required for this method and must be a positive integer; it is passed per call and is not stored in `Config`, even when `Config` sets `"block_bootstrap"` as the default method. A value of `1` behaves like the ordinary bootstrap. Choose `block_len` from the autocorrelation time of the source. For transfer and conditional transfer entropy, blocks are counted in rows of the embedded source history (not raw samples when `step_size > 1`). Values greater than or equal to the number of rows return the identity order, which makes the null distribution degenerate (equal to the observed value) and the test meaningless. In that case `p_value` is reported as `0.0` and `t_score` as `nan`, which looks like a significant result, so use a `block_len` smaller than the number of rows. Only the source is resampled; this is a null distribution, not a joint bootstrap or confidence interval for the measure. The same method is available for {func}`~infomeasure.estimators.mixins.EffectiveValueMixin.effective_val` with `effective_val(method="block_bootstrap", block_len=...)`.
 
 ## Statistical Test Results
 
@@ -217,7 +217,7 @@ Statistical testing is available for mutual information, conditional mutual info
 2. **Sample Size Dependency**: Very small samples may not provide reliable statistical inference
 3. **Multiple Comparisons**: Testing many relationships requires correction for multiple comparisons
 4. **Assumption Violations**: Permutation tests assume exchangeability under the null hypothesis
-5. **Block Bootstrap Length**: `block_len` must be chosen per call and is not stored in `Config`; a `block_len` at least as large as the number of embedded source rows returns the identity and makes the null distribution degenerate
+5. **Block Bootstrap Length**: `block_len` must be chosen per call and is not stored in `Config`; a `block_len` at least as large as the number of embedded source rows returns the identity and makes the null distribution degenerate, reporting `p_value=0.0` and `t_score=nan`
 
 ### Performance Considerations
 
