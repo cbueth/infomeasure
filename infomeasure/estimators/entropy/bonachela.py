@@ -6,6 +6,11 @@ from numpy import arange, sum as np_sum
 from infomeasure.estimators.base import DiscreteHEstimator
 from infomeasure.utils.exceptions import TheoreticalInconsistencyError
 
+LOCAL_VALUES_ERROR = (
+    "Local values are not implemented for Bonachela estimator due to "
+    "theoretical inconsistencies in the mathematical foundation."
+)
+
 
 class BonachelaEntropyEstimator(DiscreteHEstimator):
     r"""Bonachela (Bonachela-Hinrichsen-Muñoz) entropy estimator for discrete data.
@@ -83,10 +88,7 @@ class BonachelaEntropyEstimator(DiscreteHEstimator):
         ndarray[float]
             The calculated local values of Bonachela entropy.
         """
-        raise TheoreticalInconsistencyError(
-            "Local values are not implemented for Bonachela estimator due to "
-            "theoretical inconsistencies in the mathematical foundation."
-        )
+        raise TheoreticalInconsistencyError(LOCAL_VALUES_ERROR)
 
     def _cross_entropy(self):
         """Calculate cross-entropy between two distributions using Bonachela estimator.

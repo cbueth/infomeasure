@@ -8,6 +8,14 @@ from infomeasure.estimators.base import DiscreteHEstimator
 from ...utils.config import logger
 from ...utils.exceptions import TheoreticalInconsistencyError
 
+LOCAL_VALUES_ERROR = (
+    "Local values are not implemented for Chao Wang Jost estimator. "
+    "The Chao Wang Jost correction involves global sample statistics (singletons, doubletons) "
+    "and complex bias corrections that cannot be meaningfully decomposed into local contributions. "
+    "The correction term depends on the entire sample structure and cannot be attributed to "
+    "individual observations in a theoretically consistent manner."
+)
+
 
 class ChaoWangJostEntropyEstimator(DiscreteHEstimator):
     r"""Advanced bias-corrected Shannon entropy estimator using coverage estimation.
@@ -150,13 +158,7 @@ class ChaoWangJostEntropyEstimator(DiscreteHEstimator):
             Local values are not theoretically well-defined for Chao Wang Jost estimator
             due to the complex bias correction involving global sample statistics.
         """
-        raise TheoreticalInconsistencyError(
-            "Local values are not implemented for Chao Wang Jost estimator. "
-            "The Chao Wang Jost correction involves global sample statistics (singletons, doubletons) "
-            "and complex bias corrections that cannot be meaningfully decomposed into local contributions. "
-            "The correction term depends on the entire sample structure and cannot be attributed to "
-            "individual observations in a theoretically consistent manner."
-        )
+        raise TheoreticalInconsistencyError(LOCAL_VALUES_ERROR)
 
     def _cross_entropy(self):
         """Calculate cross-entropy between two distributions.
