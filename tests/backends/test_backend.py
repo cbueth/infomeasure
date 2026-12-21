@@ -5,7 +5,7 @@ from numpy import array, e, float64, nan, ndarray
 from numpy.testing import assert_allclose
 
 import infomeasure as im
-from infomeasure.backends import dispatch
+from infomeasure.backends import discrete
 from infomeasure.backends.native import load_native
 from infomeasure.utils import Config
 from infomeasure.utils.exceptions import (
@@ -63,6 +63,37 @@ def test_python_and_native_results_are_usable(require_native):
     assert_allclose(python.local_vals(), rust_local)
     assert python.backend_used == "python"
     assert rust.backend_used == "rust"
+
+
+@pytest.mark.parametrize(
+    "kwargs, has_local",
+    [
+        ({"approach": "miller_madow"}, True),
+        ({"approach": "shrink"}, True),
+        ({"approach": "grassberger"}, True),
+        ({"approach": "zhang"}, True),
+        ({"approach": "bonachela"}, False),
+        ({"approach": "chao_shen"}, False),
+        ({"approach": "chao_wang_jost"}, False),
+        ({"approach": "bayes", "alpha": "jeffrey"}, False),
+        ({"approach": "ansb", "undersampled": 10}, False),
+    ],
+)
+def test_discrete_entropy_operations(require_native, kwargs, has_local):
+    data = [1, 1, 2, 3, 3, 4, 5]
+    python = im.estimator(data, measure="h", **kwargs)
+    p_global = python.global_val()
+    p_local = python.local_vals() if has_local else None
+
+    with im.backend("auto"):
+        native = im.estimator(data, measure="h", **kwargs)
+        r_global = native.global_val()
+        r_local = native.local_vals() if has_local else None
+
+    assert native.backend_used == "rust"
+    assert_allclose(r_global, p_global)
+    if has_local:
+        assert_allclose(r_local, p_local)
 
 
 def test_auto_uses_native_and_python_reports_itself(require_native):
@@ -142,13 +173,14 @@ def test_joint_and_cross_entropy_selection(require_native):
 
 def test_unsupported_estimator_and_config_fallback():
     Config.set("backend", "auto")
-    est = im.estimator([1, 2, 1, 3], measure="h", approach="miller_madow")
-    assert_allclose(est.global_val(), im.entropy([1, 2, 1, 3], approach="miller_madow"))
+    kwargs = {"approach": "ordinal", "embedding_dim": 2}
+    est = im.estimator([1, 2, 1, 3], measure="h", **kwargs)
+    assert_allclose(est.global_val(), im.entropy([1, 2, 1, 3], **kwargs))
     assert est.backend_used == "python"
 
     Config.set("backend", "rust")
     with pytest.raises(UnsupportedBackendOperationError):
-        im.entropy([1, 2, 1, 3], approach="miller_madow")
+        im.entropy([1, 2, 1, 3], **kwargs)
 
 
 def test_scoped_python_overrides_global_rust(require_native):
@@ -160,7 +192,7 @@ def test_scoped_python_overrides_global_rust(require_native):
 
 
 def test_missing_extension(monkeypatch):
-    monkeypatch.setattr(dispatch, "load_native", lambda: None)
+    monkeypatch.setattr(discrete, "load_native", lambda: None)
     expected = im.entropy([1, 2, 1], approach="discrete")
     with im.backend("auto"):
         auto = im.estimator([1, 2, 1], measure="h", approach="discrete")
@@ -198,7 +230,7 @@ def test_native_runtime_error_is_not_retried(monkeypatch):
         def discrete_entropy_mle(data_ptr, local_ptr, n):
             raise RuntimeError("native failure")
 
-    monkeypatch.setattr(dispatch, "load_native", lambda: BrokenNative())
+    monkeypatch.setattr(discrete, "load_native", lambda: BrokenNative())
     with im.backend("auto"):
         est = im.estimator([1, 2, 1], measure="h", approach="discrete")
         with pytest.raises(RuntimeError, match="native failure"):
@@ -219,7 +251,7 @@ def test_auto_available_operation_without_capability(monkeypatch, require_native
     class NoCapabilities:
         CAPABILITIES = ()
 
-    monkeypatch.setattr(dispatch, "load_native", lambda: NoCapabilities())
+    monkeypatch.setattr(discrete, "load_native", lambda: NoCapabilities())
     expected = im.entropy([1, 2, 1], approach="discrete")
     with im.backend("auto"):
         auto = im.estimator([1, 2, 1], measure="h", approach="discrete")
