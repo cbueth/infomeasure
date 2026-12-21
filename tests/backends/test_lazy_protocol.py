@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import warnings
 
 import pytest
-from numpy import array, int64, isnan, mean, zeros
+from numpy import array, int64, isnan, mean, ndarray, zeros
 from numpy.testing import assert_allclose
 
 import infomeasure as im
@@ -596,6 +596,21 @@ def test_mi_float_nan_and_unsupported_inputs_preserve_legacy_path(native, caplog
     assert native.legacy_mi_calls == 1
 
 
+def _array_with_fake_dtype(kind, itemsize):
+    class FakeDtypeArray(ndarray):
+        @property
+        def dtype(self):
+            return SimpleNamespace(
+                kind=kind,
+                itemsize=itemsize,
+                isnative=True,
+                alignment=1,
+                str=f"|{kind}{itemsize}",
+            )
+
+    return array([1, 2], dtype=int64).view(FakeDtypeArray)
+
+
 def test_native_array_scope_integer_contiguous_only():
     assert isinstance(native_array(array([1, 2, 3], dtype=int64)), NativeArray)
     assert isinstance(native_array(array([True, False, True], dtype=bool)), NativeArray)
@@ -611,6 +626,15 @@ def test_native_array_scope_integer_contiguous_only():
         [1, 2, 3],
     ]
     assert all(native_array(values) is None for values in rejected)
+
+
+@pytest.mark.parametrize(
+    "kind,itemsize",
+    [("b", 2), ("i", 3), ("i", 16), ("u", 6)],
+)
+def test_native_array_rejects_unsupported_dtype_width(kind, itemsize):
+    values = _array_with_fake_dtype(kind, itemsize)
+    assert native_array(values) is None
 
 
 def test_base_zero_nonfinite_scaling_preserved():
@@ -1715,6 +1739,15 @@ def test_mi_cmi_protocol_helper_edges():
 
     with pytest.raises(ValueError, match="Unknown discrete MI/CMI approach"):
         mi_adapter._legacy_mi_cmi_adapter("unknown", False)
+
+
+@pytest.mark.parametrize("n_arrays", [1, 3])
+def test_mle_cross_entropy_validate_requires_two_data_arrays(n_arrays):
+    arrays = tuple(array([1, 2], dtype=int64) for _ in range(n_arrays))
+    estimator = SimpleNamespace(base="e", _native_raw_inputs=lambda: arrays)
+    assert ce_adapter._validate_mle_cross_entropy(estimator) == (
+        "Native discrete cross-entropy requires two data arrays."
+    )
 
 
 def test_cross_entropy_protocol_helper_edges():
