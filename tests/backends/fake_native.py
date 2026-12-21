@@ -240,9 +240,7 @@ class FakeLazyNative(_FakeNativeBase):
         "cmi.discrete.ansb.global",
         "cmi.discrete.chao_wang_jost.global",
         "cmi.discrete.bayes.global",
-        # Old wheel API retained by a dual-API binding for legacy fallback.
-        "entropy.discrete.mle",
-        "cross_entropy.discrete.mle",
+        # Flat MI/CMI adapter capabilities.
         "mi.discrete.mle",
         "cmi.discrete.mle",
     )
@@ -275,8 +273,6 @@ class FakeLazyNative(_FakeNativeBase):
         self.cmi_cwj_calls = 0
         self.cmi_bayes_calls = 0
         self.cmi_bayes_args = None
-        self.legacy_entropy_calls = 0
-        self.legacy_cross_calls = 0
         self.legacy_mi_calls = 0
         self.legacy_cmi_calls = 0
 
@@ -436,17 +432,7 @@ class FakeLazyNative(_FakeNativeBase):
         self.cmi_bayes_args = (alpha_kind, alpha_value, k_override)
         return 2.5
 
-    # --- Legacy old-binding API retained by this fake wheel ---
-    def discrete_entropy_mle(self, data_ptr, local_ptr, n):
-        self.legacy_entropy_calls += 1
-        values = self._codes(data_ptr, n)
-        self._write_local(local_ptr, n, _local_entropy_nats(values))
-        return _entropy_nats(values)
-
-    def discrete_cross_entropy_mle(self, p_ptr, p_n, q_ptr, q_n):
-        self.legacy_cross_calls += 1
-        return _cross_entropy_nats(self._codes(p_ptr, p_n), self._codes(q_ptr, q_n))[0]
-
+    # --- Flat MI/CMI adapter API ---
     def mi_discrete_mle(self, data_ptrs, n, local_ptr):
         self.legacy_mi_calls += 1
         series = [self._codes(ptr, n) for ptr in data_ptrs]
@@ -459,30 +445,3 @@ class FakeLazyNative(_FakeNativeBase):
         cond = self._codes(cond_ptr, n)
         self._write_local(local_ptr, n, _cmi_local_nats(series, cond))
         return _cmi_nats(series, cond)
-
-
-class LegacyFakeNative(_FakeNativeBase):
-    """Fake old-binding extension using factorized int32 codes only.
-
-    Used to verify that a protocol-v2 adapter defers to the legacy adapter
-    when the installed binding lacks the new descriptor capabilities.
-    """
-
-    CAPABILITIES = ("entropy.discrete.mle", "cross_entropy.discrete.mle")
-
-    def __init__(self):
-        self.reset_calls()
-
-    def reset_calls(self):
-        self.calls = 0
-        self.cross_calls = 0
-
-    def discrete_entropy_mle(self, data_ptr, local_ptr, n):
-        self.calls += 1
-        values = self._codes(data_ptr, n)
-        self._write_local(local_ptr, n, _local_entropy_nats(values))
-        return _entropy_nats(values)
-
-    def discrete_cross_entropy_mle(self, p_ptr, p_n, q_ptr, q_n):
-        self.cross_calls += 1
-        return _cross_entropy_nats(self._codes(p_ptr, p_n), self._codes(q_ptr, q_n))[0]
