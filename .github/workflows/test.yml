@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    branches: [main, feat/rust-backend]
 
 jobs:
   test:
@@ -40,14 +40,85 @@ jobs:
             uv python install
             uv sync --extra test
             uv run pytest -n auto --tb=short \
-              --cov=infomeasure --cov-branch \
-              --cov-report=xml --cov-report=term-missing \
               --ignore=tests/benchmarks
           fi
+
+  wheels:
+    name: Build and verify wheels
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          show-progress: false
+
+      - uses: astral-sh/setup-uv@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+
+      - name: Build pure and native wheels
+        run: |
+          uv python install 3.12
+          uv build --wheel --python 3.12 --out-dir dist/pure
+          INFOMEASURE_BUILD_RUST=1 uv build --wheel --python 3.12 --out-dir dist/native
+
+      - name: Verify clean wheel installations
+        run: >-
+          uv run --no-project --python 3.12 python scripts/verify_wheels.py
+          --pure dist/pure/*.whl
+          --native dist/native/*.whl
+          --python 3.12
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-wheel
+          path: dist/native/*.whl
+
+  test-native:
+    name: Native wheel (${{ matrix.backend }})
+    needs: wheels
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        backend: [python, auto]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          show-progress: false
+
+      - uses: astral-sh/setup-uv@v5
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-wheel
+          path: dist/native
+
+      - name: Install wheel and test dependencies
+        run: |
+          uv python install 3.12
+          uv venv --python 3.12 .venv-native
+          uv pip install --python .venv-native/bin/python \
+            dist/native/*.whl pytest pytest-cov pytest-xdist
+
+      - name: Run tests against installed wheel
+        run: |
+          rm -rf "$RUNNER_TEMP/tests"
+          cp -R tests "$RUNNER_TEMP/tests"
+          cd "$RUNNER_TEMP"
+          args="--backend=${{ matrix.backend }} --ignore=tests/benchmarks"
+          if [ "${{ matrix.backend }}" = "python" ]; then
+            args="$args --ignore=tests/backends"
+          else
+            args="$args --cov=infomeasure --cov-branch --cov-report=xml --cov-report=term-missing"
+          fi
+          "$GITHUB_WORKSPACE/.venv-native/bin/python" -m pytest -n auto --tb=short tests $args
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v5
         with:
-          files: ./coverage.xml
+          files: ${{ runner.temp }}/coverage.xml
           token: ${{ secrets.CODECOV_TOKEN }}
-        if: matrix.mode == 'latest'
+        if: matrix.backend == 'auto'
