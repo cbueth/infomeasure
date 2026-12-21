@@ -15,9 +15,6 @@ mod discrete_cross_entropy;
 mod discrete_entropy;
 mod discrete_mi_cmi;
 mod discrete_te_cte;
-// The normalization layer is introduced ahead of adapter wiring; unit tests
-// exercise it now and the adapter integration will consume it next.
-#[allow(dead_code)]
 mod raw_buffer;
 
 const BINDING_API_VERSION: u32 = 1;
@@ -34,7 +31,6 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("BINDING_API_VERSION", BINDING_API_VERSION)?;
     module.add("CORE_VERSION", CORE_VERSION)?;
     module.add("CAPABILITIES", capabilities)?;
-    module.add("RAW_BUFFER_DTYPES", raw_buffer::IntDType::metadata())?;
     discrete_entropy::register(module)?;
     discrete_cross_entropy::register(module)?;
     discrete_mi_cmi::register(module)?;

@@ -9,6 +9,38 @@ use pyo3::prelude::*;
 
 use infomeasure::estimators::traits::LocalValues;
 
+use crate::raw_buffer::{
+    BufferError, EncodeOptions, IntDType, NormalizedBatch, NormalizedCodes, RawIntBuffer,
+    normalize_one, normalize_shared,
+};
+
+pub(crate) fn buffer_error(error: BufferError) -> PyErr {
+    PyValueError::new_err(error.to_string())
+}
+
+pub(crate) fn parse_raw_buffer(ptr: usize, n: usize, dtype: &str) -> PyResult<RawIntBuffer> {
+    let dtype = IntDType::from_numpy_descriptor(dtype).map_err(buffer_error)?;
+    Ok(RawIntBuffer::new(ptr, n, dtype))
+}
+
+pub(crate) fn normalize_raw_buffer(
+    ptr: usize,
+    n: usize,
+    dtype: &str,
+) -> PyResult<NormalizedCodes<'static>> {
+    let buffer = parse_raw_buffer(ptr, n, dtype)?;
+    // The Python adapter keeps the caller-owned array alive and non-resizable
+    // for the duration of this synchronous call (the GIL is held throughout).
+    unsafe { normalize_one(&buffer, EncodeOptions::default()) }.map_err(buffer_error)
+}
+
+pub(crate) fn normalize_raw_buffers(
+    buffers: &[RawIntBuffer],
+) -> PyResult<NormalizedBatch<'static>> {
+    // See `normalize_raw_buffer` for the caller-owned lifetime contract.
+    unsafe { normalize_shared(buffers, EncodeOptions::default()) }.map_err(buffer_error)
+}
+
 pub(crate) fn require_buffer(ptr: usize, what: &str) -> PyResult<()> {
     if ptr == 0 {
         return Err(PyValueError::new_err(format!(
@@ -38,9 +70,9 @@ pub(crate) fn write_locals<E: LocalValues>(
     require_buffer(local_ptr, "local")?;
     let output = unsafe { slice::from_raw_parts_mut(local_ptr as *mut f64, n) };
     let local_values = estimator.local_values();
-    let local_slice = local_values.as_slice().ok_or_else(|| {
-        PyRuntimeError::new_err("The core returned non-contiguous local values.")
-    })?;
+    let local_slice = local_values
+        .as_slice()
+        .ok_or_else(|| PyRuntimeError::new_err("The core returned non-contiguous local values."))?;
     if local_slice.len() != n {
         return Err(PyRuntimeError::new_err(
             "The core returned a local-value array of the wrong length.",
