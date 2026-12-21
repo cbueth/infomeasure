@@ -41,6 +41,32 @@ CORE_WARNING_PREFIXES = (
 CAPABILITY_NAME = {"discrete": "mle"}
 
 
+class _ComparableObjectLabel:
+    def __init__(self, value):
+        self.value = value
+
+    def __eq__(self, other):
+        return isinstance(other, _ComparableObjectLabel) and self.value == other.value
+
+    def __hash__(self):
+        return hash(self.value)
+
+    def __lt__(self, other):
+        if isinstance(other, _ComparableObjectLabel):
+            return self.value < other.value
+        return NotImplemented
+
+
+class _RaisingNeLabel(_ComparableObjectLabel):
+    def __ne__(self, other):
+        raise TypeError("object label comparison failure")
+
+
+class _ArrayNeLabel(_ComparableObjectLabel):
+    def __ne__(self, other):
+        return array([False, True])
+
+
 def assert_close(actual, expected):
     assert_allclose(actual, expected, atol=1e-12)
 
@@ -214,75 +240,59 @@ def test_mi_offset(require_native, approach, kwargs, offset):
         assert_close(r_local, p_local)
 
 
-@pytest.mark.parametrize("measure", ["mi", "cmi"])
-@pytest.mark.parametrize("base", [0, 1, -2])
-def test_unsupported_base_falls_back(require_native, measure, base):
+def _base_outcome(measure, base, backend):
     kwargs = {"cond": MI_Z} if measure == "cmi" else {}
-    if base < 0:
-        with pytest.raises(ValueError, match="Logarithm base must be positive"):
-            im.estimator(
-                MI_X,
-                MI_Y,
-                measure=measure,
-                approach="discrete",
-                base=base,
-                **kwargs,
-            ).global_val()
-    elif base == 1:
-        with errstate(divide="ignore", invalid="ignore"):
-            python = im.estimator(
-                MI_X,
-                MI_Y,
-                measure=measure,
-                approach="discrete",
-                base=base,
-                **kwargs,
-            )
-            p_global = python.global_val()
-    else:
-        python = im.estimator(
-            MI_X,
-            MI_Y,
-            measure=measure,
-            approach="discrete",
-            base=base,
-            **kwargs,
-        )
-        p_global = python.global_val()
+    with errstate(all="ignore"):
+        try:
+            with im.backend(backend):
+                estimator = im.estimator(
+                    MI_X,
+                    MI_Y,
+                    measure=measure,
+                    approach="discrete",
+                    base=base,
+                    **kwargs,
+                )
+                value = estimator.global_val()
+        except Exception as exc:
+            return ("error", type(exc), str(exc), None)
+        return ("value", type(value), value, estimator.backend_used)
 
-    if base < 0:
-        with (
-            im.backend("auto"),
-            pytest.raises(ValueError, match="Logarithm base must be positive"),
-        ):
-            im.estimator(
-                MI_X,
-                MI_Y,
-                measure=measure,
-                approach="discrete",
-                base=base,
-                **kwargs,
-            ).global_val()
-    else:
-        with im.backend("auto"):
-            auto = im.estimator(
-                MI_X,
-                MI_Y,
-                measure=measure,
-                approach="discrete",
-                base=base,
-                **kwargs,
-            )
-            if base == 1:
-                with errstate(divide="ignore", invalid="ignore"):
-                    r_global = auto.global_val()
-                assert isnan(r_global)
-                assert isnan(p_global)
-            else:
-                r_global = auto.global_val()
-                assert_close(r_global, p_global)
-        assert auto.backend_used == "python"
 
+@pytest.mark.parametrize("measure", ["mi", "cmi"])
+@pytest.mark.parametrize(
+    "base",
+    [
+        0,
+        0.0,
+        1,
+        1.0,
+        -2,
+        -1.5,
+        float("inf"),
+        float("nan"),
+        True,
+        False,
+        "bits",
+        None,
+        1 + 2j,
+    ],
+)
+def test_unsupported_base_falls_back(require_native, measure, base):
+    baseline = _base_outcome(measure, base, "python")
+    auto = _base_outcome(measure, base, "auto")
+    assert auto[0] == baseline[0]
+    if baseline[0] == "error":
+        assert auto[1] is baseline[1]
+        assert auto[2] == baseline[2]
+    else:
+        assert auto[3] == "python"
+        if isinstance(baseline[2], (int, float)) and isnan(baseline[2]):
+            assert isnan(auto[2])
+        else:
+            assert_close(auto[2], baseline[2])
+
+    kwargs = {"cond": MI_Z} if measure == "cmi" else {}
     with im.backend("rust"), pytest.raises(UnsupportedBackendOperationError):
         im.estimator(
             MI_X,
@@ -307,6 +317,60 @@ def test_labels_and_non_contiguous_arrays(require_native, approach):
     assert rust.backend_used == "rust"
     assert_close(r_global, p_global)
     assert_close(r_local, p_local)
+
+
+@pytest.mark.parametrize(
+    "label_type,error_type",
+    [
+        (_RaisingNeLabel, TypeError),
+        (_ArrayNeLabel, ValueError),
+    ],
+)
+def test_object_labels_with_comparison_errors_preserve_python_error(
+    require_native, label_type, error_type
+):
+    data_x = array(
+        [label_type(1), label_type(2)] * 3,
+        dtype=object,
+    )
+    data_y = array([1, 2] * 3)
+    with pytest.raises(error_type) as python_error:
+        im.estimator(
+            data_x, data_y, measure="mi", approach="discrete", base=2
+        ).global_val()
+    with im.backend("auto"), pytest.raises(error_type) as auto_error:
+        im.estimator(
+            data_x, data_y, measure="mi", approach="discrete", base=2
+        ).global_val()
+    with im.backend("rust"), pytest.raises(error_type) as rust_error:
+        im.estimator(
+            data_x, data_y, measure="mi", approach="discrete", base=2
+        ).global_val()
+    assert str(auto_error.value) == str(python_error.value)
+    assert str(rust_error.value) == str(python_error.value)
+
+
+@pytest.mark.parametrize("has_nan", [False, True])
+def test_complex_labels_fall_back_and_route(require_native, caplog, has_nan):
+    data_x = array([1 + 0j, 1 + 0j, 2 + 0j, 2 + 0j, 1 + 0j, 1 + 0j, 2 + 0j, 2 + 0j])
+    if has_nan:
+        data_x[1] = complex(nan, 0)
+    data_y = array(MI_Y)
+    python = im.estimator(data_x, data_y, measure="mi", approach="discrete", base=2)
+    p_global = python.global_val()
+    caplog.clear()
+    with caplog.at_level(logging.WARNING), im.backend("auto"):
+        auto = im.estimator(data_x, data_y, measure="mi", approach="discrete", base=2)
+        r_global = auto.global_val()
+    if has_nan:
+        assert auto.backend_used == "python"
+        assert any(
+            "NaN labels are not supported" in m for m in _warning_messages(caplog)
+        )
+        assert_close(r_global, p_global)
+    else:
+        assert auto.backend_used == "rust"
+        assert_close(r_global, p_global)
 
 
 def test_cmi_joint_cond_tuple(require_native):
@@ -511,6 +575,8 @@ def test_chao_wang_jost_warning_matches_python(require_native, caplog, measure):
         (2.0, None),
         (0, None),
         (0.25, None),
+        (True, None),
+        (False, None),
         ("jeffrey", 1),
         ("jeffrey", 2),
         ("min-max", 5),
@@ -876,16 +942,20 @@ def test_nan_labels_fall_back_with_warning(
     )
 
 
+@pytest.mark.parametrize("measure", ["mi", "cmi"])
 @pytest.mark.parametrize(
     "approach,kwargs",
     [
         ("shrink", {}),
         ("bayes", {"alpha": "jeffrey"}),
         ("chao_wang_jost", {}),
+        ("bonachela", {}),
+        ("chao_shen", {}),
+        ("ansb", {}),
     ],
 )
 def test_capability_fallback_forces_python_nested_backend(
-    require_native, monkeypatch, approach, kwargs
+    require_native, monkeypatch, measure, approach, kwargs
 ):
     from infomeasure.backends import common
 
@@ -894,6 +964,9 @@ def test_capability_fallback_forces_python_nested_backend(
             "entropy.discrete.shrink",
             "entropy.discrete.bayes",
             "entropy.discrete.chao_wang_jost",
+            "entropy.discrete.bonachela",
+            "entropy.discrete.chao_shen",
+            "entropy.discrete.ansb",
         )
 
         def __getattr__(self, name):
@@ -905,14 +978,16 @@ def test_capability_fallback_forces_python_nested_backend(
                 return fail
             raise AttributeError(name)
 
+    cond_kwargs = {"cond": MI_Z} if measure == "cmi" else {}
     with im.backend("python"):
         python = im.estimator(
             MI_X,
             MI_Y,
-            measure="mi",
+            measure=measure,
             approach=approach,
             base=2,
             **kwargs,
+            **cond_kwargs,
         )
         p_global = python.global_val()
 
@@ -921,10 +996,11 @@ def test_capability_fallback_forces_python_nested_backend(
         auto = im.estimator(
             MI_X,
             MI_Y,
-            measure="mi",
+            measure=measure,
             approach=approach,
             base=2,
             **kwargs,
+            **cond_kwargs,
         )
         r_global = auto.global_val()
     assert auto.backend_used == "python"
@@ -937,10 +1013,11 @@ def test_capability_fallback_forces_python_nested_backend(
         im.estimator(
             MI_X,
             MI_Y,
-            measure="mi",
+            measure=measure,
             approach=approach,
             base=2,
             **kwargs,
+            **cond_kwargs,
         ).global_val()
 
 
@@ -983,6 +1060,97 @@ def test_non_1d_structural_fallback_forces_python(require_native, approach, kwar
             measure="mi",
             approach=approach,
             base=2,
+            **kwargs,
+        ).global_val()
+
+
+@pytest.mark.parametrize(
+    "approach,kwargs",
+    [
+        ("shrink", {}),
+        ("bayes", {"alpha": "jeffrey"}),
+        ("chao_wang_jost", {}),
+    ],
+)
+def test_cmi_non_1d_structural_fallback_forces_python(require_native, approach, kwargs):
+    data = array([[1, 2], [1, 2], [3, 4], [3, 4], [1, 2], [1, 2], [3, 4], [3, 4]])
+    with im.backend("python"):
+        python = im.estimator(
+            data,
+            MI_Y,
+            measure="cmi",
+            approach=approach,
+            base=2,
+            cond=MI_Z,
+            **kwargs,
+        )
+        p_global = python.global_val()
+    with im.backend("auto"):
+        auto = im.estimator(
+            data,
+            MI_Y,
+            measure="cmi",
+            approach=approach,
+            base=2,
+            cond=MI_Z,
+            **kwargs,
+        )
+        r_global = auto.global_val()
+    assert auto.backend_used == "python"
+    assert_close(r_global, p_global)
+    with im.backend("rust"), pytest.raises(UnsupportedBackendOperationError):
+        im.estimator(
+            data,
+            MI_Y,
+            measure="cmi",
+            approach=approach,
+            base=2,
+            cond=MI_Z,
+            **kwargs,
+        ).global_val()
+
+
+@pytest.mark.parametrize(
+    "approach,kwargs",
+    [
+        ("shrink", {}),
+        ("bonachela", {}),
+        ("chao_wang_jost", {}),
+        ("bayes", {"alpha": "jeffrey"}),
+    ],
+)
+def test_cmi_2d_condition_falls_back(require_native, approach, kwargs):
+    cond = array([[0, 0], [0, 0], [1, 1], [1, 1], [0, 0], [0, 0], [1, 1], [1, 1]])
+    python = im.estimator(
+        MI_X,
+        MI_Y,
+        measure="cmi",
+        approach=approach,
+        base=2,
+        cond=cond,
+        **kwargs,
+    )
+    p_global = python.global_val()
+    with im.backend("auto"):
+        auto = im.estimator(
+            MI_X,
+            MI_Y,
+            measure="cmi",
+            approach=approach,
+            base=2,
+            cond=cond,
+            **kwargs,
+        )
+        assert_close(auto.global_val(), p_global)
+    assert auto.backend_used == "python"
+    with im.backend("rust"), pytest.raises(UnsupportedBackendOperationError):
+        im.estimator(
+            MI_X,
+            MI_Y,
+            measure="cmi",
+            approach=approach,
+            base=2,
+            cond=cond,
             **kwargs,
         ).global_val()
 
