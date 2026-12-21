@@ -1,7 +1,7 @@
 """Shared helpers for native estimator adapters."""
 
 from numpy import ascontiguousarray, int32, log, unique, zeros
-from numpy import float64
+from numpy import float64, isfinite, where
 
 from ..utils.exceptions import BackendUnavailableError
 from .models import BackendResult
@@ -36,13 +36,30 @@ def convert_result(native_global, local_nats, base):
     """Scale a native natural-log result into the Python estimator's base."""
     scale = entropy_scale(base)
     if scale == 0.0:
-        local_values = (
-            None if local_nats is None else zeros(len(local_nats), dtype=float64)
-        )
-        return BackendResult(0.0, local_values, "rust")
+        # Base 0 maps defined finite values to 0, while non-finite native
+        # results (e.g. undefined estimators) must be preserved.
+        native_value = float(native_global)
+        global_value = 0.0 if isfinite(native_value) else native_value
+        if local_nats is None:
+            local_values = None
+        elif isfinite(local_nats).all():
+            local_values = zeros(len(local_nats), dtype=float64)
+        else:
+            local_values = where(isfinite(local_nats), 0.0, local_nats).astype(
+                float64, copy=False
+            )
+        return BackendResult(global_value, local_values, "rust")
 
     local_values = None if local_nats is None else local_nats * scale
     return BackendResult(float(native_global) * scale, local_values, "rust")
+
+
+def native_unavailable_error() -> BackendUnavailableError:
+    """Return the standard missing-native-extension error."""
+    return BackendUnavailableError(
+        "The Rust backend is not installed. Install a native infomeasure "
+        "wheel for this platform or select the Python backend."
+    )
 
 
 def native_for(selected_backend: str, capability: str):
@@ -50,10 +67,7 @@ def native_for(selected_backend: str, capability: str):
     native = load_native()
     if native is None:
         if selected_backend == "rust":
-            raise BackendUnavailableError(
-                "The Rust backend is not installed. Install a native infomeasure "
-                "wheel for this platform or select the Python backend."
-            )
+            raise native_unavailable_error()
         return None
     if capability not in native_capabilities(native):
         return unsupported(

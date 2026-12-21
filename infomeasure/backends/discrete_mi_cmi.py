@@ -1,6 +1,7 @@
 """Adapters for native discrete mutual and conditional mutual information."""
 
 import sys
+from dataclasses import dataclass
 from math import isfinite, isinf
 from numbers import Real
 
@@ -13,7 +14,14 @@ from .common import (
     native_for,
     unsupported,
 )
-from .models import BackendResult
+from .models import NOT_APPLICABLE, BackendResult
+from .protocol import (
+    LocalNats,
+    NativeArray,
+    NativeOperation,
+    native_arrays,
+    register_operation,
+)
 from .registry import register_adapter
 
 _FALLBACK = object()
@@ -502,6 +510,334 @@ def _bayes_cmi_adapter(estimator, selected_backend):
     return _bayes(estimator, selected_backend, True)
 
 
+@dataclass(frozen=True)
+class _PreparedMI:
+    series: tuple[NativeArray, ...]
+    cond: NativeArray | None
+    n: int
+
+
+@dataclass(frozen=True)
+class _PreparedBayesMI:
+    series: tuple[NativeArray, ...]
+    cond: NativeArray | None
+    n: int
+    alpha_kind: str
+    alpha_value: float
+    k_override: int | None
+
+
+def _descriptor_args(descriptors):
+    return tuple(
+        (buffer.address, buffer.length, buffer.dtype) for buffer in descriptors
+    )
+
+
+def _cond_args(cond):
+    return (cond.address, cond.length, cond.dtype)
+
+
+def _raw_mi_arrays(estimator, cmi):
+    data = estimator.data
+    if cmi:
+        if len(data) != 2:
+            return None
+        arrays = (data[0], data[1], estimator.cond)
+    else:
+        arrays = tuple(data)
+    if not arrays or any(not isinstance(array, ndarray) for array in arrays):
+        return None
+    return arrays
+
+
+def _prepare_mi_series(estimator, cmi):
+    arrays = _raw_mi_arrays(estimator, cmi)
+    if arrays is None:
+        return NOT_APPLICABLE
+    if not _supported_base(estimator.base):
+        return NOT_APPLICABLE
+    descriptors = native_arrays(arrays)
+    if descriptors is None:
+        return NOT_APPLICABLE
+    n = descriptors[0].length
+    if any(buffer.length != n for buffer in descriptors):
+        return NOT_APPLICABLE
+    if cmi:
+        return _PreparedMI(descriptors[:2], descriptors[2], n)
+    return _PreparedMI(descriptors, None, n)
+
+
+def _prepare_bayes_mi(estimator, cmi):
+    prepared = _prepare_mi_series(estimator, cmi)
+    if prepared is NOT_APPLICABLE:
+        return NOT_APPLICABLE
+    raw_alpha = estimator.alpha
+    alpha_spec = _bayes_alpha_kind(raw_alpha)
+    if alpha_spec is None:
+        return NOT_APPLICABLE
+    alpha_kind, alpha_value = alpha_spec
+    k_override = estimator.K
+    if k_override is not None:
+        if k_override > _MAX_USIZE:
+            return NOT_APPLICABLE
+        k_override = int(k_override)
+    n_bound = prepared.n
+    k_bound = max(n_bound, k_override or 0, 1)
+    if isinstance(raw_alpha, int) and not isinstance(raw_alpha, bool):
+        if raw_alpha > _INT64_MAX - n_bound:
+            return NOT_APPLICABLE
+    if alpha_kind == "value":
+        if not isfinite(alpha_value) or alpha_value < 0:
+            return NOT_APPLICABLE
+        if isinf(alpha_value * k_bound) or isinf(alpha_value + k_bound):
+            return NOT_APPLICABLE
+    if k_override == 0 and alpha_kind in ("sch-grass", "min-max"):
+        return NOT_APPLICABLE
+    return _PreparedBayesMI(
+        prepared.series,
+        prepared.cond,
+        prepared.n,
+        alpha_kind,
+        alpha_value,
+        k_override,
+    )
+
+
+def _mi_global_invoker(method, cmi):
+    def invoke(native, prepared, estimator):
+        series_args = _descriptor_args(prepared.series)
+        fn = getattr(native, method)
+        if cmi:
+            return fn(series_args, _cond_args(prepared.cond), prepared.n)
+        return fn(series_args, prepared.n)
+
+    return invoke
+
+
+def _mi_local_invoker(method, cmi):
+    def invoke(native, prepared, estimator):
+        local_nats = empty(prepared.n, dtype=float64)
+        series_args = _descriptor_args(prepared.series)
+        fn = getattr(native, method)
+        local_ptr = int(local_nats.ctypes.data)
+        if cmi:
+            global_nats = fn(
+                series_args, _cond_args(prepared.cond), prepared.n, local_ptr
+            )
+        else:
+            global_nats = fn(series_args, prepared.n, local_ptr)
+        return LocalNats(local_nats, global_nats)
+
+    return invoke
+
+
+def _mi_bayes_global(native, prepared, estimator, cmi):
+    series_args = _descriptor_args(prepared.series)
+    if cmi:
+        return native.cmi_discrete_bayes_global(
+            series_args,
+            _cond_args(prepared.cond),
+            prepared.n,
+            prepared.alpha_kind,
+            prepared.alpha_value,
+            prepared.k_override,
+        )
+    return native.mi_discrete_bayes_global(
+        series_args,
+        prepared.n,
+        prepared.alpha_kind,
+        prepared.alpha_value,
+        prepared.k_override,
+    )
+
+
+def _mi_ansb_global(native, prepared, estimator, cmi):
+    """Run MI/CMI ANSB with Python-owned warning/undefined handling.
+
+    Native descriptor contract: returns ``(global_nats, k_values)`` where
+    ``k_values`` has one unique-count entry per legacy space (marginal series
+    and joint for MI; ``(X,Z)``, ``(Y,Z)``, ``(X,Y,Z)`` and ``Z`` for CMI).
+    The native call must be safe when any space has no coincidences (N == K),
+    e.g. return a non-finite scalar; Python discards it and returns NaN after
+    emitting the existing warnings.
+    """
+    method = "cmi_discrete_ansb_global" if cmi else "mi_discrete_ansb_global"
+    fn = getattr(native, method)
+    series_args = _descriptor_args(prepared.series)
+    if cmi:
+        result = fn(series_args, _cond_args(prepared.cond), prepared.n)
+    else:
+        result = fn(series_args, prepared.n)
+    if not isinstance(result, tuple) or len(result) != 2:
+        raise RuntimeError(
+            "Native ANSB MI/CMI entry point must return (global_nats, k_values)."
+        )
+    global_nats, k_values = result
+    threshold = estimator.undersampled
+    undefined = False
+    for k in k_values:
+        ratio = prepared.n / k if k > 0 else float("inf")
+        if ratio > threshold:
+            logger.warning(
+                "Data is not sufficiently undersampled "
+                f"(N/K = {ratio:.3f} > {threshold}), "
+                "so calculation may diverge..."
+            )
+        if prepared.n - k == 0:
+            logger.warning("No coincidences in data - ANSB estimator is undefined")
+            undefined = True
+    if undefined:
+        return float("nan")
+    return global_nats
+
+
+def _mi_chao_wang_jost_global(native, prepared, estimator, cmi):
+    """Run MI/CMI CWJ with native diagnostic tuple contract.
+
+    Native descriptor contract: returns ``(global_nats, group_stats)`` with
+    one ``(f1, f2)`` singleton/doubleton pair per legacy space; Python owns
+    the warning text.
+    """
+    method = (
+        "cmi_discrete_chao_wang_jost_global"
+        if cmi
+        else "mi_discrete_chao_wang_jost_global"
+    )
+    fn = getattr(native, method)
+    series_args = _descriptor_args(prepared.series)
+    if cmi:
+        result = fn(series_args, _cond_args(prepared.cond), prepared.n)
+    else:
+        result = fn(series_args, prepared.n)
+    if not isinstance(result, tuple) or len(result) != 2:
+        raise RuntimeError(
+            "Native Chao-Wang-Jost MI/CMI entry point must return "
+            "(global_nats, group_stats)."
+        )
+    global_nats, group_stats = result
+    for f1, f2 in group_stats:
+        if f1 == 0 and f2 == 0:
+            logger.warning(
+                "There are no singletons and doubletons in the data, "
+                "the corrections becomes negible."
+            )
+    return global_nats
+
+
+def _register_lazy_mi_cmi():
+    from ..estimators.mutual_information.ansb import (
+        AnsbCMIEstimator,
+        AnsbMIEstimator,
+    )
+    from ..estimators.mutual_information.bayes import (
+        BayesCMIEstimator,
+        BayesMIEstimator,
+    )
+    from ..estimators.mutual_information.bonachela import (
+        BonachelaCMIEstimator,
+        BonachelaMIEstimator,
+    )
+    from ..estimators.mutual_information.chao_shen import (
+        ChaoShenCMIEstimator,
+        ChaoShenMIEstimator,
+    )
+    from ..estimators.mutual_information.chao_wang_jost import (
+        ChaoWangJostCMIEstimator,
+        ChaoWangJostMIEstimator,
+    )
+    from ..estimators.mutual_information.discrete import (
+        DiscreteCMIEstimator,
+        DiscreteMIEstimator,
+    )
+    from ..estimators.mutual_information.grassberger import (
+        GrassbergerCMIEstimator,
+        GrassbergerMIEstimator,
+    )
+    from ..estimators.mutual_information.miller_madow import (
+        MillerMadowCMIEstimator,
+        MillerMadowMIEstimator,
+    )
+    from ..estimators.mutual_information.shrink import (
+        ShrinkCMIEstimator,
+        ShrinkMIEstimator,
+    )
+    from ..estimators.mutual_information.zhang import (
+        ZhangCMIEstimator,
+        ZhangMIEstimator,
+    )
+
+    approach_classes = {
+        "mle": (DiscreteMIEstimator, DiscreteCMIEstimator),
+        "miller_madow": (MillerMadowMIEstimator, MillerMadowCMIEstimator),
+        "shrink": (ShrinkMIEstimator, ShrinkCMIEstimator),
+        "grassberger": (GrassbergerMIEstimator, GrassbergerCMIEstimator),
+        "zhang": (ZhangMIEstimator, ZhangCMIEstimator),
+        "ansb": (AnsbMIEstimator, AnsbCMIEstimator),
+        "bonachela": (BonachelaMIEstimator, BonachelaCMIEstimator),
+        "chao_shen": (ChaoShenMIEstimator, ChaoShenCMIEstimator),
+        "chao_wang_jost": (ChaoWangJostMIEstimator, ChaoWangJostCMIEstimator),
+        "bayes": (BayesMIEstimator, BayesCMIEstimator),
+    }
+    local_approaches = {"mle", "miller_madow", "shrink", "grassberger", "zhang"}
+
+    for approach, (mi_class, cmi_class) in approach_classes.items():
+        for cmi, estimator_type in ((False, mi_class), (True, cmi_class)):
+            namespace = "cmi" if cmi else "mi"
+            root = f"{namespace}.discrete.{approach}"
+            method_prefix = f"{namespace}_discrete_{approach}"
+            kwargs = {
+                "estimator_type": estimator_type,
+                "capability": root,
+                "global_capability": f"{root}.global",
+            }
+            if approach in local_approaches:
+                kwargs["prepare"] = _make_prepare(cmi)
+                kwargs["invoke_global"] = _mi_global_invoker(
+                    f"{method_prefix}_global", cmi
+                )
+                kwargs["invoke_local"] = _mi_local_invoker(
+                    f"{method_prefix}_local", cmi
+                )
+                kwargs["local_capability"] = f"{root}.local"
+            else:
+                kwargs["prepare"] = _make_prepare(cmi, bayes=approach == "bayes")
+                if approach == "bayes":
+                    kwargs["invoke_global"] = _make_bayes_invoker(cmi)
+                elif approach == "ansb":
+                    kwargs["invoke_global"] = _make_ansb_invoker(cmi)
+                elif approach == "chao_wang_jost":
+                    kwargs["invoke_global"] = _make_cwj_invoker(cmi)
+                else:
+                    kwargs["invoke_global"] = _mi_global_invoker(
+                        f"{method_prefix}_global", cmi
+                    )
+            register_operation(NativeOperation(**kwargs))
+
+
+def _make_prepare(cmi, bayes=False):
+    if bayes:
+        return lambda estimator: _prepare_bayes_mi(estimator, cmi)
+    return lambda estimator: _prepare_mi_series(estimator, cmi)
+
+
+def _make_bayes_invoker(cmi):
+    return lambda native, prepared, estimator: _mi_bayes_global(
+        native, prepared, estimator, cmi
+    )
+
+
+def _make_ansb_invoker(cmi):
+    return lambda native, prepared, estimator: _mi_ansb_global(
+        native, prepared, estimator, cmi
+    )
+
+
+def _make_cwj_invoker(cmi):
+    return lambda native, prepared, estimator: _mi_chao_wang_jost_global(
+        native, prepared, estimator, cmi
+    )
+
+
 def register():
     """Register adapters for discrete mutual and conditional mutual information."""
     from ..estimators.mutual_information.ansb import (
@@ -544,6 +880,8 @@ def register():
         ZhangCMIEstimator,
         ZhangMIEstimator,
     )
+
+    _register_lazy_mi_cmi()
 
     operations = {
         DiscreteMIEstimator: _local_adapter("mi.discrete.mle", "mi_discrete_mle"),

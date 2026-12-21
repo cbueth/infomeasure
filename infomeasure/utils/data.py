@@ -130,6 +130,76 @@ class DiscreteData:
         return dict(zip(self.uniq, self.probabilities))
 
 
+class LazyDiscreteData:
+    """Lazy view over raw observations backing a :class:`DiscreteData`.
+
+    Construction is O(1): it only validates that the input is non-empty and
+    stores the borrowed array.  ``np.unique(..., return_counts=True)`` is run
+    only when metadata (``uniq``, ``counts``, ``K``, ``probabilities``,
+    ``distribution_dict``) is actually requested, which happens on Python paths
+    or explicit metadata access, never on a native global-only calculation.
+
+    Snapshot semantics: because the input array is borrowed rather than
+    copied (a copy would violate the O(1) preparation requirement), in-place
+    mutation of the caller's array after construction is observed by the first
+    materialization.  Callers that need an immutable snapshot must pass a
+    copy or access ``estimator.data`` before mutating the source array.
+
+    The resolved object is a regular :class:`DiscreteData`; all public
+    attributes are forwarded unchanged.
+    """
+
+    __slots__ = ("_raw", "_resolved")
+
+    def __init__(self, data: ndarray):
+        data = asarray(data)
+        if len(data) == 0:
+            raise ValueError(
+                f"`data` must not be empty, got {data} with shape {data.shape} instead."
+            )
+        self._raw = data
+        self._resolved = None
+
+    @classmethod
+    def from_data(cls, data: ndarray) -> "LazyDiscreteData":
+        """Create a lazy holder from raw observations."""
+        return cls(data)
+
+    def resolve(self) -> DiscreteData:
+        """Materialize and cache the underlying :class:`DiscreteData`."""
+        if self._resolved is None:
+            self._resolved = DiscreteData.from_data(self._raw)
+        return self._resolved
+
+    @property
+    def data(self) -> ndarray:
+        return self._raw
+
+    @property
+    def N(self) -> int:
+        return len(self._raw)
+
+    @property
+    def uniq(self) -> ndarray:
+        return self.resolve().uniq
+
+    @property
+    def counts(self) -> ndarray:
+        return self.resolve().counts
+
+    @property
+    def K(self) -> int:
+        return self.resolve().K
+
+    @property
+    def probabilities(self) -> ndarray:
+        return self.resolve().probabilities
+
+    @property
+    def distribution_dict(self) -> dict:
+        return self.resolve().distribution_dict
+
+
 @dataclass(frozen=True)
 class StatisticalTestResult:
     """Comprehensive statistical test result containing *p*-value, *t*-score,

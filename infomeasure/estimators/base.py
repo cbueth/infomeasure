@@ -20,8 +20,9 @@ from numpy import sum as np_sum
 from .mixins import StatisticalTestingMixin, EffectiveValueMixin
 from .. import Config
 from ..backends import BackendResult, calculate_with_backend
+from ..backends.models import ResultRequest
 from ..utils.config import logger
-from ..utils.data import DiscreteData
+from ..utils.data import DiscreteData, LazyDiscreteData
 from ..utils.exceptions import TheoreticalInconsistencyError
 from ..utils.types import EstimatorType, LogBaseType
 from .utils.normalize import normalize_data_0_1
@@ -74,6 +75,11 @@ class Estimator(Generic[EstimatorType], ABC):
         self.res_local = None
         self.base = base
         self.backend_used = None
+        # Protocol-v2 handle state.  Legacy results use ``local_state`` "legacy"
+        # and keep the historical Python extraction behavior.
+        self._local_loader = None
+        self._local_state = "legacy"
+        self._local_unavailable_error = None
 
     @final
     def calculate(self) -> None:
@@ -81,23 +87,19 @@ class Estimator(Generic[EstimatorType], ABC):
 
         Estimate the measure and store the results in the attributes.
         """
-        backend_result = calculate_with_backend(self)
+        self._calculate_requested(ResultRequest.GLOBAL)
+
+    def _calculate_requested(self, request: ResultRequest) -> None:
+        """Calculate for an internal request intent without changing public API."""
+        backend_result = calculate_with_backend(self, request)
         if isinstance(backend_result, BackendResult):
-            self.backend_used = backend_result.backend
-            self.res_global = backend_result.global_value
-            self.res_local = backend_result.local_values
-            if self.res_local is not None:
-                logger.debug(
-                    f"Global: {self.res_global:.4e}, "
-                    # show the first max 5 local values
-                    f"Local: {', '.join([f'{x:.2e}' for x in self.res_local[:5]])}"
-                    f"{', ...' if len(self.res_local) > 5 else ''}"
-                )
-            else:
-                logger.debug(f"Global: {self.res_global:.4e}")
+            self._install_backend_result(backend_result)
             return
 
         self.backend_used = "python"
+        self._local_loader = None
+        self._local_state = "legacy"
+        self._local_unavailable_error = None
         results = self._calculate()
         if isinstance(results, ndarray):
             if results.ndim != 1:
@@ -119,6 +121,39 @@ class Estimator(Generic[EstimatorType], ABC):
             raise RuntimeError(
                 f"Invalid result type {type(results)} for {self.__class__.__name__}."
             )
+
+    def _install_backend_result(self, backend_result: BackendResult) -> None:
+        """Store a backend result, preserving legacy result semantics exactly."""
+        self.backend_used = backend_result.backend
+        self._local_loader = backend_result.local_loader
+        self._local_state = backend_result.local_state
+        self._local_unavailable_error = backend_result.local_unavailable_error
+
+        if backend_result.local_state == "legacy":
+            # Historical behavior: adapters own both fields, including resetting
+            # local values to ``None`` on recalculation.
+            self.res_global = backend_result.global_value
+            self.res_local = backend_result.local_values
+        else:
+            if backend_result.global_value is not None:
+                self.res_global = backend_result.global_value
+            if backend_result.local_values is not None:
+                self.res_local = backend_result.local_values
+            else:
+                self.res_local = None
+            if self.res_global is None and self.res_local is not None:
+                # Local-first result without an explicit native global value.
+                self.res_global = float(np_mean(self.res_local))
+
+        if self.res_local is not None:
+            logger.debug(
+                f"Global: {self.res_global:.4e}, "
+                # show the first max 5 local values
+                f"Local: {', '.join([f'{x:.2e}' for x in self.res_local[:5]])}"
+                f"{', ...' if len(self.res_local) > 5 else ''}"
+            )
+        elif self.res_global is not None:
+            logger.debug(f"Global: {self.res_global:.4e}")
 
     @final
     def result(self) -> float:
@@ -162,33 +197,100 @@ class Estimator(Generic[EstimatorType], ABC):
         io.UnsupportedOperation
             If the local values are not available.
         """
-        if self.global_val() is not None and self.res_local is None:
+        if self.res_local is None:
+            if self.res_global is None:
+                # Ask for local values directly so a native local entry point
+                # can compute locals once and derive the global value from them.
+                self._calculate_requested(ResultRequest.LOCAL)
+            if self.res_local is None:
+                if self._local_loader is not None:
+                    self._load_local_values()
+                else:
+                    self._extract_local_values_fallback()
+            if self.res_local is not None:
+                self._warn_on_local_mean_mismatch()
+        return self.res_local
+
+    def _load_local_values(self) -> None:
+        """Invoke a lazy native local loader, populating ``res_local`` once."""
+        loader = self._local_loader
+        try:
+            local_result = loader()
+        except BaseException:
+            # Failed validation or a native runtime error leaves caches as they
+            # were (res_local remains unset); the loader stays available for a
+            # later explicit attempt, but Python is never retried instead.
+            raise
+        values = local_result.local_values
+        if not isinstance(values, ndarray) or values.ndim != 1:
+            raise RuntimeError(
+                "Local values must be a 1D array. "
+                f"Received {type(values)} with shape "
+                f"{getattr(values, 'shape', None)}."
+            )
+        self.res_local = values
+        if self.res_global is None:
+            if local_result.global_value is not None:
+                self.res_global = local_result.global_value
+            else:
+                self.res_global = float(np_mean(values))
+        self._local_loader = None
+        self._local_state = "loaded"
+
+    def _extract_local_values_fallback(self) -> None:
+        """Preserve Python/legacy local extraction and unavailable errors."""
+        if self._local_state == "unavailable_estimator":
+            # A protocol-native result declared that this estimator has no
+            # local values.  Raise the exact estimator-specific error without
+            # running any Python extraction work after the Rust call started.
+            if self._local_unavailable_error is not None:
+                raise self._local_unavailable_error()
+            raise UnsupportedOperation(
+                f"Local values are not available for {self.__class__.__name__}."
+            )
+        if self._local_state == "unavailable_backend":
+            raise UnsupportedOperation(
+                f"Local values are not available for {self.__class__.__name__} "
+                "from the Rust backend."
+            )
+        if self.res_global is None:
+            self.global_val()
+            if self.res_local is None and self._local_loader is not None:
+                self._load_local_values()
+                return
+        if self.res_global is not None and self.res_local is None:
+            # Legitimate legacy behavior: legacy adapters without protocol
+            # local metadata still use the estimator's Python extraction path.
             try:
-                self.res_local = self._extract_local_values()
+                values = self._extract_local_values()
             except NotImplementedError:
                 raise UnsupportedOperation(
                     f"Local values are not available for {self.__class__.__name__}."
                 )
-            # check absolute and relative difference
-            if (
-                abs(np_mean(self.res_local) - self.res_global) > 1e-10
-                and abs((np_mean(self.res_local) - self.res_global) / self.res_global)
-                > 1e-5
-            ):
-                message = (
-                    f"Mean of local values {np_mean(self.res_local)} "
-                    f"does not match the global value {self.res_global} "
-                    f"for {self.__class__.__name__}. "
-                    f"Diff: {np_mean(self.res_local) - self.res_global:.2e}. "
-                    + (
-                        f"As you are using {len(self.data)} random variables, "
-                        f"this is likely a numerical error."
-                        if (isinstance(self.data, tuple) and len(self.data) > 5)
-                        else ""
-                    )
+            self.res_local = values
+
+    def _warn_on_local_mean_mismatch(self) -> None:
+        """Preserve the historical local/global consistency warning."""
+        if self.res_local is None or self.res_global is None:
+            return
+        if (
+            abs(np_mean(self.res_local) - self.res_global) > 1e-10
+            and abs((np_mean(self.res_local) - self.res_global) / self.res_global)
+            > 1e-5
+        ):
+            message = (
+                f"Mean of local values {np_mean(self.res_local)} "
+                f"does not match the global value {self.res_global} "
+                f"for {self.__class__.__name__}. "
+                f"Diff: {np_mean(self.res_local) - self.res_global:.2e}. "
+                + (
+                    f"As you are using {len(self.data)} random variables, "
+                    f"this is likely a numerical error."
+                    if (isinstance(self.data, tuple) and len(self.data) > 5)
+                    else ""
                 )
-                logger.warning(message)
-        return self.res_local
+            )
+            logger.warning(message)
 
     @abstractmethod
     def _calculate(self) -> float | ndarray[float]:
@@ -344,8 +446,10 @@ class EntropyEstimator(Estimator["EntropyEstimator"], ABC):
                 "Tuples for joint variables are not supported. "
                 "For (joint) entropy, just pass one argument."
             )
-        # Convert to arrays if they are not already
-        self.data = tuple(
+        # Convert to arrays if they are not already.  Keep this in a local so
+        # subclasses with a lazy ``data`` property (discrete estimators) are not
+        # forced to materialize DiscreteData during construction.
+        converted = tuple(
             asarray(var)
             if not isinstance(var, tuple)
             else tuple(asarray(d) for d in var)
@@ -353,12 +457,13 @@ class EntropyEstimator(Estimator["EntropyEstimator"], ABC):
         )
 
         # differing lengths are allowed for cross-entropy, but not inside joint RVs
-        for var in self.data:
+        for var in converted:
             if isinstance(var, tuple) and any(len(d) != len(var[0]) for d in var):
                 raise ValueError(
                     "All elements of a joint random variable must have the same length."
                 )
 
+        self.data = converted
         super().__init__(base=base)
 
     def local_vals(self):
@@ -377,8 +482,11 @@ class EntropyEstimator(Estimator["EntropyEstimator"], ABC):
             If the local values are not available.
         """
         # Cross-entropy cannot be calculated locally:
-        # if _cross_entropy got overwritten, raise UnsupportedOperation
-        if len(self.data) > 1 and "_cross_entropy" in self.__class__.__dict__:
+        # if _cross_entropy got overwritten, raise UnsupportedOperation.
+        # Check raw inputs without materializing lazy discrete data.
+        raw = self._native_raw_inputs() if hasattr(self, "_native_raw_inputs") else None
+        n_vars = len(raw) if raw is not None else len(self.data)
+        if n_vars > 1 and "_cross_entropy" in self.__class__.__dict__:
             raise UnsupportedOperation(
                 "Local values can only be calculated for (joint) entropy, "
                 "not cross-entropy."
@@ -1171,15 +1279,97 @@ class DiscreteHEstimator(EntropyEstimator, ABC):
             self.backend_used = None
             self.res_global = None
             self.res_local = None
+            self._local_loader = None
+            self._local_state = "legacy"
+            self._local_unavailable_error = None
             return
 
         super().__init__(*args, **kwargs)
-        # warn if the data looks like a float array
+        # warn if the data looks like a float array (O(1) dtype checks only)
         self._check_data()
-        # reduce any joint space if applicable
-        self._reduce_space()
-        # Convert to PMF discrete data
-        self.data = tuple(DiscreteData.from_data(var) for var in self.data)
+        # Defer joint-space reduction and DiscreteData.from_data until Python
+        # calculation or metadata access.  Construction is O(1) per array.
+        self._setup_lazy_holders()
+
+    def _setup_lazy_holders(self):
+        """Prepare O(1) lazy holders and validation for raw inputs."""
+        raw = self._raw_inputs
+        if raw is None:
+            self._needs_reduction = None
+            self._lazy_values = None
+            return
+        reduce_flags = tuple(
+            (isinstance(var, ndarray) and var.ndim > 1) or isinstance(var, tuple)
+            for var in raw
+        )
+        if any(reduce_flags):
+            for var, red in zip(raw, reduce_flags):
+                if red:
+                    self._validate_reducible(var)
+        self._needs_reduction = reduce_flags
+        self._lazy_values = tuple(
+            None if red else LazyDiscreteData.from_data(var)
+            for var, red in zip(raw, reduce_flags)
+        )
+
+    @property
+    def data(self):
+        """Tuple of :class:`DiscreteData`, materialized lazily on first access.
+
+        Native adapters bypass this property through
+        :meth:`_native_raw_inputs`; Python calculations and public metadata
+        access get the exact same ``DiscreteData`` objects as before.
+
+        The source arrays are borrowed (no O(1) copy is possible), so in-place
+        mutation before the first materialization is observed when the data is
+        resolved.  See :class:`~infomeasure.utils.data.LazyDiscreteData`.
+        """
+        if self._discrete_data is None:
+            raw = self._raw_inputs
+            if raw is None:
+                raise AttributeError("Discrete data is not available.")
+            if self._needs_reduction is None:
+                self._setup_lazy_holders()
+            resolved = []
+            for index, var in enumerate(raw):
+                if self._needs_reduction[index]:
+                    var = reduce_joint_space(var)
+                    resolved.append(DiscreteData.from_data(var))
+                else:
+                    resolved.append(self._lazy_values[index].resolve())
+            self._discrete_data = tuple(resolved)
+        return self._discrete_data
+
+    @data.setter
+    def data(self, value):
+        value = tuple(value)
+        if value and all(isinstance(item, DiscreteData) for item in value):
+            self._raw_inputs = None
+            self._discrete_data = value
+        else:
+            self._raw_inputs = value
+            self._discrete_data = None
+        # Set by DiscreteHEstimator.__init__ after validation; absent while
+        # EntropyEstimator.__init__ performs the initial assignment.
+        self._needs_reduction = None
+        self._lazy_values = None
+
+    def _native_raw_inputs(self):
+        """Return raw observation arrays without touching ``self.data``."""
+        return self._raw_inputs
+
+    @staticmethod
+    def _validate_reducible(var):
+        """O(1) validation that used to happen inside eager _reduce_space."""
+        if isinstance(var, ndarray):
+            if var.ndim > 2:
+                raise ValueError("Data array must be 1D or 2D.")
+            if len(var) == 0:
+                raise ValueError("`data` must not be empty.")
+        elif isinstance(var, tuple):
+            for marginal in var:
+                if isinstance(marginal, ndarray) and len(marginal) == 0:
+                    raise ValueError("`data` must not be empty.")
 
     @classmethod
     def from_counts(
@@ -1243,64 +1433,23 @@ class DiscreteHEstimator(EntropyEstimator, ABC):
         Designed for discrete Entropy Estimators.
 
         """
-        for i_var in range(len(self.data)):
-            if (
-                isinstance(self.data[i_var], ndarray)
-                and self.data[i_var].dtype.kind == "f"
-            ):
+        raw = self._raw_inputs
+        if raw is None:
+            return
+        for i_var in range(len(raw)):
+            if isinstance(raw[i_var], ndarray) and raw[i_var].dtype.kind == "f":
                 logger.warning(
                     "The data looks like a float array ("
-                    f"{self.data[i_var].dtype}). "
+                    f"{raw[i_var].dtype}). "
                     "Make sure it is properly symbolized or discretized "
                     "for the entropy estimation."
                 )
-            elif isinstance(self.data[i_var], tuple) and any(
+            elif isinstance(raw[i_var], tuple) and any(
                 isinstance(marginal, ndarray) and marginal.dtype.kind == "f"
-                for marginal in self.data[i_var]
+                for marginal in raw[i_var]
             ):
                 logger.warning(
                     "Some of the data looks like a float array. "
                     "Make sure it is properly symbolized or discretized "
                     "for the entropy estimation."
                 )
-
-    def _reduce_space(self):
-        """
-        Reduces the dimensionality of the space by identifying regions that can be
-        collapsed based on the structure of the data.
-        Specifically, this method evaluates whether the entries in self.data are
-        multidimensional arrays or tuples, and if so, processes them to form a reduced
-        joint space representation.
-        This method is typically applied to datasets where co-occurrences or unique
-        configurations across variables need to be mapped to a simpler or more compact
-        representation.
-
-        Notes
-        -----
-        The discrete Shannon entropy calculations often do not depend on the
-        order of the data.
-        Consequently, reducing the data to a set of unique integers or enumerated joint
-        observations is enough for further statistical processing.
-        Multidimensional arrays and tuple entries are handled to enable joint reduction.
-
-        Attributes
-        ----------
-        data : iterable
-            An iterable containing the data to be processed.
-            The data can include multidimensional `ndarray` objects or
-            tuples representing variable entries. Upon processing, the
-            `data` attribute is modified to reflect its reduced form.
-        """
-        reduce = tuple(
-            (isinstance(var, ndarray) and var.ndim > 1) or isinstance(var, tuple)
-            for var in self.data
-        )
-        if any(reduce):
-            # As the discrete shannon entropy disregards the order of the data,
-            # we can reduce the values to unique integers.
-            # In case of having multiple random variables (tuple or list),
-            # this enumerates the unique co-occurrences.
-            self.data = tuple(
-                reduce_joint_space(var) if red else var
-                for var, red in zip(self.data, reduce)
-            )

@@ -1,8 +1,19 @@
 """Adapters for native discrete cross-entropy operations."""
 
+from dataclasses import dataclass
+from io import UnsupportedOperation
 from math import isfinite
 
-from numpy import ascontiguousarray, empty, iinfo, int32, int64, unique, uintp
+from numpy import (
+    ascontiguousarray,
+    empty,
+    iinfo,
+    int32,
+    int64,
+    ndarray,
+    unique,
+    uintp,
+)
 
 from ..utils.config import logger
 from .common import (
@@ -11,11 +22,23 @@ from .common import (
     native_for,
     unsupported,
 )
-from .models import BackendResult
+from .models import NOT_APPLICABLE, BackendResult
+from .protocol import (
+    NativeArray,
+    NativeOperation,
+    native_arrays,
+    register_operation,
+)
 from .registry import register_adapter
 
 _USIZE_MAX = int(iinfo(uintp).max)
 _INT64_MAX = int(iinfo(int64).max)
+
+
+def _cross_local_error():
+    return UnsupportedOperation(
+        "Local values can only be calculated for (joint) entropy, not cross-entropy."
+    )
 
 
 def _base_is_supported(base) -> bool:
@@ -209,11 +232,170 @@ def _bayes(estimator, selected_backend):
     )
 
 
+@dataclass(frozen=True)
+class _PreparedCrossEntropy:
+    p: NativeArray
+    q: NativeArray
+
+
+@dataclass(frozen=True)
+class _PreparedBayesCrossEntropy:
+    p: NativeArray
+    q: NativeArray
+    alpha_kind: str
+    alpha_value: float
+    k_override: int | None
+
+
+def _is_cross_entropy(estimator):
+    """Whether the estimator request is cross-entropy, without materializing data."""
+    raw = (
+        estimator._native_raw_inputs()
+        if hasattr(estimator, "_native_raw_inputs")
+        else None
+    )
+    if raw is not None:
+        return len(raw) == 2
+    return len(estimator.data) == 2
+
+
+def _prepare_cross_descriptors(estimator):
+    raw = estimator._native_raw_inputs()
+    if raw is None or len(raw) != 2:
+        return NOT_APPLICABLE
+    if not _base_is_supported(estimator.base):
+        return NOT_APPLICABLE
+    descriptors = native_arrays(raw)
+    if descriptors is None:
+        return NOT_APPLICABLE
+    return _PreparedCrossEntropy(*descriptors)
+
+
+def _numeric_alpha_descriptors(alpha, p_n, q_n, k_override):
+    max_n = max(p_n, q_n)
+    if isinstance(alpha, int) and not isinstance(alpha, bool):
+        if alpha < 0 or alpha > _INT64_MAX - max_n:
+            return NotImplemented
+    value = float(alpha)
+    if not isfinite(value) or value < 0:
+        return NotImplemented
+    k_bound = k_override if k_override is not None else max_n
+    for n in (p_n, q_n):
+        if not isfinite(n + k_bound * value):
+            return NotImplemented
+    return value
+
+
+def _prepare_bayes_cross_entropy(estimator):
+    alpha_kind, alpha_raw = _bayes_alpha_kind(estimator.alpha)
+    k_override = _count_override(estimator.K_param)
+    if k_override is NotImplemented:
+        return NOT_APPLICABLE
+    raw = estimator._native_raw_inputs()
+    if raw is None or len(raw) != 2:
+        return NOT_APPLICABLE
+    if alpha_kind == "value":
+        p_n = len(raw[0]) if isinstance(raw[0], ndarray) else 0
+        q_n = len(raw[1]) if isinstance(raw[1], ndarray) else 0
+        if not p_n or not q_n:
+            return NOT_APPLICABLE
+        alpha_value = _numeric_alpha_descriptors(alpha_raw, p_n, q_n, k_override)
+        if alpha_value is NotImplemented:
+            return NOT_APPLICABLE
+    else:
+        alpha_value = alpha_raw
+    if k_override == 0 and alpha_kind in ("sch-grass", "min-max"):
+        return NOT_APPLICABLE
+    if not _base_is_supported(estimator.base):
+        return NOT_APPLICABLE
+    descriptors = native_arrays(raw)
+    if descriptors is None:
+        return NOT_APPLICABLE
+    return _PreparedBayesCrossEntropy(
+        descriptors[0], descriptors[1], alpha_kind, alpha_value, k_override
+    )
+
+
+def _cross_entropy_global_invoker(method):
+    def invoke(native, prepared, estimator):
+        global_nats, common_support = getattr(native, method)(
+            prepared.p.address,
+            prepared.p.length,
+            prepared.p.dtype,
+            prepared.q.address,
+            prepared.q.length,
+            prepared.q.dtype,
+        )
+        if not common_support:
+            logger.warning("No common support between the two distributions.")
+            return 0.0
+        return global_nats
+
+    return invoke
+
+
+def _cross_entropy_bayes_global(native, prepared, estimator):
+    global_nats, common_support = native.discrete_cross_entropy_bayes_global(
+        prepared.p.address,
+        prepared.p.length,
+        prepared.p.dtype,
+        prepared.q.address,
+        prepared.q.length,
+        prepared.q.dtype,
+        prepared.alpha_kind,
+        prepared.alpha_value,
+        prepared.k_override,
+    )
+    if not common_support:
+        logger.warning("No common support between the two distributions.")
+        return 0.0
+    return global_nats
+
+
+def _register_lazy_cross_entropy():
+    from ..estimators.entropy.bayes import BayesEntropyEstimator
+    from ..estimators.entropy.discrete import DiscreteEntropyEstimator
+    from ..estimators.entropy.miller_madow import MillerMadowEntropyEstimator
+
+    operations = {
+        DiscreteEntropyEstimator: (
+            "mle",
+            _prepare_cross_descriptors,
+            _cross_entropy_global_invoker("discrete_cross_entropy_mle_global"),
+        ),
+        MillerMadowEntropyEstimator: (
+            "miller_madow",
+            _prepare_cross_descriptors,
+            _cross_entropy_global_invoker("discrete_cross_entropy_miller_madow_global"),
+        ),
+        BayesEntropyEstimator: (
+            "bayes",
+            _prepare_bayes_cross_entropy,
+            _cross_entropy_bayes_global,
+        ),
+    }
+    for estimator_type, (approach, prepare, invoke_global) in operations.items():
+        root = f"cross_entropy.discrete.{approach}"
+        register_operation(
+            NativeOperation(
+                estimator_type=estimator_type,
+                capability=root,
+                prepare=prepare,
+                invoke_global=invoke_global,
+                global_capability=f"{root}.global",
+                predicate=_is_cross_entropy,
+                local_unavailable_error=_cross_local_error,
+            )
+        )
+
+
 def register():
     """Register cross-entropy adapters for supported discrete estimators."""
     from ..estimators.entropy.bayes import BayesEntropyEstimator
     from ..estimators.entropy.discrete import DiscreteEntropyEstimator
     from ..estimators.entropy.miller_madow import MillerMadowEntropyEstimator
+
+    _register_lazy_cross_entropy()
 
     operations = {
         DiscreteEntropyEstimator: _mle,
@@ -221,8 +403,4 @@ def register():
         BayesEntropyEstimator: _bayes,
     }
     for estimator_type, adapter in operations.items():
-        register_adapter(
-            estimator_type,
-            adapter,
-            predicate=lambda estimator: len(estimator.data) == 2,
-        )
+        register_adapter(estimator_type, adapter, predicate=_is_cross_entropy)
