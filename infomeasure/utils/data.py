@@ -142,7 +142,7 @@ class StatisticalTestResult:
     t_score : float
         The *t*-score (standardized test statistic).
     test_values : ndarray
-        The test values from permutation/bootstrap sampling.
+        The test values from the permutation/bootstrap/block-bootstrap resampling.
     observed_value : float
         The observed value being tested.
     null_mean : float
@@ -150,9 +150,10 @@ class StatisticalTestResult:
     null_std : float
         Standard deviation of the null distribution.
     n_tests : int
-        Number of tests performed (permutations or bootstrap samples).
+        Number of resampling draws performed.
     method : str
-        The statistical test method used ("permutation_test" or "bootstrap").
+        The statistical test method used ("permutation_test", "bootstrap" or
+        "block_bootstrap").
     """
 
     p_value: float

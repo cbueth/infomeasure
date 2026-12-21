@@ -271,8 +271,9 @@ est.local_vals()
 
 To perform hypothesis testing on the global value of an estimator,
 use the {py:func}`~infomeasure.estimators.mixins.StatisticalTestingMixin.statistical_test` method.
-Both mutual information and transfer entropy estimators support comprehensive statistical testing
-that provides _p_-values, _t_-scores, and confidence intervals in a single method call.
+Mutual information, conditional mutual information, transfer entropy, and conditional transfer
+entropy estimators support comprehensive statistical testing that provides _p_-values, _t_-scores,
+and confidence intervals in a single method call.
 
 ```{code-cell}
 est = im.estimator(a, b, measure="mutual_information",
@@ -286,10 +287,11 @@ The {py:class}`~infomeasure.utils.data.StatisticalTestResult` object
 contains comprehensive statistical information including _p_-value, _t_-score, and metadata
 about the test performed.
 
-Two methods for resampling are available for hypothesis testing:
+Three methods for resampling are available for hypothesis testing:
 
 * **Permutation test**: This method shuffles the first random variable.
 * **Bootstrap**: This method resamples the first random variable with replacement.
+* **Block bootstrap**: This method resamples non-overlapping, non-wrapping contiguous blocks of `block_len` rows of the (embedded) first random variable with replacement. `block_len` is required per call and is not stored in `Config`, so setting `"block_bootstrap"` as the default method still requires passing `block_len`; for transfer and conditional transfer entropy, blocks count rows of the embedded source history (not raw samples when `step_size > 1`). A `block_len` greater than or equal to the number of rows produces the identity and therefore a degenerate null distribution.
 
 Resampling one of the two random variables is removing the relationships between the variables,
 and thus used as null hypothesis.
