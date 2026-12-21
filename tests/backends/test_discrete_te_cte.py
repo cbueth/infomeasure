@@ -1110,7 +1110,18 @@ def test_fresh_stochastic_statistical_test_leaves_cache_unset(backend_name):
     assert first.observed_value != second.observed_value
 
 
-def test_statistical_test_defaults_from_config():
+@pytest.mark.parametrize(
+    "call_kwargs,expected_n_tests,expected_method",
+    [
+        ({}, 2, "bootstrap"),
+        ({"n_tests": 3}, 3, "bootstrap"),
+        ({"method": "permutation_test"}, 2, "permutation_test"),
+        ({"n_tests": 3, "method": "permutation_test"}, 3, "permutation_test"),
+    ],
+)
+def test_statistical_test_defaults_from_config(
+    call_kwargs, expected_n_tests, expected_method
+):
     source, dest, _ = _data(n=32)
     im.Config.set("statistical_test_n_tests", 2)
     im.Config.set("statistical_test_method", "bootstrap")
@@ -1118,10 +1129,83 @@ def test_statistical_test_defaults_from_config():
         est = im.estimator(
             source, dest, measure="transfer_entropy", approach="discrete", base=2
         )
-        result = est.statistical_test()
-    assert result.n_tests == 2
-    assert result.method == "bootstrap"
+        result = est.statistical_test(**call_kwargs)
+    assert result.n_tests == expected_n_tests
+    assert result.method == expected_method
     assert 0 <= result.p_value <= 1
+
+
+@pytest.mark.parametrize("measure", ["te", "cte"])
+@pytest.mark.parametrize("n_tests", [0, -2, 1.5, False, True, np.int64(0)])
+def test_statistical_test_invalid_n_tests_rejected(measure, n_tests):
+    source, dest, cond = _data(n=24)
+    extra = {"cond": cond} if measure == "cte" else {}
+    with im.backend("python"):
+        est = im.estimator(
+            source, dest, measure=measure, approach="discrete", base=2, **extra
+        )
+        with pytest.raises(ValueError, match="Number of tests must be a positive"):
+            est.statistical_test(method="permutation_test", n_tests=n_tests)
+
+
+@pytest.mark.parametrize("measure", ["te", "cte"])
+def test_statistical_test_transfer_entropy_dispatch(measure):
+    source, dest, cond = _data(n=24)
+    extra = {"cond": cond} if measure == "cte" else {}
+    with im.backend("python"):
+        est = im.estimator(
+            source, dest, measure=measure, approach="discrete", base=2, **extra
+        )
+        result = est.statistical_test(method="permutation_test", n_tests=2)
+    assert 0 <= result.p_value <= 1
+    assert len(result.test_values) == 2
+
+
+@pytest.mark.parametrize(
+    "measure", ["mutual_information", "conditional_mutual_information"]
+)
+def test_statistical_test_mutual_information_dispatch(measure):
+    source, dest, cond = _data(n=24)
+    extra = {"cond": cond} if "conditional" in measure else {}
+    with im.backend("python"):
+        est = im.estimator(
+            source,
+            dest,
+            measure=measure,
+            approach="metric",
+            noise_level=0.0,
+            seed=3,
+            base=2,
+            **extra,
+        )
+        result = est.statistical_test(method="permutation_test", n_tests=2)
+    assert 0 <= result.p_value <= 1
+    assert len(result.test_values) == 2
+
+
+def test_statistical_testing_mixin_rejects_unsupported_class():
+    class UnsupportedEstimator(StatisticalTestingMixin):
+        pass
+
+    with pytest.raises(
+        NotImplementedError,
+        match="Statistical test is not implemented for the estimator",
+    ):
+        UnsupportedEstimator()
+
+
+def test_statistical_test_rejects_unsupported_estimator_dispatch():
+    class UnsupportedEstimator(StatisticalTestingMixin):
+        def __init__(self):
+            # Skip the constructor guard to exercise the dispatch-time guard.
+            pass
+
+    est = UnsupportedEstimator()
+    with pytest.raises(
+        NotImplementedError,
+        match="Statistical test is not implemented for this estimator",
+    ):
+        est.statistical_test(method="permutation_test", n_tests=2)
 
 
 @pytest.mark.parametrize("measure", ["te", "cte"])
