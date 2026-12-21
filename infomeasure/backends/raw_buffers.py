@@ -86,7 +86,9 @@ def raw_int_buffer_spec(values, native) -> RawIntBufferSpec:
     if not isinstance(values, ndarray):
         raise UnsupportedRawBuffer("Native raw buffers require a NumPy ndarray.")
     if values.ndim != 1:
-        raise UnsupportedRawBuffer("Native raw buffers require a one-dimensional array.")
+        raise UnsupportedRawBuffer(
+            "Native raw buffers require a one-dimensional array."
+        )
     if values.size == 0:
         raise UnsupportedRawBuffer("Native raw buffers must not be empty.")
 
@@ -106,12 +108,12 @@ def raw_int_buffer_spec(values, native) -> RawIntBufferSpec:
     dtype_code, alignment = entry
 
     if not values.flags.c_contiguous:
-        raise UnsupportedRawBuffer(
-            "Native raw buffers require C-contiguous layout."
-        )
+        raise UnsupportedRawBuffer("Native raw buffers require C-contiguous layout.")
     ptr = int(values.ctypes.data)
     if ptr == 0:
-        raise UnsupportedRawBuffer("Native raw buffers require a non-null data pointer.")
+        raise UnsupportedRawBuffer(
+            "Native raw buffers require a non-null data pointer."
+        )
     if ptr % alignment:
         raise UnsupportedRawBuffer(
             f"Data pointer {ptr:#x} is not aligned to {alignment} bytes for dtype {dtype}."
