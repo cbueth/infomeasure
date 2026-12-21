@@ -147,12 +147,28 @@ def test_joint_and_cross_entropy_selection(require_native):
     assert_allclose(r_global, p_global)
     assert_allclose(r_local, p_local)
 
-    with im.backend("rust"), pytest.raises(UnsupportedBackendOperationError):
-        im.entropy([1, 2], [1, 2], approach="discrete")
+    with im.backend("python"):
+        python_cross = im.estimator(
+            [1, 2], [1, 2], measure="cross_entropy", approach="discrete"
+        )
+        expected_cross = python_cross.global_val()
+    assert python_cross.backend_used == "python"
+
+    with im.backend("rust"):
+        rust_cross = im.estimator(
+            [1, 2], [1, 2], measure="cross_entropy", approach="discrete"
+        )
+        rust_cross_value = rust_cross.global_val()
+    assert rust_cross.backend_used == "rust"
+    assert_allclose(rust_cross_value, expected_cross)
+
     with im.backend("auto"):
-        auto = im.entropy([1, 2], [1, 2], approach="discrete")
-    expected = im.entropy([1, 2], [1, 2], approach="discrete")
-    assert_allclose(auto, expected)
+        auto_cross = im.estimator(
+            [1, 2], [1, 2], measure="cross_entropy", approach="discrete"
+        )
+        auto_cross_value = auto_cross.global_val()
+    assert auto_cross.backend_used == "rust"
+    assert_allclose(auto_cross_value, expected_cross)
 
 
 def test_unsupported_estimator_and_config_fallback():
