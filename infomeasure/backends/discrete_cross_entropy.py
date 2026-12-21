@@ -18,6 +18,19 @@ _USIZE_MAX = int(iinfo(uintp).max)
 _INT64_MAX = int(iinfo(int64).max)
 
 
+def _base_is_supported(base) -> bool:
+    if base == "e":
+        return True
+    if isinstance(base, bool):
+        return False
+    try:
+        if isinstance(base, int):
+            return base > 0 and base != 1
+        return bool(isfinite(base) and base > 0 and base != 1)
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
 def _prepare_cross_entropy(estimator, selected_backend: str):
     if len(estimator.data) != 2:
         return unsupported(
@@ -62,6 +75,11 @@ def _prepare_cross_entropy(estimator, selected_backend: str):
 
 
 def _run_cross_entropy(estimator, selected_backend: str, capability: str, invoke):
+    if not _base_is_supported(estimator.base):
+        return unsupported(
+            selected_backend,
+            "Native discrete cross-entropy requires a positive base other than 1.",
+        )
     prepared = _prepare_cross_entropy(estimator, selected_backend)
     if prepared is None:
         return None

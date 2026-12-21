@@ -4,7 +4,7 @@ import warnings
 from io import UnsupportedOperation
 
 import pytest
-from numpy import array, e, float64, nan
+from numpy import array, e, float64, inf as np_inf, nan
 from numpy.testing import assert_allclose
 
 import infomeasure as im
@@ -86,18 +86,9 @@ def test_cross_entropy_is_not_symmetric(require_native, approach, kwargs):
 
 
 @pytest.mark.parametrize("approach,kwargs", APPROACHES)
-@pytest.mark.parametrize("base", [2, 10, e, 2.5, 0])
+@pytest.mark.parametrize("base", [2, 10, e, 2.5])
 def test_cross_entropy_base_handling(require_native, approach, kwargs, base):
-    if base == 0 and approach == "miller_madow":
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            expected = _python_cross_entropy(
-                SAMPLE_P, SAMPLE_Q, approach, base=base, **kwargs
-            )
-    else:
-        expected = _python_cross_entropy(
-            SAMPLE_P, SAMPLE_Q, approach, base=base, **kwargs
-        )
+    expected = _python_cross_entropy(SAMPLE_P, SAMPLE_Q, approach, base=base, **kwargs)
     with im.backend("rust"):
         native = im.estimator(
             SAMPLE_P,
@@ -110,6 +101,92 @@ def test_cross_entropy_base_handling(require_native, approach, kwargs, base):
         value = native.global_val()
     assert native.backend_used == "rust"
     assert_allclose(value, expected)
+
+
+@pytest.mark.parametrize("approach,kwargs", APPROACHES)
+@pytest.mark.parametrize("base", [0, 1])
+def test_cross_entropy_invalid_base_falls_back(require_native, approach, kwargs, base):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        expected = _python_cross_entropy(
+            SAMPLE_P, SAMPLE_Q, approach, base=base, **kwargs
+        )
+        with im.backend("auto"):
+            auto = im.estimator(
+                SAMPLE_P,
+                SAMPLE_Q,
+                measure="cross_entropy",
+                approach=approach,
+                base=base,
+                **kwargs,
+            )
+            value = auto.global_val()
+    assert auto.backend_used == "python"
+    assert_allclose(value, expected)
+
+    with (
+        im.backend("rust"),
+        pytest.raises(UnsupportedBackendOperationError, match="positive base"),
+    ):
+        im.cross_entropy(SAMPLE_P, SAMPLE_Q, approach=approach, base=base, **kwargs)
+
+
+@pytest.mark.parametrize("approach,kwargs", APPROACHES)
+@pytest.mark.parametrize("base", [float("nan"), float("inf"), np_inf])
+def test_cross_entropy_nonfinite_base_falls_back(
+    require_native, approach, kwargs, base
+):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        expected = _python_cross_entropy(
+            SAMPLE_P, SAMPLE_Q, approach, base=base, **kwargs
+        )
+        with im.backend("auto"):
+            auto = im.estimator(
+                SAMPLE_P,
+                SAMPLE_Q,
+                measure="cross_entropy",
+                approach=approach,
+                base=base,
+                **kwargs,
+            )
+            value = auto.global_val()
+    assert auto.backend_used == "python"
+    assert_allclose(value, expected, equal_nan=True)
+
+    with (
+        im.backend("rust"),
+        pytest.raises(UnsupportedBackendOperationError, match="positive base"),
+    ):
+        im.cross_entropy(SAMPLE_P, SAMPLE_Q, approach=approach, base=base, **kwargs)
+
+
+@pytest.mark.parametrize("approach,kwargs", APPROACHES)
+@pytest.mark.parametrize("base", ["invalid", None, object()])
+def test_cross_entropy_invalid_type_base_falls_back(
+    require_native, approach, kwargs, base
+):
+    with im.backend("python"), pytest.raises(TypeError):
+        im.cross_entropy(SAMPLE_P, SAMPLE_Q, approach=approach, base=base, **kwargs)
+
+    with im.backend("auto"):
+        auto = im.estimator(
+            SAMPLE_P,
+            SAMPLE_Q,
+            measure="cross_entropy",
+            approach=approach,
+            base=base,
+            **kwargs,
+        )
+        with pytest.raises(TypeError):
+            auto.global_val()
+    assert auto.backend_used == "python"
+
+    with (
+        im.backend("rust"),
+        pytest.raises(UnsupportedBackendOperationError, match="positive base"),
+    ):
+        im.cross_entropy(SAMPLE_P, SAMPLE_Q, approach=approach, base=base, **kwargs)
 
 
 @pytest.mark.parametrize("approach,kwargs", APPROACHES)
@@ -129,7 +206,7 @@ def test_cross_entropy_no_common_support_warns(
 
 
 def test_cross_entropy_negative_base(require_native):
-    with im.backend("rust"):
+    with im.backend("auto"):
         no_support = im.estimator(
             [1, 1, 1],
             [2, 2, 2],
@@ -138,12 +215,28 @@ def test_cross_entropy_negative_base(require_native):
             base=-2,
         )
         assert no_support.global_val() == 0.0
+    assert no_support.backend_used == "python"
 
     with (
-        im.backend("rust"),
+        im.backend("auto"),
         pytest.raises(ValueError, match="Logarithm base must be positive"),
     ):
         im.cross_entropy([1, 1, 2], [1, 2, 2], approach="discrete", base=-2)
+
+    with (
+        im.backend("rust"),
+        pytest.raises(UnsupportedBackendOperationError, match="positive base"),
+    ):
+        im.cross_entropy([1, 1, 2], [1, 2, 2], approach="discrete", base=-2)
+
+    with im.backend("rust"), pytest.raises(UnsupportedBackendOperationError):
+        im.estimator(
+            [1, 1, 1],
+            [2, 2, 2],
+            measure="cross_entropy",
+            approach="discrete",
+            base=-2,
+        ).global_val()
 
 
 @pytest.mark.parametrize("approach,kwargs", APPROACHES)
