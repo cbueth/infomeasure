@@ -1,21 +1,15 @@
-"""Select a calculation backend and adapt prepared estimator state."""
+"""Select a calculation backend and dispatch to estimator adapters."""
 
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 
-from numpy import ascontiguousarray, empty, log, unique, zeros
-from numpy import int32, float64, ndarray
+from numpy import ndarray
 
 from ..utils.config import Config
-from ..utils.exceptions import (
-    BackendUnavailableError,
-    UnsupportedBackendOperationError,
-)
-from .native import load_native, native_capabilities
+from ..utils.exceptions import UnsupportedBackendOperationError
 
 _VALID_BACKENDS = ("python", "rust", "auto")
-_DISCRETE_MLE = "entropy.discrete.mle"
 _backend_override: ContextVar[str | None] = ContextVar(
     "infomeasure_backend", default=None
 )
@@ -60,95 +54,18 @@ def _unsupported(backend: str, reason: str) -> None:
     return None
 
 
-def _entropy_scale(base):
-    """Return the natural-log to requested-base scale, matching Python semantics."""
-    if base == 2:
-        return 1.0 / log(2.0)
-    if base == "e":
-        return 1.0
-    if base == 10:
-        return 1.0 / log(10.0)
-    if base == 0:
-        return 0.0
-    if base < 0:
-        raise ValueError(f"Logarithm base must be positive, not {base}.")
-    return 1.0 / log(base)
-
-
-def _discrete_entropy_mle(estimator, selected_backend: str):
-    """Adapt discrete MLE entropy to the native operation."""
-    if len(estimator.data) != 1:
-        return _unsupported(
-            selected_backend,
-            "Native discrete entropy currently supports single-variable entropy, "
-            "not cross-entropy.",
-        )
-
-    discrete = estimator.data[0]
-    if discrete.data is None:
-        return _unsupported(
-            selected_backend,
-            "Native discrete entropy requires observations, not counts or probabilities.",
-        )
-
-    values = discrete.data
-    if values.ndim != 1 or len(values) == 0:
-        return _unsupported(
-            selected_backend,
-            "Native discrete entropy requires a non-empty one-dimensional array.",
-        )
-
-    n = len(values)
-    _, inverse = unique(values, return_inverse=True)
-    if len(inverse) and int(inverse.max()) >= 2**31 - 1:
-        return _unsupported(
-            selected_backend, "Native discrete entropy requires codes fitting in int32."
-        )
-    codes = ascontiguousarray(inverse, dtype=int32)
-    local_nats = empty(n, dtype=float64)
-
-    native = load_native()
-    if native is None:
-        if selected_backend == "rust":
-            raise BackendUnavailableError(
-                "The Rust backend is not installed. Install a native infomeasure "
-                "wheel for this platform or select the Python backend."
-            )
-        return None
-    if _DISCRETE_MLE not in native_capabilities(native):
-        return _unsupported(
-            selected_backend,
-            "The installed native backend does not provide discrete entropy.",
-        )
-
-    global_nats = native.discrete_entropy_mle(
-        codes.ctypes.data, local_nats.ctypes.data, n
-    )
-
-    # Validate/convert only after preparation; conversion errors match Python's
-    # own logarithm-base errors.
-    scale = _entropy_scale(estimator.base)
-    if scale == 0.0:
-        global_value = 0.0
-        local_values = zeros(n, dtype=float64)
-    else:
-        global_value = float(global_nats) * scale
-        local_values = local_nats * scale
-
-    return BackendResult(global_value, local_values, "rust")
-
-
 def calculate_with_backend(estimator):
     """Return a native result, or ``None`` when Python should calculate."""
     selected_backend = resolve_backend()
     if selected_backend == "python":
         return None
 
-    # Imports are local to keep the dependency direction out of estimator modules.
-    from ..estimators.entropy.discrete import DiscreteEntropyEstimator
+    # Imported lazily to keep estimator modules out of the backend import cycle.
+    from .discrete import adapter_for
 
-    if type(estimator) is DiscreteEntropyEstimator:
-        return _discrete_entropy_mle(estimator, selected_backend)
+    adapter = adapter_for(estimator)
+    if adapter is not None:
+        return adapter(estimator, selected_backend)
 
     if selected_backend == "rust":
         raise UnsupportedBackendOperationError(
