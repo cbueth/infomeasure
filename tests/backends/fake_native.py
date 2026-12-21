@@ -223,6 +223,7 @@ class FakeLazyNative(_FakeNativeBase):
         "entropy.discrete.miller_madow.global",
         "entropy.discrete.miller_madow.local",
         "entropy.discrete.bonachela.global",
+        "entropy.discrete.bayes.global",
         "entropy.discrete.ansb.global",
         "entropy.discrete.chao_wang_jost.global",
         "cross_entropy.discrete.mle.global",
@@ -254,6 +255,8 @@ class FakeLazyNative(_FakeNativeBase):
         self.local_calls = 0
         self.mm_global_calls = 0
         self.mm_local_calls = 0
+        self.bayes_entropy_calls = 0
+        self.bayes_entropy_args = None
         self.ansb_global_calls = 0
         self.cwj_global_calls = 0
         self.cross_global_calls = 0
@@ -308,6 +311,13 @@ class FakeLazyNative(_FakeNativeBase):
     def discrete_entropy_bonachela_global(self, address, n, dtype):
         self.global_calls += 1
         return 1.0
+
+    def discrete_entropy_bayes_global(
+        self, address, n, dtype, alpha_kind, alpha_value, k_override
+    ):
+        self.bayes_entropy_calls += 1
+        self.bayes_entropy_args = (alpha_kind, alpha_value, k_override)
+        return 1.25
 
     def discrete_entropy_ansb_global(self, address, n, dtype, k_override):
         """Returns (global_nats, n_unique); safe (NaN) for no coincidences."""

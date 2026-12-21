@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from io import UnsupportedOperation
 import math
+from types import SimpleNamespace
 import warnings
 
 import pytest
@@ -14,11 +15,13 @@ from infomeasure.backends import common
 from infomeasure.backends import discrete_cross_entropy as ce_adapter
 from infomeasure.backends import discrete_entropy as entropy_adapter
 from infomeasure.backends import discrete_mi_cmi as mi_adapter
+from infomeasure.backends import protocol as protocol_module
 from infomeasure.backends import registry
 from infomeasure.backends.models import (
     NOT_APPLICABLE,
     BackendResult,
     LocalResult,
+    ResultRequest,
 )
 from infomeasure.backends.protocol import (
     NativeArray,
@@ -29,6 +32,7 @@ from infomeasure.backends.protocol import (
     register_operation,
 )
 from infomeasure.estimators.base import DiscreteHEstimator, Estimator
+from infomeasure.estimators.entropy.discrete import DiscreteEntropyEstimator
 from infomeasure.utils.data import DiscreteData, LazyDiscreteData
 from infomeasure.utils.exceptions import (
     BackendUnavailableError,
@@ -1403,3 +1407,319 @@ def test_local_capability_gap_after_global_never_retries_python(monkeypatch):
     # Explicit rust raises before any Rust call for the unsupported local mode.
     with im.backend("rust"), pytest.raises(UnsupportedBackendOperationError):
         GapDiscrete(data).local_vals()
+
+
+def test_base_derive_global_and_install_result_state():
+    assert Estimator._derive_global(array([1.0, 3.0]), 5.0) == 5.0
+    assert Estimator._derive_global(array([1.0, 3.0])) == 2.0
+
+    est = DiscreteEntropyEstimator(DATA)
+    est._install_backend_result(
+        BackendResult(None, array([2.0, 4.0]), "rust", local_state="lazy")
+    )
+    assert est.res_global == 3.0
+    assert_allclose(est.res_local, array([2.0, 4.0]))
+
+    est._install_backend_result(
+        BackendResult(None, None, "rust", local_state="unavailable_backend")
+    )
+    assert est.res_global is None
+    assert est.res_local is None
+
+
+def test_base_local_loader_and_fallback_edge_paths(caplog):
+    est = DiscreteEntropyEstimator(DATA)
+    est._local.loader = lambda: LocalResult(array([[1.0, 2.0]]), None)
+    with pytest.raises(RuntimeError, match="Local values must be a 1D array"):
+        est._load_local_values()
+
+    est2 = DiscreteEntropyEstimator(DATA)
+    est2.res_global = None
+    est2.res_local = None
+    est2._local.loader = lambda: LocalResult(array([1.0, 3.0]), None)
+    est2._load_local_values()
+    assert est2.res_global == 2.0
+    assert_allclose(est2.res_local, array([1.0, 3.0]))
+
+    est3 = DiscreteEntropyEstimator(DATA)
+    est3.res_global = None
+    est3.res_local = None
+    est3._local.reset()
+    est3._local.loader = lambda: LocalResult(array([2.0, 4.0]), None)
+    est3.global_val = lambda: None
+    est3._extract_local_values_fallback()
+    assert est3.res_global == 3.0
+    assert_allclose(est3.res_local, array([2.0, 4.0]))
+
+    est4 = DiscreteEntropyEstimator(DATA)
+    est4.res_global = None
+    est4.res_local = None
+    est4._local.reset()
+    est4._calculate_requested = lambda request: None
+    est4.global_val = lambda: None
+    assert est4.local_vals() is None
+
+    est5 = DiscreteEntropyEstimator(DATA)
+    est5.res_global = None
+    est5.res_local = None
+    caplog.clear()
+    est5._warn_on_local_mean_mismatch()
+    assert est5.res_global is None
+    assert est5.res_local is None
+    assert not [record for record in caplog.records if record.levelname == "WARNING"]
+
+
+def test_discrete_internal_lazy_validation_edges(caplog):
+    counts_est = DiscreteEntropyEstimator.from_counts(uniq=[0, 1], counts=[1, 1])
+    caplog.clear()
+    counts_est._setup_lazy_holders()
+    assert counts_est._needs_reduction is None
+    assert counts_est._lazy_values is None
+    counts_est._check_data()
+    assert counts_est._raw_inputs is None
+    assert counts_est.data[0].N == 2
+    assert not [record for record in caplog.records if record.levelname == "WARNING"]
+    counts_est._discrete_data = None
+    counts_est._raw_inputs = None
+    with pytest.raises(AttributeError, match="Discrete data is not available"):
+        _ = counts_est.data
+
+    est = DiscreteEntropyEstimator(DATA)
+    est.data = (
+        array([1, 2, 1], dtype=int64),
+        array([[1, 2], [2, 1]], dtype=int64),
+    )
+    est._setup_lazy_holders()
+    assert est._needs_reduction == (False, True)
+
+    with pytest.raises(ValueError, match="1D or 2D"):
+        DiscreteEntropyEstimator(array([[[1, 2]]], dtype=int64))
+    with pytest.raises(ValueError, match="must not be empty"):
+        DiscreteEntropyEstimator(array([], dtype=int64).reshape(0, 2))
+    with pytest.raises(ValueError, match="must not be empty"):
+        DiscreteEntropyEstimator((array([], dtype=int64), array([], dtype=int64)))
+    assert est._validate_reducible((array([1, 2], dtype=int64),)) is None
+    assert est._validate_reducible(123) is None
+
+
+def test_protocol_helper_edges(monkeypatch):
+    with pytest.raises(TypeError, match="requires a numpy ndarray"):
+        NativeArray.from_ndarray([1, 2])
+    with pytest.raises(RuntimeError, match="one-dimensional array"):
+        protocol_module._scale_local(array([[1.0, 2.0]]), None, 1.0)
+
+    global_value, local_values = protocol_module._scale_local(
+        array([1.0, 2.0]), 3.0, 0.0
+    )
+    assert global_value == 0.0
+    assert_allclose(local_values, zeros(2))
+
+    global_value, local_values = protocol_module._scale_local(
+        array([1.0, float("nan")]), None, 0.0, derive_global=False
+    )
+    assert global_value is None
+    assert local_values[0] == 0.0
+    assert isnan(local_values[1])
+
+    global_value, local_values = protocol_module._scale_local(
+        array([1.0, 2.0]), 6.0, 2.0
+    )
+    assert global_value == 12.0
+    assert_allclose(local_values, array([2.0, 4.0]))
+
+    bad_local_op = NativeOperation(
+        estimator_type=object,
+        capability="test.bad_local",
+        prepare=lambda estimator: None,
+        invoke_global=lambda native, prepared, estimator: 1.0,
+        invoke_local=lambda native, prepared, estimator: "not a LocalResult",
+        global_capability="test.bad_local.global",
+        local_capability="test.bad_local.local",
+    )
+    with pytest.raises(RuntimeError, match="must return a LocalResult"):
+        protocol_module._invoke_local(bad_local_op, None, None, None)
+
+    no_global_op = NativeOperation(
+        estimator_type=object,
+        capability="test.no_global",
+        prepare=lambda estimator: "prepared",
+        invoke_global=None,
+        global_capability="test.no_global.global",
+    )
+
+    class Native:
+        CAPABILITIES = ("test.no_global.global",)
+
+    monkeypatch.setattr(common, "load_native", lambda: Native())
+    assert (
+        protocol_module._run_operation(
+            no_global_op,
+            SimpleNamespace(base="e"),
+            "auto",
+            ResultRequest.GLOBAL,
+        )
+        is None
+    )
+
+    class MissingGlobal:
+        CAPABILITIES = ()
+
+    monkeypatch.setattr(common, "load_native", lambda: MissingGlobal())
+    assert (
+        protocol_module._run_operation(
+            no_global_op,
+            SimpleNamespace(base="e"),
+            "auto",
+            ResultRequest.LOCAL,
+        )
+        is NOT_APPLICABLE
+    )
+
+
+def test_entropy_protocol_helper_edges(native):
+    counts_est = DiscreteEntropyEstimator.from_counts(uniq=[0, 1], counts=[1, 1])
+    assert entropy_adapter._prepare_entropy_buffer(counts_est) is NOT_APPLICABLE
+    multi_input = SimpleNamespace(
+        _native_raw_inputs=lambda: (
+            array([1, 2], dtype=int64),
+            array([3, 4], dtype=int64),
+        )
+    )
+    assert entropy_adapter._prepare_entropy_buffer(multi_input) is NOT_APPLICABLE
+
+    invalid_k = im.estimator(DATA, measure="h", approach="bayes", alpha="jeffrey", K=-1)
+    assert entropy_adapter._prepare_bayes_entropy(invalid_k) is NOT_APPLICABLE
+    unsupported_bayes = im.estimator(
+        array(["b", "a"]), measure="h", approach="bayes", alpha="jeffrey"
+    )
+    assert entropy_adapter._prepare_bayes_entropy(unsupported_bayes) is NOT_APPLICABLE
+
+    for kwargs in (
+        {"K": 0},
+        {"K": -1},
+        {"undersampled": True},
+        {"undersampled": "bad"},
+    ):
+        est = im.estimator(DATA, measure="h", approach="ansb", **kwargs)
+        assert entropy_adapter._prepare_ansb_entropy(est) is NOT_APPLICABLE
+    unsupported_ansb = im.estimator(
+        array(["a", "b", "a"]), measure="h", approach="ansb"
+    )
+    assert entropy_adapter._prepare_ansb_entropy(unsupported_ansb) is NOT_APPLICABLE
+
+
+def test_bayes_entropy_argument_plumbing(native):
+    with im.backend("rust"):
+        laplace = im.estimator(
+            DATA, measure="h", approach="bayes", alpha="laplace", K=4
+        )
+        assert laplace.global_val() == pytest.approx(1.25)
+        assert native.bayes_entropy_args == ("laplace", 0.0, 4)
+
+        numeric = im.estimator(DATA, measure="h", approach="bayes", alpha=0.5)
+        assert numeric.global_val() == pytest.approx(1.25)
+        assert native.bayes_entropy_args == ("value", 0.5, None)
+    assert laplace.backend_used == numeric.backend_used == "rust"
+    assert native.bayes_entropy_calls == 2
+
+
+def test_ansb_entropy_k_override_defined_calls_native(native):
+    data = array([1, 1, 2, 3], dtype=int64)
+    with im.backend("python"):
+        expected = im.estimator(
+            data, measure="h", approach="ansb", K=2, undersampled=10
+        ).global_val()
+    with im.backend("rust"):
+        est = im.estimator(data, measure="h", approach="ansb", K=2, undersampled=10)
+        assert est.global_val() == pytest.approx(expected)
+    assert est.backend_used == "rust"
+    assert native.ansb_global_calls == 1
+
+
+def test_mi_cmi_protocol_helper_edges():
+    cmi_bad = SimpleNamespace(data=(MI_X, MI_Y, MI_Z), cond=MI_Z, base="e")
+    assert mi_adapter._prepare_mi_series(cmi_bad, True) is NOT_APPLICABLE
+
+    empty = SimpleNamespace(data=(), base="e")
+    assert mi_adapter._prepare_mi_series(empty, False) is NOT_APPLICABLE
+    nonarrays = SimpleNamespace(data=([1, 2], [3, 4]), base="e")
+    assert mi_adapter._prepare_mi_series(nonarrays, False) is NOT_APPLICABLE
+
+    bad_base = SimpleNamespace(
+        data=(array([1, 2], dtype=int64), array([1, 2], dtype=int64)),
+        base=0,
+    )
+    assert mi_adapter._prepare_mi_series(bad_base, False) is NOT_APPLICABLE
+
+    mismatched = SimpleNamespace(
+        data=(array([1, 2], dtype=int64), array([1, 2, 3], dtype=int64)),
+        base="e",
+    )
+    assert mi_adapter._prepare_mi_series(mismatched, False) is NOT_APPLICABLE
+
+    prepared_bad = SimpleNamespace(
+        data=(array([1.0, 2.0]), array([1.0, 2.0])),
+        base="e",
+        alpha="jeffrey",
+        K=None,
+    )
+    assert mi_adapter._prepare_bayes_mi(prepared_bad, False) is NOT_APPLICABLE
+
+    params_bad = SimpleNamespace(
+        data=(array([1, 2], dtype=int64), array([1, 2], dtype=int64)),
+        base="e",
+        alpha=-1,
+        K=None,
+    )
+    assert mi_adapter._prepare_bayes_mi(params_bad, False) is NOT_APPLICABLE
+
+    with pytest.raises(ValueError, match="Unknown discrete MI/CMI approach"):
+        mi_adapter._legacy_mi_cmi_adapter("unknown", False)
+
+
+def test_cross_entropy_protocol_helper_edges():
+    error = ce_adapter._cross_local_error()
+    assert isinstance(error, UnsupportedOperation)
+    assert "only be calculated" in str(error)
+
+    counts_est = DiscreteEntropyEstimator.from_counts(uniq=[0, 1], counts=[1, 1])
+    assert ce_adapter._prepare_cross_descriptors(counts_est) is NOT_APPLICABLE
+    one_input = SimpleNamespace(
+        _native_raw_inputs=lambda: (array([1, 2], dtype=int64),),
+        base="e",
+    )
+    assert ce_adapter._prepare_cross_descriptors(one_input) is NOT_APPLICABLE
+
+    bad_base = im.estimator(
+        P_CROSS,
+        Q_CROSS,
+        measure="cross_entropy",
+        approach="bayes",
+        alpha="jeffrey",
+        base=0,
+    )
+    assert ce_adapter._prepare_bayes_cross_entropy(bad_base) is NOT_APPLICABLE
+
+    bad_params = im.estimator(
+        P_CROSS,
+        Q_CROSS,
+        measure="cross_entropy",
+        approach="bayes",
+        alpha=-1,
+    )
+    assert ce_adapter._prepare_bayes_cross_entropy(bad_params) is NOT_APPLICABLE
+
+
+def test_lazy_discrete_data_direct_helpers_and_registry_lookup():
+    raw = array([1, 2, 1], dtype=int64)
+    lazy = LazyDiscreteData(raw)
+    assert lazy.data is raw
+    assert lazy.N == 3
+    assert_allclose(lazy.counts, array([2, 1]))
+    assert list(lazy.uniq) == [1, 2]
+    assert lazy.resolve() is lazy.resolve()
+
+    with pytest.raises(ValueError, match="must not be empty"):
+        LazyDiscreteData(array([], dtype=int64))
+
+    assert registry.adapter_for(object()) is None
