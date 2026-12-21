@@ -89,8 +89,8 @@ def native_array(array):
     """Return a borrowed descriptor for an integer/bool 1D C-contiguous array.
 
     Validation is O(1).  The current raw-buffer/descriptor scope is limited to
-    native-endian integer/bool labels (``dtype.kind`` in ``b/i/u``) with an
-    advertised width, aligned data pointer and C-contiguous layout: their
+    native-endian integer/bool labels (``dtype.kind`` in ``b/i/u``) with a
+    supported width, aligned data pointer and C-contiguous layout: their
     equality semantics do not depend on float NaN handling.  ``None`` means the
     input is not representable as a verified zero-copy descriptor and the
     adapter should return ``NOT_APPLICABLE`` so legacy/Python preparation

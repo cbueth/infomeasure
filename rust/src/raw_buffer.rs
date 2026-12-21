@@ -51,7 +51,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::slice;
 
 /// Exact largest number of distinct dense labels: codes `0..K-1` must fit in
-/// `i32`. Matches the previous Python check that rejected codes `>= 2**31 - 1`.
+/// `i32`, which allows at most `i32::MAX` distinct labels.
 const MAX_DENSE_LABELS: usize = i32::MAX as usize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
