@@ -92,8 +92,9 @@ def test_base_handling_matches_python(require_native, base):
 
 
 def test_negative_base_error(require_native):
-    with im.backend("rust"), pytest.raises(
-        ValueError, match="Logarithm base must be positive"
+    with (
+        im.backend("rust"),
+        pytest.raises(ValueError, match="Logarithm base must be positive"),
     ):
         im.entropy([1, 2], approach="discrete", base=-2)
 
@@ -142,9 +143,7 @@ def test_joint_and_cross_entropy_selection(require_native):
 def test_unsupported_estimator_and_config_fallback():
     Config.set("backend", "auto")
     est = im.estimator([1, 2, 1, 3], measure="h", approach="miller_madow")
-    assert_allclose(
-        est.global_val(), im.entropy([1, 2, 1, 3], approach="miller_madow")
-    )
+    assert_allclose(est.global_val(), im.entropy([1, 2, 1, 3], approach="miller_madow"))
     assert est.backend_used == "python"
 
     Config.set("backend", "rust")
@@ -168,7 +167,10 @@ def test_missing_extension(monkeypatch):
         assert_allclose(auto.global_val(), expected)
     assert auto.backend_used == "python"
 
-    with im.backend("rust"), pytest.raises(BackendUnavailableError, match="not installed"):
+    with (
+        im.backend("rust"),
+        pytest.raises(BackendUnavailableError, match="not installed"),
+    ):
         im.entropy([1, 2, 1], approach="discrete")
 
 
@@ -181,8 +183,9 @@ def test_counts_without_original_data_fall_back():
         assert_allclose(auto.global_val(), expected)
     assert auto.backend_used == "python"
 
-    with im.backend("rust"), pytest.raises(
-        UnsupportedBackendOperationError, match="requires observations"
+    with (
+        im.backend("rust"),
+        pytest.raises(UnsupportedBackendOperationError, match="requires observations"),
     ):
         DiscreteEntropyEstimator.from_counts(uniq=[0, 1], counts=[2, 1]).global_val()
 

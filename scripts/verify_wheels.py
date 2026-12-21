@@ -71,7 +71,9 @@ def verify_wheel(wheel, backend, args, env):
             cwd=work,
             env=env,
         )
-        python = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        python = environment / (
+            "Scripts/python.exe" if os.name == "nt" else "bin/python"
+        )
         install = ["uv", "pip", "install", "--quiet", "--python", str(python)]
         if args.offline:
             install.append("--offline")
@@ -96,7 +98,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pure", type=Path, required=True)
     parser.add_argument("--native", type=Path, required=True)
-    parser.add_argument("--python", default=f"{sys.version_info.major}.{sys.version_info.minor}")
+    parser.add_argument(
+        "--python", default=f"{sys.version_info.major}.{sys.version_info.minor}"
+    )
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--integration", action="store_true")
     args = parser.parse_args()
