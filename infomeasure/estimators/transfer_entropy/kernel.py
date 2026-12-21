@@ -269,6 +269,8 @@ class KernelCTEEstimator(BaseKernelTEEstimator, ConditionalTransferEntropyEstima
             dest_hist_len=self.dest_hist_len,
             cond_hist_len=self.cond_hist_len,
             step_size=self.step_size,
+            permute_src=self.permute_src,
+            resample_src=self.resample_src,
         )
 
         # Calculate densities in vectorized manner

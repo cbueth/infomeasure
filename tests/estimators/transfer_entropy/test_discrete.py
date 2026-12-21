@@ -246,12 +246,12 @@ def test_discrete_te_statistical_test(rng_int, method, p_te, p_cte):
 @pytest.mark.parametrize(
     "rng_int,method,eff_te,eff_cte",
     [
-        (1, "permutation_test", 0.9781650491232622, 0.0),
-        (1, "bootstrap", 0.9843568771175895, 0.0),
-        (2, "permutation_test", 0.9760957072151946, 0.0),
-        (2, "bootstrap", 0.9885167701868591, 0.0),
-        (3, "permutation_test", 0.9793546600631241, 0.0),
-        (4, "permutation_test", 0.9731564771026949, 0.0),
+        (1, "permutation_test", 0.9781650491232622, -0.039867755409259784),
+        (1, "bootstrap", 0.9843568771175895, -0.03220181898653207),
+        (2, "permutation_test", 0.9760957072151946, -0.04889068170791488),
+        (2, "bootstrap", 0.9885167701868591, -0.02786816751320547),
+        (3, "permutation_test", 0.9793546600631241, -0.028813954815602713),
+        (4, "permutation_test", 0.9731564771026949, -0.03382737206400902),
     ],
 )
 def test_discrete_te_effective_val(rng_int, method, eff_te, eff_cte):
@@ -263,6 +263,7 @@ def test_discrete_te_effective_val(rng_int, method, eff_te, eff_cte):
         data_dest,
         cond=data_source,
         base=2,
+        seed=8,
     )
     assert est_te_xy.effective_val(method=method) == pytest.approx(eff_te)
     assert est_cte_xy.effective_val(method=method) == pytest.approx(eff_cte)
