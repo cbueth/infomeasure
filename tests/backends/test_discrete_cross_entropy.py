@@ -9,6 +9,7 @@ from numpy.testing import assert_allclose
 
 import infomeasure as im
 from infomeasure.backends import common
+from infomeasure.utils.data import DiscreteData
 from infomeasure.utils.exceptions import UnsupportedBackendOperationError
 
 APPROACHES = [
@@ -29,6 +30,15 @@ def _python_cross_entropy(p, q, approach, **kwargs):
         value = estimator.global_val()
     assert estimator.backend_used == "python"
     return value
+
+
+def _with_counts_only(estimator, side):
+    data = list(estimator.data)
+    data[side] = DiscreteData.from_counts(
+        uniq=data[side].uniq, counts=data[side].counts
+    )
+    estimator.data = tuple(data)
+    return estimator
 
 
 def test_native_registers_cross_entropy_capabilities(require_native):
@@ -104,8 +114,36 @@ def test_cross_entropy_base_handling(require_native, approach, kwargs, base):
 
 
 @pytest.mark.parametrize("approach,kwargs", APPROACHES)
-@pytest.mark.parametrize("base", [0, 1])
+@pytest.mark.parametrize("base", [0, 1, 0.0, 1.0])
 def test_cross_entropy_invalid_base_falls_back(require_native, approach, kwargs, base):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        expected = _python_cross_entropy(
+            SAMPLE_P, SAMPLE_Q, approach, base=base, **kwargs
+        )
+        with im.backend("auto"):
+            auto = im.estimator(
+                SAMPLE_P,
+                SAMPLE_Q,
+                measure="cross_entropy",
+                approach=approach,
+                base=base,
+                **kwargs,
+            )
+            value = auto.global_val()
+    assert auto.backend_used == "python"
+    assert_allclose(value, expected)
+
+    with (
+        im.backend("rust"),
+        pytest.raises(UnsupportedBackendOperationError, match="positive base"),
+    ):
+        im.cross_entropy(SAMPLE_P, SAMPLE_Q, approach=approach, base=base, **kwargs)
+
+
+@pytest.mark.parametrize("approach,kwargs", APPROACHES)
+@pytest.mark.parametrize("base", [True, False])
+def test_cross_entropy_bool_base_falls_back(require_native, approach, kwargs, base):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
         expected = _python_cross_entropy(
@@ -203,6 +241,39 @@ def test_cross_entropy_no_common_support_warns(
     assert native.backend_used == "rust"
     assert value == 0.0
     assert "No common support between the two distributions." in caplog.text
+
+
+@pytest.mark.parametrize("approach,kwargs", APPROACHES)
+@pytest.mark.parametrize("side", [0, 1])
+def test_cross_entropy_counts_only_data_falls_back(
+    require_native, approach, kwargs, side
+):
+    p, q = [1, 1, 2, 2], [1, 2, 2, 2]
+    with im.backend("python"):
+        python_est = _with_counts_only(
+            im.estimator(p, q, measure="cross_entropy", approach=approach, **kwargs),
+            side,
+        )
+        expected = python_est.global_val()
+    assert python_est.backend_used == "python"
+
+    with im.backend("auto"):
+        auto = _with_counts_only(
+            im.estimator(p, q, measure="cross_entropy", approach=approach, **kwargs),
+            side,
+        )
+        value = auto.global_val()
+    assert auto.backend_used == "python"
+    assert_allclose(value, expected)
+
+    with (
+        im.backend("rust"),
+        pytest.raises(UnsupportedBackendOperationError, match="requires observations"),
+    ):
+        _with_counts_only(
+            im.estimator(p, q, measure="cross_entropy", approach=approach, **kwargs),
+            side,
+        ).global_val()
 
 
 def test_cross_entropy_negative_base(require_native):
@@ -338,6 +409,33 @@ def test_bayes_huge_int_alpha_falls_back(require_native, alpha):
             with pytest.raises(OverflowError):
                 estimator.global_val()
         assert estimator.backend_used == "python"
+
+    with (
+        im.backend("rust"),
+        pytest.raises(UnsupportedBackendOperationError),
+    ):
+        im.cross_entropy(p, q, approach="bayes", alpha=alpha)
+
+
+@pytest.mark.parametrize("alpha", [-1, float("nan"), float("inf")])
+def test_bayes_nonfinite_or_negative_int_alpha_falls_back(require_native, alpha):
+    p, q = [1, 1, 2, 2], [1, 2, 2, 3]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        with im.backend("python"):
+            python_est = im.estimator(
+                p, q, measure="cross_entropy", approach="bayes", alpha=alpha
+            )
+            expected = python_est.global_val()
+        assert python_est.backend_used == "python"
+
+        with im.backend("auto"):
+            auto = im.estimator(
+                p, q, measure="cross_entropy", approach="bayes", alpha=alpha
+            )
+            value = auto.global_val()
+    assert auto.backend_used == "python"
+    assert_allclose(value, expected, equal_nan=True)
 
     with (
         im.backend("rust"),
