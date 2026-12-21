@@ -56,3 +56,26 @@ def test_validate_block_len_invalid(block_len):
     """Zero, negatives, floats, strings, None and booleans are rejected."""
     with pytest.raises(ValueError):
         validate_block_len(block_len)
+
+
+@pytest.mark.parametrize("block_len", [7, 8, 9])
+def test_block_bootstrap_indices_boundary_around_n(block_len):
+    """Block lengths n - 1, n and n + 1 stay valid; n and above are the identity."""
+    n = 8
+    idx = block_bootstrap_indices(n, block_len, np.random.default_rng(0))
+    assert len(idx) == n
+    assert idx.min() >= 0
+    assert idx.max() <= n - 1
+    for start in range(0, n, block_len):
+        block = idx[start : start + block_len]
+        assert np.all(np.diff(block) == 1)
+    if block_len >= n:
+        np.testing.assert_array_equal(idx, np.arange(n))
+
+
+def test_block_bootstrap_indices_n_minus_one_resamples():
+    """A block one shorter than the series can still resample."""
+    draws = [
+        block_bootstrap_indices(8, 7, np.random.default_rng(seed)) for seed in range(10)
+    ]
+    assert any(not np.array_equal(draw, np.arange(8)) for draw in draws)
