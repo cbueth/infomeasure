@@ -60,10 +60,8 @@ def calculate_with_backend(estimator, request: ResultRequest = ResultRequest.GLO
             native_unavailable = True
             continue
         if result is NOT_APPLICABLE:
-            # A protocol-v2 adapter can defer to a legacy adapter registered
-            # for the same estimator when the installed binding only exposes
-            # the older API, lacks the requested mode, or cannot descriptorize
-            # this input.
+            # The operation lacks the requested capability or cannot represent
+            # this input, so try the next adapter registered for the estimator.
             continue
         return result
 

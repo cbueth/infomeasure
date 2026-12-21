@@ -57,8 +57,9 @@ class NativeArray:
     """Borrowed one-dimensional array descriptor (O(1) to construct).
 
     ``owner`` keeps the source array alive for the duration of the call and
-    for lazy local loaders; it is never sent to native code.  The binding's
-    future buffer/dtype descriptor layer maps these fields to its own ABI.
+    for lazy local loaders; it is never sent to native code.  ``address``,
+    ``length`` and ``dtype`` form the raw-buffer descriptor passed to the
+    binding ABI.
     """
 
     address: int
@@ -85,13 +86,15 @@ class NativeArray:
 
 
 def native_array(array):
-    """Return a borrowed descriptor for an integer 1D C-contiguous array.
+    """Return a borrowed descriptor for an integer/bool 1D C-contiguous array.
 
     Validation is O(1).  The current raw-buffer/descriptor scope is limited to
-    integer/bool labels (``dtype.kind`` in ``b/i/u``): their equality semantics
-    do not depend on float NaN handling.  ``None`` means the input is not
-    representable as a verified zero-copy descriptor and the adapter should
-    return ``NOT_APPLICABLE`` so legacy/Python preparation handles it.
+    native-endian integer/bool labels (``dtype.kind`` in ``b/i/u``) with an
+    advertised width, aligned data pointer and C-contiguous layout: their
+    equality semantics do not depend on float NaN handling.  ``None`` means the
+    input is not representable as a verified zero-copy descriptor and the
+    adapter should return ``NOT_APPLICABLE`` so legacy/Python preparation
+    handles it.
     """
     if not isinstance(array, ndarray):
         return None
@@ -99,7 +102,16 @@ def native_array(array):
         return None
     if not array.flags.c_contiguous:
         return None
-    if array.dtype.kind not in "biu":
+    dtype = array.dtype
+    if dtype.kind not in "biu" or not dtype.isnative:
+        return None
+    if dtype.kind == "b":
+        if dtype.itemsize != 1:
+            return None
+    elif dtype.itemsize not in (1, 2, 4, 8):
+        return None
+    address = int(array.ctypes.data)
+    if address == 0 or address % dtype.alignment:
         return None
     return NativeArray.from_ndarray(array)
 
@@ -159,6 +171,7 @@ class NativeOperation:
     global_capability: str | None = None
     local_capability: str | None = None
     predicate: Callable[[Any], bool] | None = None
+    validate: Callable[[Any], str | None] | None = None
     local_unavailable_error: Callable[[], BaseException] | None = None
 
     @property
@@ -256,10 +269,15 @@ def _run_operation(
     selected_backend: str,
     request: ResultRequest,
 ):
+    if operation.validate is not None:
+        reason = operation.validate(estimator)
+        if reason is not None:
+            return unsupported(selected_backend, reason)
+
     native = common.load_native()
     if native is None:
-        # Do not prepare or run Python validation here: let the legacy adapter
-        # preserve its exact missing-extension / unsupported-input ordering.
+        # Do not prepare here: let registered adapters preserve their exact
+        # missing-extension / unsupported-input ordering.
         return NATIVE_UNAVAILABLE
     capabilities = common.native_capabilities(native)
 
@@ -285,8 +303,7 @@ def _run_operation(
 
     prepared = operation.prepare(estimator)
     if prepared is None or prepared is NOT_APPLICABLE:
-        # Unsupported descriptor inputs defer to the legacy adapter.  Do not
-        # fall back to Python or raise before legacy gets a chance to run.
+        # Unsupported descriptor inputs defer to remaining registered adapters.
         return NOT_APPLICABLE
 
     # Python owns log-base validation and conversion; validate before the
