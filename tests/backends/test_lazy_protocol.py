@@ -23,6 +23,7 @@ from infomeasure.backends.models import (
     LocalResult,
     ResultRequest,
 )
+from infomeasure.backends.validation import bayes_alpha_kind
 from infomeasure.backends.protocol import (
     NativeArray,
     NativeOperation,
@@ -51,6 +52,7 @@ Q_CROSS = array([2, 3, 3, 5, 6], dtype=int64)
 MI_X = array([1, 1, 2, 2, 1, 1, 2, 2], dtype=int64)
 MI_Y = array([1, 2, 1, 2, 1, 2, 1, 2], dtype=int64)
 MI_Z = array([0, 0, 1, 1, 0, 0, 1, 1], dtype=int64)
+HUGE_ALPHA = 10**400
 
 
 @pytest.fixture(autouse=True)
@@ -1621,6 +1623,30 @@ def test_bayes_entropy_argument_plumbing(native):
         assert native.bayes_entropy_args == ("value", 0.5, None)
     assert laplace.backend_used == numeric.backend_used == "rust"
     assert native.bayes_entropy_calls == 2
+
+
+@pytest.mark.parametrize(
+    "kwargs,expected",
+    [
+        ({"numeric_as_float": False}, ("value", HUGE_ALPHA)),
+        ({"overflow_to_none": True}, None),
+    ],
+)
+def test_bayes_alpha_kind_overflow_options(kwargs, expected):
+    assert bayes_alpha_kind(HUGE_ALPHA, **kwargs) == expected
+
+
+def test_bayes_alpha_kind_overflow_error_is_preserved(native):
+    with pytest.raises(OverflowError):
+        bayes_alpha_kind(HUGE_ALPHA)
+
+    with im.backend("rust"):
+        est = im.estimator(DATA, measure="h", approach="bayes", alpha=HUGE_ALPHA)
+        with pytest.raises(OverflowError):
+            est.global_val()
+    assert est.backend_used is None
+    assert est.res_global is None
+    assert native.bayes_entropy_calls == 0
 
 
 def test_ansb_entropy_k_override_defined_calls_native(native):
