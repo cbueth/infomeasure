@@ -3,12 +3,14 @@
 import logging
 from io import UnsupportedOperation
 from math import isnan
+from types import SimpleNamespace
 
 import pytest
 from numpy import array, errstate, float64, nan, ndarray
 from numpy.testing import assert_allclose
 
 import infomeasure as im
+from infomeasure.backends import discrete_mi_cmi
 from infomeasure.utils.exceptions import UnsupportedBackendOperationError
 
 MI_X = [1, 1, 2, 2, 1, 1, 2, 2]
@@ -1170,6 +1172,65 @@ def test_nsb_remains_on_python(require_native, measure):
         im.estimator(
             MI_X, MI_Y, measure=measure, approach="nsb", base=2, **kwargs
         ).global_val()
+
+
+def test_contains_nan_none_is_false():
+    assert discrete_mi_cmi._contains_nan(None) is False
+
+
+def test_bayes_alpha_kind_rejects_invalid_type():
+    with pytest.raises(ValueError, match="Concentration parameter must be"):
+        discrete_mi_cmi._bayes_alpha_kind(object())
+
+
+@pytest.mark.parametrize(
+    "result,message",
+    [
+        (array([[1, 2], [3, 4]]), "Local values must be a 1D array"),
+        ("invalid-result", "Invalid result type"),
+    ],
+)
+def test_calculate_python_invalid_results_raise(result, message):
+    estimator = SimpleNamespace(_calculate=lambda: result)
+    with pytest.raises(RuntimeError, match=message):
+        discrete_mi_cmi._calculate_python(estimator)
+
+
+@pytest.mark.parametrize(
+    "arrays,message",
+    [
+        ([], "requires at least one data array"),
+        ([array([1, 2]), array([1, 2, 3])], "requires equally sized arrays"),
+    ],
+)
+def test_factorize_series_guard_fallbacks(arrays, message):
+    assert (
+        discrete_mi_cmi._factorize_series(arrays, "auto") is discrete_mi_cmi._FALLBACK
+    )
+    with pytest.raises(UnsupportedBackendOperationError, match=message):
+        discrete_mi_cmi._factorize_series(arrays, "rust")
+
+
+@pytest.mark.parametrize(
+    "estimator,message",
+    [
+        (
+            SimpleNamespace(data=(array([1, 2]),), cond=array([1, 2])),
+            "requires exactly two data arrays",
+        ),
+        (
+            SimpleNamespace(
+                data=(array([1, 2]), array([1, 2])),
+                cond=array([1, 2, 3]),
+            ),
+            "requires equally sized arrays",
+        ),
+    ],
+)
+def test_prepare_cmi_guard_fallbacks(estimator, message):
+    assert discrete_mi_cmi._prepare_cmi(estimator, "auto") is discrete_mi_cmi._FALLBACK
+    with pytest.raises(UnsupportedBackendOperationError, match=message):
+        discrete_mi_cmi._prepare_cmi(estimator, "rust")
 
 
 def test_non_1d_arrays_fall_back(require_native):
