@@ -129,13 +129,15 @@ def test_capabilities_include_discrete_te_and_cte(require_native):
 
 @pytest.mark.parametrize("measure", ["te", "cte"])
 @pytest.mark.parametrize("approach,kwargs", ESTIMATORS)
-def test_estimator_global_values_match_python(measure, approach, kwargs):
+def test_estimator_global_values_match_python(
+    measure, approach, kwargs, require_native
+):
     _compare(measure, approach, kwargs)
 
 
 @pytest.mark.parametrize("measure", ["te", "cte"])
 @pytest.mark.parametrize("approach", LOCAL_ESTIMATORS)
-def test_histories_step_sizes_and_local_values(measure, approach):
+def test_histories_step_sizes_and_local_values(measure, approach, require_native):
     _compare(
         measure,
         approach,
@@ -149,7 +151,7 @@ def test_histories_step_sizes_and_local_values(measure, approach):
 
 @pytest.mark.parametrize("prop_time", [-1, 0, 1, 2])
 @pytest.mark.parametrize("approach", ["discrete", "miller_madow", "shrink"])
-def test_te_prop_time_and_offset(prop_time, approach):
+def test_te_prop_time_and_offset(prop_time, approach, require_native):
     source, dest = _data()[:2]
     expected = im.transfer_entropy(
         source, dest, approach=approach, base=2, prop_time=prop_time
@@ -167,7 +169,7 @@ def test_te_prop_time_and_offset(prop_time, approach):
 
 @pytest.mark.parametrize("base", [2, "e", 10, 2.5])
 @pytest.mark.parametrize("measure", ["te", "cte"])
-def test_base_conversion(base, measure):
+def test_base_conversion(base, measure, require_native):
     source, dest, cond = _data()
     extra = {"cond": cond} if measure == "cte" else {}
     python = im.estimator(
@@ -214,7 +216,7 @@ def test_edge_base_auto_falls_back_to_python(base, measure):
     "base", [np.int64(2), np.int32(10), np.float64(2.5), np.float32(2.5)]
 )
 @pytest.mark.parametrize("measure", ["te", "cte"])
-def test_numpy_scalar_bases_use_native(base, measure):
+def test_numpy_scalar_bases_use_native(base, measure, require_native):
     source, dest, cond = _data()
     extra = {"cond": cond} if measure == "cte" else {}
     with im.backend("python"):
@@ -300,7 +302,7 @@ def test_negative_base_auto_falls_back_to_python_error(measure):
 
 
 @pytest.mark.parametrize("measure", ["te", "cte"])
-def test_joint_condition_and_non_integer_labels(measure):
+def test_joint_condition_and_non_integer_labels(measure, require_native):
     source, dest, cond = _data()
     labels = np.array(["a", "b", "c", "d"])
     source = labels[source]
@@ -345,12 +347,12 @@ def test_joint_condition_and_non_integer_labels(measure):
     ],
 )
 @pytest.mark.parametrize("measure", ["te", "cte"])
-def test_bayes_parameter_coverage(kwargs, measure):
+def test_bayes_parameter_coverage(kwargs, measure, require_native):
     _compare(measure, "bayes", kwargs, src_hist_len=2, dest_hist_len=2, step_size=1)
 
 
 @pytest.mark.parametrize("alpha", ["bad", "MIN-MAX"])
-def test_bayes_invalid_alpha_matches_python_error(alpha):
+def test_bayes_invalid_alpha_matches_python_error(alpha, require_native):
     source, dest, _ = _data()
     with im.backend("python"):
         py_est = im.estimator(
@@ -367,7 +369,7 @@ def test_bayes_invalid_alpha_matches_python_error(alpha):
     assert str(native_exc.value) == str(py_exc.value)
 
 
-def test_step_size_warning_text_and_invalid_window_errors(caplog):
+def test_step_size_warning_text_and_invalid_window_errors(caplog, require_native):
     source, dest, cond = _data()
     with im.backend("rust"):
         im.transfer_entropy(source, dest, approach="discrete", step_size=2, base=2)
@@ -557,7 +559,7 @@ def test_two_dimensional_data_falls_back_and_is_rejected_in_rust(measure, field)
 
 
 @pytest.mark.parametrize("backend_name", ["auto", "rust"])
-def test_cte_list_condition_is_reduced_by_adapter(backend_name):
+def test_cte_list_condition_is_reduced_by_adapter(backend_name, require_native):
     source, dest, cond = _data(n=40)
     condition_list = [[int(value), int(value % 2)] for value in cond]
     with im.backend("python"):
@@ -589,7 +591,7 @@ def test_cte_list_condition_is_reduced_by_adapter(backend_name):
     "threshold,expected_warnings", [(0.1, 4), (10.0, 4), (1000.0, 0)]
 )
 def test_ansb_warnings_match_python_and_core_stderr_is_suppressed(
-    measure, threshold, expected_warnings, caplog, capfd
+    measure, threshold, expected_warnings, caplog, capfd, require_native
 ):
     source = np.ones(30, dtype=int)
     dest = np.ones(30, dtype=int)
@@ -634,7 +636,7 @@ def test_ansb_warnings_match_python_and_core_stderr_is_suppressed(
 
 @pytest.mark.parametrize("measure", ["te", "cte"])
 def test_ansb_no_coincidences_matches_python_without_core_stderr(
-    measure, caplog, capfd
+    measure, caplog, capfd, require_native
 ):
     source = np.arange(8)
     dest = np.arange(8)
@@ -670,7 +672,9 @@ def test_ansb_no_coincidences_matches_python_without_core_stderr(
 
 
 @pytest.mark.parametrize("measure", ["te", "cte"])
-def test_chao_wang_jost_warnings_match_python_per_space(measure, caplog):
+def test_chao_wang_jost_warnings_match_python_per_space(
+    measure, caplog, require_native
+):
     constant = (np.ones(24, dtype=int), np.ones(24, dtype=int), np.ones(24, dtype=int))
     random_data = _data(n=30)
     for source, dest, cond in (constant, random_data):
@@ -706,7 +710,9 @@ def test_chao_wang_jost_warnings_match_python_per_space(measure, caplog):
 
 
 @pytest.mark.parametrize("measure", ["te", "cte"])
-def test_chao_wang_jost_constant_data_warns_for_all_four_spaces(measure, caplog):
+def test_chao_wang_jost_constant_data_warns_for_all_four_spaces(
+    measure, caplog, require_native
+):
     source = np.ones(24, dtype=int)
     dest = np.ones(24, dtype=int)
     cond = np.ones(24, dtype=int)
@@ -809,7 +815,7 @@ def test_statistical_test_and_effective_value_match_python(approach, measure):
 @pytest.mark.parametrize("approach", ["discrete", "shrink"])
 @pytest.mark.parametrize("measure", ["te", "cte"])
 def test_statistical_test_preserves_precomputed_rust_cache(
-    backend_name, approach, measure
+    backend_name, approach, measure, require_native
 ):
     source, dest, cond = _data(n=56)
     extra = {"cond": cond} if measure == "cte" else {}
@@ -855,7 +861,7 @@ def test_statistical_test_preserves_precomputed_rust_cache(
 
 
 @pytest.mark.parametrize("measure", ["te", "cte"])
-def test_statistical_test_works_under_explicit_rust(measure):
+def test_statistical_test_works_under_explicit_rust(measure, require_native):
     source, dest, cond = _data(n=40)
     extra = {"cond": cond} if measure == "cte" else {}
     with im.backend("python"):
@@ -894,7 +900,7 @@ def test_statistical_test_works_under_explicit_rust(measure):
     assert_allclose(native_value, py_result.observed_value, rtol=1e-9, atol=1e-9)
 
 
-def test_statistical_test_nested_estimators_stay_python(monkeypatch):
+def test_statistical_test_nested_estimators_stay_python(monkeypatch, require_native):
     source, dest, cond = _data(n=40)
     with im.backend("rust"):
         est = im.estimator(
@@ -1016,7 +1022,9 @@ def test_cached_ksg_te_effective_val_uses_cached_observed(monkeypatch):
 
 
 @pytest.mark.parametrize("cached_kind", ["python_stochastic", "rust_discrete"])
-def test_failed_statistical_test_preserves_cache(cached_kind):
+def test_failed_statistical_test_preserves_cache(cached_kind, request):
+    if cached_kind == "rust_discrete":
+        request.getfixturevalue("require_native")
     source, dest, _ = _data(n=32)
     if cached_kind == "python_stochastic":
         with im.backend("python"):
@@ -1050,7 +1058,7 @@ def test_failed_statistical_test_preserves_cache(cached_kind):
     assert est.backend_used == cached_backend
 
 
-def test_failed_observed_calculation_preserves_cache(monkeypatch):
+def test_failed_observed_calculation_preserves_cache(monkeypatch, require_native):
     source, dest, _ = _data(n=32)
     with im.backend("rust"):
         est = im.estimator(
@@ -1118,7 +1126,7 @@ def test_statistical_test_defaults_from_config():
 
 @pytest.mark.parametrize("measure", ["te", "cte"])
 @pytest.mark.parametrize("n_tests", [0, -2, 1.5, False])
-def test_statistical_test_invalid_n_tests(measure, n_tests):
+def test_statistical_test_invalid_n_tests(measure, n_tests, require_native):
     source, dest, cond = _data(n=24)
     extra = {"cond": cond} if measure == "cte" else {}
     with im.backend("rust"):
