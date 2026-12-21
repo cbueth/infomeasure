@@ -24,7 +24,7 @@ assert non_source not in im.__file__, im.__file__
 native = load_native()
 assert (native is not None) == (expected == "rust")
 
-data = np.array(["a", "b", "a", "c", "a"])
+data = np.array([1, 2, 1, 3, 1], dtype=np.int64)
 with im.backend("python"):
     python = im.estimator(data, measure="h", approach="discrete")
     assert python.backend_used is None
