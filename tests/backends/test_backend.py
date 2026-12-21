@@ -5,28 +5,12 @@ from numpy import array, e, float64, nan, ndarray
 from numpy.testing import assert_allclose
 
 import infomeasure as im
-from infomeasure.backends import discrete
-from infomeasure.backends.native import load_native
+from infomeasure.backends import common
 from infomeasure.utils import Config
 from infomeasure.utils.exceptions import (
     BackendUnavailableError,
     UnsupportedBackendOperationError,
 )
-
-
-@pytest.fixture(autouse=True)
-def reset_config():
-    Config.reset()
-    yield
-    Config.reset()
-
-
-@pytest.fixture
-def require_native():
-    native = load_native()
-    if native is None:
-        pytest.skip("native extension is not installed")
-    return native
 
 
 def test_config_backend_selection_and_reset():
@@ -192,7 +176,7 @@ def test_scoped_python_overrides_global_rust(require_native):
 
 
 def test_missing_extension(monkeypatch):
-    monkeypatch.setattr(discrete, "load_native", lambda: None)
+    monkeypatch.setattr(common, "load_native", lambda: None)
     expected = im.entropy([1, 2, 1], approach="discrete")
     with im.backend("auto"):
         auto = im.estimator([1, 2, 1], measure="h", approach="discrete")
@@ -230,7 +214,7 @@ def test_native_runtime_error_is_not_retried(monkeypatch):
         def discrete_entropy_mle(data_ptr, local_ptr, n):
             raise RuntimeError("native failure")
 
-    monkeypatch.setattr(discrete, "load_native", lambda: BrokenNative())
+    monkeypatch.setattr(common, "load_native", lambda: BrokenNative())
     with im.backend("auto"):
         est = im.estimator([1, 2, 1], measure="h", approach="discrete")
         with pytest.raises(RuntimeError, match="native failure"):
@@ -251,7 +235,7 @@ def test_auto_available_operation_without_capability(monkeypatch, require_native
     class NoCapabilities:
         CAPABILITIES = ()
 
-    monkeypatch.setattr(discrete, "load_native", lambda: NoCapabilities())
+    monkeypatch.setattr(common, "load_native", lambda: NoCapabilities())
     expected = im.entropy([1, 2, 1], approach="discrete")
     with im.backend("auto"):
         auto = im.estimator([1, 2, 1], measure="h", approach="discrete")

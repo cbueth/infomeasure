@@ -2,26 +2,16 @@
 
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
-
-from numpy import ndarray
 
 from ..utils.config import Config
 from ..utils.exceptions import UnsupportedBackendOperationError
+from .models import BackendResult
+from .registry import adapter_for, load_adapters
 
 _VALID_BACKENDS = ("python", "rust", "auto")
 _backend_override: ContextVar[str | None] = ContextVar(
     "infomeasure_backend", default=None
 )
-
-
-@dataclass(frozen=True)
-class BackendResult:
-    """A calculation result together with the backend that produced it."""
-
-    global_value: float
-    local_values: ndarray | None
-    backend: str
 
 
 def _validate_backend(value: str) -> str:
@@ -47,22 +37,13 @@ def backend(backend: str):
         _backend_override.reset(token)
 
 
-def _unsupported(backend: str, reason: str) -> None:
-    """Return for auto fallback, or raise if Rust was explicitly requested."""
-    if backend == "rust":
-        raise UnsupportedBackendOperationError(reason)
-    return None
-
-
 def calculate_with_backend(estimator):
     """Return a native result, or ``None`` when Python should calculate."""
     selected_backend = resolve_backend()
     if selected_backend == "python":
         return None
 
-    # Imported lazily to keep estimator modules out of the backend import cycle.
-    from .discrete import adapter_for
-
+    load_adapters()
     adapter = adapter_for(estimator)
     if adapter is not None:
         return adapter(estimator, selected_backend)

@@ -1,89 +1,30 @@
-"""Adapters for native discrete estimators."""
+"""Adapters for native discrete entropy estimators."""
 
-from functools import cache
-
-from numpy import ascontiguousarray, empty, log, unique, zeros
-from numpy import int32, float64, ndarray
+from numpy import empty, float64
 from numpy import sum as np_sum
 
 from ..utils.config import logger
-from ..utils.exceptions import BackendUnavailableError
-from .dispatch import BackendResult, _unsupported
-from .native import load_native, native_capabilities
-
-
-def _entropy_scale(base):
-    """Return the natural-log to requested-base scale, matching Python semantics."""
-    if base == 2:
-        return 1.0 / log(2.0)
-    if base == "e":
-        return 1.0
-    if base == 10:
-        return 1.0 / log(10.0)
-    if base == 0:
-        return 0.0
-    if base < 0:
-        raise ValueError(f"Logarithm base must be positive, not {base}.")
-    return 1.0 / log(base)
+from .common import (
+    convert_result,
+    factorize_discrete,
+    native_for,
+    unsupported,
+)
+from .models import BackendResult
+from .registry import register_adapter
 
 
 def _prepare_entropy(estimator, selected_backend: str):
     if len(estimator.data) != 1:
-        return _unsupported(
+        return unsupported(
             selected_backend,
             "Native discrete entropy does not support cross-entropy.",
         )
 
-    discrete = estimator.data[0]
-    if discrete.data is None:
-        return _unsupported(
-            selected_backend,
-            "Native discrete entropy requires observations, not counts or probabilities.",
-        )
-
-    values = discrete.data
-    if values.ndim != 1 or len(values) == 0:
-        return _unsupported(
-            selected_backend,
-            "Native discrete estimators require a non-empty one-dimensional array.",
-        )
-
-    _, inverse = unique(values, return_inverse=True)
-    if len(inverse) and int(inverse.max()) >= 2**31 - 1:
-        return _unsupported(
-            selected_backend,
-            "Native discrete estimators require codes fitting in int32.",
-        )
-    return ascontiguousarray(inverse, dtype=int32), len(values)
-
-
-def _load_native(selected_backend: str, capability: str):
-    native = load_native()
-    if native is None:
-        if selected_backend == "rust":
-            raise BackendUnavailableError(
-                "The Rust backend is not installed. Install a native infomeasure "
-                "wheel for this platform or select the Python backend."
-            )
+    codes = factorize_discrete(estimator.data[0].data, selected_backend)
+    if codes is None:
         return None
-    if capability not in native_capabilities(native):
-        return _unsupported(
-            selected_backend,
-            f"The installed native backend does not provide {capability}.",
-        )
-    return native
-
-
-def _convert_result(native_global, local_nats, base):
-    scale = _entropy_scale(base)
-    if scale == 0.0:
-        local_values = (
-            None if local_nats is None else zeros(len(local_nats), dtype=float64)
-        )
-        return BackendResult(0.0, local_values, "rust")
-
-    local_values = None if local_nats is None else local_nats * scale
-    return BackendResult(float(native_global) * scale, local_values, "rust")
+    return codes, len(codes)
 
 
 def _with_locals(estimator, selected_backend, capability, method):
@@ -91,13 +32,13 @@ def _with_locals(estimator, selected_backend, capability, method):
     if prepared is None:
         return None
     codes, n = prepared
-    native = _load_native(selected_backend, capability)
+    native = native_for(selected_backend, capability)
     if native is None:
         return None
 
     local_nats = empty(n, dtype=float64)
     global_nats = getattr(native, method)(codes.ctypes.data, local_nats.ctypes.data, n)
-    return _convert_result(global_nats, local_nats, estimator.base)
+    return convert_result(global_nats, local_nats, estimator.base)
 
 
 def _global_only(estimator, selected_backend, capability, invoke):
@@ -105,12 +46,12 @@ def _global_only(estimator, selected_backend, capability, invoke):
     if prepared is None:
         return None
     codes, n = prepared
-    native = _load_native(selected_backend, capability)
+    native = native_for(selected_backend, capability)
     if native is None:
         return None
 
     global_nats = invoke(native, codes.ctypes.data, n)
-    return _convert_result(global_nats, None, estimator.base)
+    return convert_result(global_nats, None, estimator.base)
 
 
 def _count_override(value):
@@ -141,7 +82,7 @@ def _bayes_alpha_kind(alpha):
 def _bayes(estimator, selected_backend):
     k_override = _count_override(estimator.K_param)
     if k_override is NotImplemented:
-        return _unsupported(
+        return unsupported(
             selected_backend, "Native Bayes entropy requires a non-negative integer K."
         )
     alpha_kind, alpha_value = _bayes_alpha_kind(estimator.alpha)
@@ -164,7 +105,7 @@ def _ansb(estimator, selected_backend):
         or isinstance(threshold, bool)
         or not isinstance(threshold, (int, float))
     ):
-        return _unsupported(
+        return unsupported(
             selected_backend,
             "Native ANSB entropy requires a positive integer K and numeric undersampled threshold.",
         )
@@ -172,7 +113,7 @@ def _ansb(estimator, selected_backend):
     if prepared is None:
         return None
     codes, n = prepared
-    native = _load_native(selected_backend, "entropy.discrete.ansb")
+    native = native_for(selected_backend, "entropy.discrete.ansb")
     if native is None:
         return None
 
@@ -195,7 +136,7 @@ def _ansb(estimator, selected_backend):
     global_nats = native.discrete_entropy_ansb(
         codes.ctypes.data, n, k_override, float("inf")
     )
-    return _convert_result(global_nats, None, estimator.base)
+    return convert_result(global_nats, None, estimator.base)
 
 
 def _chao_wang_jost(estimator, selected_backend):
@@ -203,7 +144,7 @@ def _chao_wang_jost(estimator, selected_backend):
     if prepared is None:
         return None
     codes, n = prepared
-    native = _load_native(selected_backend, "entropy.discrete.chao_wang_jost")
+    native = native_for(selected_backend, "entropy.discrete.chao_wang_jost")
     if native is None:
         return None
 
@@ -214,7 +155,7 @@ def _chao_wang_jost(estimator, selected_backend):
             "the corrections becomes negible."
         )
     global_nats = native.discrete_entropy_chao_wang_jost(codes.ctypes.data, n)
-    return _convert_result(global_nats, None, estimator.base)
+    return convert_result(global_nats, None, estimator.base)
 
 
 def _local_adapter(capability, method):
@@ -236,8 +177,8 @@ def _global_adapter(capability, method):
     return run
 
 
-@cache
-def _operations():
+def register():
+    """Register adapters for discrete entropy estimator classes."""
     from ..estimators.entropy.ansb import AnsbEntropyEstimator
     from ..estimators.entropy.bayes import BayesEntropyEstimator
     from ..estimators.entropy.bonachela import BonachelaEntropyEstimator
@@ -249,7 +190,7 @@ def _operations():
     from ..estimators.entropy.shrink import ShrinkEntropyEstimator
     from ..estimators.entropy.zhang import ZhangEntropyEstimator
 
-    return {
+    operations = {
         DiscreteEntropyEstimator: _local_adapter(
             "entropy.discrete.mle", "discrete_entropy_mle"
         ),
@@ -275,8 +216,5 @@ def _operations():
         BayesEntropyEstimator: _bayes,
         AnsbEntropyEstimator: _ansb,
     }
-
-
-def adapter_for(estimator):
-    """Return the adapter for a supported discrete estimator class."""
-    return _operations().get(type(estimator))
+    for estimator_type, adapter in operations.items():
+        register_adapter(estimator_type, adapter)
