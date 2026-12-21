@@ -71,6 +71,13 @@ def test_dtype_table_rejects_missing_or_malformed_metadata():
         raw_buffer_dtypes(SimpleNamespace(RAW_BUFFER_DTYPES=(("i", 4, 3, 0),)))
 
 
+def test_dtype_table_rejects_empty_iterator_metadata():
+    with pytest.raises(
+        UnsupportedRawBuffer, match="advertises no raw integer buffer dtypes"
+    ):
+        raw_buffer_dtypes(SimpleNamespace(RAW_BUFFER_DTYPES=iter(())))
+
+
 def test_native_metadata_matches_protocol_when_available(require_native):
     if not hasattr(require_native, "RAW_BUFFER_DTYPES"):
         pytest.skip("installed native extension does not export RAW_BUFFER_DTYPES")
@@ -167,6 +174,18 @@ def test_non_native_byte_order_is_rejected():
     values = array([1, 2], dtype=non_native)
     assert not values.dtype.isnative
     with pytest.raises(UnsupportedRawBuffer, match="non-native byte order"):
+        raw_int_buffer_spec(values, FAKE_NATIVE)
+
+
+class _NullDataArray(ndarray):
+    @property
+    def ctypes(self):
+        return SimpleNamespace(data=0)
+
+
+def test_null_data_pointer_is_rejected():
+    values = array([1, 2], dtype=int32).view(_NullDataArray)
+    with pytest.raises(UnsupportedRawBuffer, match="non-null data pointer"):
         raw_int_buffer_spec(values, FAKE_NATIVE)
 
 
