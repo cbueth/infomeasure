@@ -364,7 +364,9 @@ def test_mutual_information_class_addressing(mi_approach, offset, normalize):
     assert isinstance(result.t_score, float)
     assert isinstance(result.test_values, np.ndarray)
     if not np.isnan(est.global_val()):
-        assert est.global_val() == result.observed_value
+        assert est.global_val() == pytest.approx(
+            result.observed_value, rel=1e-12, abs=1e-12
+        )
         assert (
             min(result.test_values) - 1e-10
             <= result.null_mean
@@ -575,7 +577,9 @@ def test_cond_mutual_information_class_addressing(cmi_approach, normalize):
     assert isinstance(result.t_score, float)
     assert isinstance(result.test_values, np.ndarray)
     if not np.isnan(est.global_val()):
-        assert est.global_val() == result.observed_value
+        assert est.global_val() == pytest.approx(
+            result.observed_value, rel=1e-12, abs=1e-12
+        )
         assert (
             min(result.test_values) - 1e-10
             <= result.null_mean
@@ -765,7 +769,9 @@ def test_transfer_entropy_class_addressing(te_approach):
     assert isinstance(result.t_score, float)
     assert isinstance(result.test_values, np.ndarray)
     if not np.isnan(est.global_val()):
-        assert est.global_val() == result.observed_value
+        assert est.global_val() == pytest.approx(
+            result.observed_value, rel=1e-12, abs=1e-12
+        )
         assert (
             min(result.test_values) - 1e-10
             <= result.null_mean
@@ -829,7 +835,9 @@ def test_cond_transfer_entropy_class_addressing(cte_approach):
     assert isinstance(result.t_score, float)
     assert isinstance(result.test_values, np.ndarray)
     if not np.isnan(est.global_val()):
-        assert est.global_val() == result.observed_value
+        assert est.global_val() == pytest.approx(
+            result.observed_value, rel=1e-12, abs=1e-12
+        )
         assert (
             min(result.test_values) - 1e-10
             <= result.null_mean

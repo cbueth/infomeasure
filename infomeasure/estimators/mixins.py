@@ -16,6 +16,7 @@ from numpy import (
 from numpy.random import default_rng
 
 from infomeasure import Config
+from infomeasure.backends import backend
 from infomeasure.utils.config import logger
 from infomeasure.utils.data import StatisticalTestResult
 
@@ -118,62 +119,94 @@ class StatisticalTestingMixin(RandomGeneratorMixin):
             If the chosen method is unknown.
         io.UnsupportedOperation
             If the statistical test is not supported for the estimator type.
-        """
-        method, n_tests, test_values = self._statistical_test(method, n_tests)
-        # Make a test result
-        return self._statistical_test_result(
-            observed_value=self.global_val(),
-            test_values=test_values,
-            n_tests=n_tests,
-            method=method,
-        )
 
-    def _statistical_test(self, method, n_tests):
-        # Set defaults
-        if n_tests is None:
-            n_tests = Config.get("statistical_test_n_tests")
-        if method is None:
-            method = Config.get("statistical_test_method")
-        logger.debug(
-            "Calculating statistical test "
-            f"of the measure {self.__class__.__name__} "
-            f"using the {method} method with {n_tests} tests."
-        )
-        # Validate inputs
-        if not issubdtype(type(n_tests), integer) or n_tests < 1:
-            raise ValueError(
-                "Number of tests must be a positive integer, "
-                f"not {n_tests} ({type(n_tests)})."
+        Notes
+        -----
+        Statistical tests always run on the Python backend. Cached Python
+        observed values are reused without consuming additional RNG. A fresh or
+        Rust-cached estimator is evaluated on the Python path without changing
+        its cache; for fresh stochastic estimators, repeated calls therefore
+        recompute the noisy observed value from the advancing RNG stream.
+        """
+        with backend("python"):
+            method, n_tests, test_values = self._statistical_test(
+                method, n_tests, min_tests=2
             )
-        class_names = [cls.__name__ for cls in self.__class__.__mro__]
-        if any(
-            name in class_names
-            for name in [
-                "MutualInformationEstimator",
-                "ConditionalMutualInformationEstimator",
-            ]
-        ):
-            if len(self.data) != 2:
-                raise UnsupportedOperation(
-                    "Statistical test on mutual information is only supported "
-                    "for two variables."
+            observed_value = self._python_observed_value()
+            # Make a test result
+            return self._statistical_test_result(
+                observed_value=observed_value,
+                test_values=test_values,
+                n_tests=n_tests,
+                method=method,
+            )
+
+    def _python_observed_value(self):
+        """Return the observed value on Python without mutating caches.
+
+        A cached Python result is reused so stochastic estimators do not consume
+        extra noise RNG or change their cached global/local values. Cached native
+        (Rust) results and uncached estimators are recomputed through the Python
+        calculation path, with the original cache restored afterwards.
+        """
+        if self.backend_used == "python" and self.res_global is not None:
+            return self.res_global
+        cached = (self.res_global, self.res_local, self.backend_used)
+        try:
+            self.calculate()
+            return self.res_global
+        finally:
+            self.res_global, self.res_local, self.backend_used = cached
+
+    def _statistical_test(self, method, n_tests, min_tests=1):
+        with backend("python"):
+            # Set defaults
+            if n_tests is None:
+                n_tests = Config.get("statistical_test_n_tests")
+            if method is None:
+                method = Config.get("statistical_test_method")
+            logger.debug(
+                "Calculating statistical test "
+                f"of the measure {self.__class__.__name__} "
+                f"using the {method} method with {n_tests} tests."
+            )
+            # Validate inputs
+            if not issubdtype(type(n_tests), integer) or n_tests < 1:
+                raise ValueError(
+                    "Number of tests must be a positive integer, "
+                    f"not {n_tests} ({type(n_tests)})."
                 )
-            test_method = self._test_mi
-        elif any(
-            name in class_names
-            for name in [
-                "TransferEntropyEstimator",
-                "ConditionalTransferEntropyEstimator",
-            ]
-        ):
-            test_method = self._test_te
-        else:
-            raise NotImplementedError(
-                "Statistical test is not implemented for this estimator."
-            )
-        # Generate test values and calculate comprehensive result
-        test_values = test_method(n_tests, method)
-        return method, n_tests, test_values
+            class_names = [cls.__name__ for cls in self.__class__.__mro__]
+            if any(
+                name in class_names
+                for name in [
+                    "MutualInformationEstimator",
+                    "ConditionalMutualInformationEstimator",
+                ]
+            ):
+                if len(self.data) != 2:
+                    raise UnsupportedOperation(
+                        "Statistical test on mutual information is only supported "
+                        "for two variables."
+                    )
+                test_method = self._test_mi
+            elif any(
+                name in class_names
+                for name in [
+                    "TransferEntropyEstimator",
+                    "ConditionalTransferEntropyEstimator",
+                ]
+            ):
+                test_method = self._test_te
+            else:
+                raise NotImplementedError(
+                    "Statistical test is not implemented for this estimator."
+                )
+            if n_tests < min_tests:
+                raise ValueError("Not enough test values for statistical test.")
+            # Generate test values and calculate comprehensive result
+            test_values = test_method(n_tests, method)
+            return method, n_tests, test_values
 
     @staticmethod
     def _statistical_test_result(
@@ -513,8 +546,9 @@ class EffectiveValueMixin(StatisticalTestingMixin):
         effective : float
             The effective value.
         """
-        _, _, test_values = self._statistical_test(n_tests=1, method=method)
-        return self.global_val() - test_values[0]
+        with backend("python"):
+            _, _, test_values = self._statistical_test(n_tests=1, method=method)
+            return self._python_observed_value() - test_values[0]
 
 
 class WorkersMixin:
