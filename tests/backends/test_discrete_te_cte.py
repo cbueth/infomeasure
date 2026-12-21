@@ -8,7 +8,7 @@ import pytest
 from numpy.testing import assert_allclose
 
 import infomeasure as im
-from infomeasure.backends import common
+from infomeasure.backends import common, discrete_te_cte as te_adapter
 from infomeasure.backends.native import load_native
 from infomeasure.estimators.mixins import StatisticalTestingMixin
 from infomeasure.utils.exceptions import (
@@ -1318,6 +1318,50 @@ def test_missing_native_capability_falls_back_and_is_rejected(
         )
         with pytest.raises(UnsupportedBackendOperationError, match="does not provide"):
             est.global_val()
+
+
+def test_contains_nan_fallback_guard_returns_false():
+    class RaisingNotEqual:
+        def __ne__(self, other):
+            raise TypeError("comparison is not supported")
+
+    class NoRavel:
+        pass
+
+    for values in (NoRavel(), np.array([RaisingNotEqual()], dtype=object)):
+        assert te_adapter._contains_nan(values) is False
+
+
+@pytest.mark.parametrize("backend_name", ["auto", "rust"])
+def test_cte_condition_factorization_none_fallback(backend_name, monkeypatch):
+    source, dest, cond = _data(n=24)
+    with im.backend("python"):
+        py = im.estimator(
+            source, dest, measure="cte", approach="discrete", cond=cond, base=2
+        )
+        expected = py.global_val()
+    est = im.estimator(
+        source, dest, measure="cte", approach="discrete", cond=cond, base=2
+    )
+    condition = est.cond
+    original_factorize = te_adapter.factorize_discrete
+
+    def condition_factorize(values, selected_backend):
+        if values is condition:
+            return original_factorize(np.array([], dtype=int), selected_backend)
+        return original_factorize(values, selected_backend)
+
+    monkeypatch.setattr(te_adapter, "factorize_discrete", condition_factorize)
+    with im.backend(backend_name):
+        if backend_name == "auto":
+            value = est.global_val()
+            assert est.backend_used == "python"
+            assert_allclose(value, expected)
+        else:
+            with pytest.raises(
+                UnsupportedBackendOperationError, match="one-dimensional array"
+            ):
+                est.global_val()
 
 
 def test_nsb_remains_on_python():
