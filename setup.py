@@ -17,7 +17,7 @@ if _BUILD_RUST:
     rust_extensions.append(
         RustExtension(
             "infomeasure._native",
-            path="crates/infomeasure-py/Cargo.toml",
+            path="rust/Cargo.toml",
             binding=Binding.PyO3,
             py_limited_api=True,
         )

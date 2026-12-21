@@ -3,7 +3,7 @@
 .vscode/*
 
 # Rust build output for native backend
-crates/*/target/
+rust/target/
 
 ### macOS ###
 # General
