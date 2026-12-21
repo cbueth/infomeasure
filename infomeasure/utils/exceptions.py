@@ -15,3 +15,15 @@ class TheoreticalInconsistencyError(Exception):
     """
 
     pass
+
+
+class BackendUnavailableError(RuntimeError):
+    """Raised when an explicitly requested backend is not installed."""
+
+    pass
+
+
+class UnsupportedBackendOperationError(RuntimeError):
+    """Raised when an explicitly requested backend cannot serve a calculation."""
+
+    pass

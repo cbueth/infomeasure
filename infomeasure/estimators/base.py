@@ -19,6 +19,7 @@ from numpy import sum as np_sum
 
 from .mixins import StatisticalTestingMixin, EffectiveValueMixin
 from .. import Config
+from ..backends import BackendResult, calculate_with_backend
 from ..utils.config import logger
 from ..utils.data import DiscreteData
 from ..utils.exceptions import TheoreticalInconsistencyError
@@ -42,6 +43,9 @@ class Estimator(Generic[EstimatorType], ABC):
     res_local : array-like | None
         The local values of the measure.
         None if the measure is not calculated or if not defined.
+    backend_used : {"python", "rust"} | None
+        Backend that produced the most recent result, or ``None`` before calculation.
+        Backend selection uses :mod:`infomeasure.Config` or :func:`infomeasure.backend`.
     base : int | float | "e", optional
         The logarithm base for the entropy calculation.
         The default can be set
@@ -69,6 +73,7 @@ class Estimator(Generic[EstimatorType], ABC):
         self.res_global = None
         self.res_local = None
         self.base = base
+        self.backend_used = None
 
     @final
     def calculate(self) -> None:
@@ -76,6 +81,23 @@ class Estimator(Generic[EstimatorType], ABC):
 
         Estimate the measure and store the results in the attributes.
         """
+        backend_result = calculate_with_backend(self)
+        if isinstance(backend_result, BackendResult):
+            self.backend_used = backend_result.backend
+            self.res_global = backend_result.global_value
+            self.res_local = backend_result.local_values
+            if self.res_local is not None:
+                logger.debug(
+                    f"Global: {self.res_global:.4e}, "
+                    # show the first max 5 local values
+                    f"Local: {', '.join([f'{x:.2e}' for x in self.res_local[:5]])}"
+                    f"{', ...' if len(self.res_local) > 5 else ''}"
+                )
+            else:
+                logger.debug(f"Global: {self.res_global:.4e}")
+            return
+
+        self.backend_used = "python"
         results = self._calculate()
         if isinstance(results, ndarray):
             if results.ndim != 1:
@@ -1146,6 +1168,7 @@ class DiscreteHEstimator(EntropyEstimator, ABC):
         if isinstance(args[0], DiscreteData):
             self.data = (args[0],)
             self.base = kwargs.get("base", Config.get("base"))
+            self.backend_used = None
             self.res_global = None
             self.res_local = None
             return
