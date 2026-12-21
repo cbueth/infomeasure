@@ -1,9 +1,9 @@
 """Module containing the base classes for the measure estimators."""
 
-import warnings
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from io import UnsupportedOperation
-from typing import Generic, final, Sequence
+from typing import Callable, Generic, final, Sequence
 
 from numpy import (
     asarray,
@@ -20,14 +20,40 @@ from numpy import sum as np_sum
 from .mixins import StatisticalTestingMixin, EffectiveValueMixin
 from .. import Config
 from ..backends import BackendResult, calculate_with_backend
-from ..backends.models import ResultRequest
+from ..backends.common import raw_input_count
+from ..backends.models import LocalResult, LocalState, ResultRequest
 from ..utils.config import logger
 from ..utils.data import DiscreteData, LazyDiscreteData
-from ..utils.exceptions import TheoreticalInconsistencyError
+from ..utils.exceptions import (
+    CROSS_ENTROPY_LOCAL_VALUES_ERROR,
+    TheoreticalInconsistencyError,
+)
 from ..utils.types import EstimatorType, LogBaseType
 from .utils.normalize import normalize_data_0_1
 from .utils.te_slicing import cte_observations, te_observations
 from .utils.ordinal import reduce_joint_space
+
+
+@dataclass
+class _LocalHandle:
+    """Protocol-owned lazy-local transition state on an estimator instance."""
+
+    loader: Callable[[], LocalResult] | None = None
+    state: LocalState = "legacy"
+    unavailable_error: Callable[[], BaseException] | None = None
+
+    def reset(self) -> None:
+        self.loader = None
+        self.state = "legacy"
+        self.unavailable_error = None
+
+    def install(self, result: BackendResult) -> None:
+        self.loader = result.local_loader
+        self.state = result.local_state
+        self.unavailable_error = result.local_unavailable_error
+
+    def complete(self) -> None:
+        self.reset()
 
 
 class Estimator(Generic[EstimatorType], ABC):
@@ -77,9 +103,11 @@ class Estimator(Generic[EstimatorType], ABC):
         self.backend_used = None
         # Protocol-v2 handle state.  Legacy results use ``local_state`` "legacy"
         # and keep the historical Python extraction behavior.
-        self._local_loader = None
-        self._local_state = "legacy"
-        self._local_unavailable_error = None
+        self._local = _LocalHandle()
+
+    def _native_raw_inputs(self):
+        """Raw observation arrays for zero-copy native adapters, if applicable."""
+        return None
 
     @final
     def calculate(self) -> None:
@@ -97,9 +125,7 @@ class Estimator(Generic[EstimatorType], ABC):
             return
 
         self.backend_used = "python"
-        self._local_loader = None
-        self._local_state = "legacy"
-        self._local_unavailable_error = None
+        self._local.reset()
         results = self._calculate()
         if isinstance(results, ndarray):
             if results.ndim != 1:
@@ -122,12 +148,16 @@ class Estimator(Generic[EstimatorType], ABC):
                 f"Invalid result type {type(results)} for {self.__class__.__name__}."
             )
 
+    @staticmethod
+    def _derive_global(local_values, global_value=None) -> float:
+        if global_value is not None:
+            return global_value
+        return float(np_mean(local_values))
+
     def _install_backend_result(self, backend_result: BackendResult) -> None:
         """Store a backend result, preserving legacy result semantics exactly."""
         self.backend_used = backend_result.backend
-        self._local_loader = backend_result.local_loader
-        self._local_state = backend_result.local_state
-        self._local_unavailable_error = backend_result.local_unavailable_error
+        self._local.install(backend_result)
 
         if backend_result.local_state == "legacy":
             # Historical behavior: adapters own both fields, including resetting
@@ -135,15 +165,16 @@ class Estimator(Generic[EstimatorType], ABC):
             self.res_global = backend_result.global_value
             self.res_local = backend_result.local_values
         else:
+            self.res_local = backend_result.local_values
             if backend_result.global_value is not None:
                 self.res_global = backend_result.global_value
-            if backend_result.local_values is not None:
-                self.res_local = backend_result.local_values
-            else:
-                self.res_local = None
-            if self.res_global is None and self.res_local is not None:
+            elif self.res_local is not None:
                 # Local-first result without an explicit native global value.
-                self.res_global = float(np_mean(self.res_local))
+                self.res_global = self._derive_global(
+                    self.res_local, backend_result.global_value
+                )
+            else:
+                self.res_global = None
 
         if self.res_local is not None:
             logger.debug(
@@ -203,7 +234,7 @@ class Estimator(Generic[EstimatorType], ABC):
                 # can compute locals once and derive the global value from them.
                 self._calculate_requested(ResultRequest.LOCAL)
             if self.res_local is None:
-                if self._local_loader is not None:
+                if self._local.loader is not None:
                     self._load_local_values()
                 else:
                     self._extract_local_values_fallback()
@@ -213,14 +244,7 @@ class Estimator(Generic[EstimatorType], ABC):
 
     def _load_local_values(self) -> None:
         """Invoke a lazy native local loader, populating ``res_local`` once."""
-        loader = self._local_loader
-        try:
-            local_result = loader()
-        except BaseException:
-            # Failed validation or a native runtime error leaves caches as they
-            # were (res_local remains unset); the loader stays available for a
-            # later explicit attempt, but Python is never retried instead.
-            raise
+        local_result = self._local.loader()
         values = local_result.local_values
         if not isinstance(values, ndarray) or values.ndim != 1:
             raise RuntimeError(
@@ -230,32 +254,28 @@ class Estimator(Generic[EstimatorType], ABC):
             )
         self.res_local = values
         if self.res_global is None:
-            if local_result.global_value is not None:
-                self.res_global = local_result.global_value
-            else:
-                self.res_global = float(np_mean(values))
-        self._local_loader = None
-        self._local_state = "loaded"
+            self.res_global = self._derive_global(values, local_result.global_value)
+        self._local.complete()
 
     def _extract_local_values_fallback(self) -> None:
         """Preserve Python/legacy local extraction and unavailable errors."""
-        if self._local_state == "unavailable_estimator":
+        if self._local.state == "unavailable_estimator":
             # A protocol-native result declared that this estimator has no
             # local values.  Raise the exact estimator-specific error without
             # running any Python extraction work after the Rust call started.
-            if self._local_unavailable_error is not None:
-                raise self._local_unavailable_error()
+            if self._local.unavailable_error is not None:
+                raise self._local.unavailable_error()
             raise UnsupportedOperation(
                 f"Local values are not available for {self.__class__.__name__}."
             )
-        if self._local_state == "unavailable_backend":
+        if self._local.state == "unavailable_backend":
             raise UnsupportedOperation(
                 f"Local values are not available for {self.__class__.__name__} "
                 "from the Rust backend."
             )
         if self.res_global is None:
             self.global_val()
-            if self.res_local is None and self._local_loader is not None:
+            if self.res_local is None and self._local.loader is not None:
                 self._load_local_values()
                 return
         if self.res_global is not None and self.res_local is None:
@@ -484,13 +504,10 @@ class EntropyEstimator(Estimator["EntropyEstimator"], ABC):
         # Cross-entropy cannot be calculated locally:
         # if _cross_entropy got overwritten, raise UnsupportedOperation.
         # Check raw inputs without materializing lazy discrete data.
-        raw = self._native_raw_inputs() if hasattr(self, "_native_raw_inputs") else None
-        n_vars = len(raw) if raw is not None else len(self.data)
+        count = raw_input_count(self)
+        n_vars = count if count is not None else len(self.data)
         if n_vars > 1 and "_cross_entropy" in self.__class__.__dict__:
-            raise UnsupportedOperation(
-                "Local values can only be calculated for (joint) entropy, "
-                "not cross-entropy."
-            )
+            raise UnsupportedOperation(CROSS_ENTROPY_LOCAL_VALUES_ERROR)
         return super().local_vals()
 
     def _calculate(self) -> float | ndarray[float]:
@@ -1274,14 +1291,8 @@ class DiscreteHEstimator(EntropyEstimator, ABC):
 
         """
         if isinstance(args[0], DiscreteData):
+            Estimator.__init__(self, base=kwargs.get("base", Config.get("base")))
             self.data = (args[0],)
-            self.base = kwargs.get("base", Config.get("base"))
-            self.backend_used = None
-            self.res_global = None
-            self.res_local = None
-            self._local_loader = None
-            self._local_state = "legacy"
-            self._local_unavailable_error = None
             return
 
         super().__init__(*args, **kwargs)
@@ -1308,7 +1319,7 @@ class DiscreteHEstimator(EntropyEstimator, ABC):
                     self._validate_reducible(var)
         self._needs_reduction = reduce_flags
         self._lazy_values = tuple(
-            None if red else LazyDiscreteData.from_data(var)
+            None if red else LazyDiscreteData(var)
             for var, red in zip(raw, reduce_flags)
         )
 

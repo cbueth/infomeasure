@@ -9,7 +9,7 @@ requests must be handled.
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Callable, Literal
+from typing import Callable, Literal
 
 from numpy import ndarray
 
@@ -39,7 +39,6 @@ NATIVE_UNAVAILABLE = object()
 
 LocalState = Literal[
     "legacy",
-    "loaded",
     "lazy",
     "unavailable_estimator",
     "unavailable_backend",

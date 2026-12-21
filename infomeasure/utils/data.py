@@ -160,11 +160,6 @@ class LazyDiscreteData:
         self._raw = data
         self._resolved = None
 
-    @classmethod
-    def from_data(cls, data: ndarray) -> "LazyDiscreteData":
-        """Create a lazy holder from raw observations."""
-        return cls(data)
-
     def resolve(self) -> DiscreteData:
         """Materialize and cache the underlying :class:`DiscreteData`."""
         if self._resolved is None:
@@ -179,25 +174,8 @@ class LazyDiscreteData:
     def N(self) -> int:
         return len(self._raw)
 
-    @property
-    def uniq(self) -> ndarray:
-        return self.resolve().uniq
-
-    @property
-    def counts(self) -> ndarray:
-        return self.resolve().counts
-
-    @property
-    def K(self) -> int:
-        return self.resolve().K
-
-    @property
-    def probabilities(self) -> ndarray:
-        return self.resolve().probabilities
-
-    @property
-    def distribution_dict(self) -> dict:
-        return self.resolve().distribution_dict
+    def __getattr__(self, name):
+        return getattr(self.resolve(), name)
 
 
 @dataclass(frozen=True)

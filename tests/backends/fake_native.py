@@ -166,38 +166,30 @@ def _ansb_entropy_nats(n, k_effective):
     return (_EULER_GAMMA - math.log(2)) + 2 * math.log(n) - digamma(coincidences)
 
 
-def _space_unique_counts(series, cond=None):
+def _space_counts(series, cond=None):
     n = len(series[0])
     if cond is None:
-        spaces = [(values,) for values in series]
-        spaces.append(tuple(series))
+        spaces = [*((values,) for values in series), tuple(series)]
     else:
-        spaces = [(values, cond) for values in series]
-        spaces.append((*series, cond))
-        spaces.append((cond,))
-    result = []
-    for space in spaces:
-        rows = _counts([tuple(items[index] for items in space) for index in range(n)])
-        result.append(len(rows))
-    return tuple(result)
+        spaces = [*((values, cond) for values in series), (*series, cond), (cond,)]
+    return [
+        _counts([tuple(items[index] for items in space) for index in range(n)])
+        for space in spaces
+    ]
+
+
+def _space_unique_counts(series, cond=None):
+    return tuple(len(rows) for rows in _space_counts(series, cond))
 
 
 def _space_singleton_stats(series, cond=None):
-    n = len(series[0])
-    if cond is None:
-        spaces = [(values,) for values in series]
-        spaces.append(tuple(series))
-    else:
-        spaces = [(values, cond) for values in series]
-        spaces.append((*series, cond))
-        spaces.append((cond,))
-    result = []
-    for space in spaces:
-        rows = _counts([tuple(items[index] for items in space) for index in range(n)])
-        f1 = sum(1 for count in rows.values() if count == 1)
-        f2 = sum(1 for count in rows.values() if count == 2)
-        result.append((f1, f2))
-    return tuple(result)
+    return tuple(
+        (
+            sum(1 for count in rows.values() if count == 1),
+            sum(1 for count in rows.values() if count == 2),
+        )
+        for rows in _space_counts(series, cond)
+    )
 
 
 class _FakeNativeBase:
@@ -255,6 +247,9 @@ class FakeLazyNative(_FakeNativeBase):
     )
 
     def __init__(self):
+        self.reset_calls()
+
+    def reset_calls(self):
         self.global_calls = 0
         self.local_calls = 0
         self.mm_global_calls = 0
@@ -466,6 +461,9 @@ class LegacyFakeNative(_FakeNativeBase):
     CAPABILITIES = ("entropy.discrete.mle", "cross_entropy.discrete.mle")
 
     def __init__(self):
+        self.reset_calls()
+
+    def reset_calls(self):
         self.calls = 0
         self.cross_calls = 0
 

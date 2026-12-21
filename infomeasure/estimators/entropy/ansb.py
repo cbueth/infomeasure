@@ -9,6 +9,12 @@ from ...utils.exceptions import TheoreticalInconsistencyError
 from ... import Config
 from ...utils.types import LogBaseType
 
+LOCAL_VALUES_ERROR = (
+    "Local values extraction is not implemented for ANSB estimator. "
+    "The ANSB estimator is based on global statistics (coincidences) "
+    "and does not provide meaningful local entropy values for individual data points."
+)
+
 
 class AnsbEntropyEstimator(DiscreteHEstimator):
     r"""Asymptotic NSB entropy estimator.
@@ -119,11 +125,7 @@ class AnsbEntropyEstimator(DiscreteHEstimator):
         TheoreticalInconsistencyError
             Local values cannot be meaningfully extracted for ANSB estimator.
         """
-        raise TheoreticalInconsistencyError(
-            "Local values extraction is not implemented for ANSB estimator. "
-            "The ANSB estimator is based on global statistics (coincidences) "
-            "and does not provide meaningful local entropy values for individual data points."
-        )
+        raise TheoreticalInconsistencyError(LOCAL_VALUES_ERROR)
 
     def _cross_entropy(self):
         """Calculate cross-entropy between two distributions.

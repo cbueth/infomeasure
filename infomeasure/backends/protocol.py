@@ -33,10 +33,15 @@ switch backends.
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from numpy import float64, isfinite, mean, ndarray, where, zeros
+from numpy import mean, ndarray
 
 from . import common
-from .common import entropy_scale, unsupported
+from .common import (
+    entropy_scale,
+    scale_zero_base_scalar,
+    scale_zero_base_values,
+    unsupported,
+)
 from .models import (
     NATIVE_UNAVAILABLE,
     NOT_APPLICABLE,
@@ -116,16 +121,30 @@ def native_arrays(arrays):
 
 
 @dataclass(frozen=True)
-class LocalNats:
-    """Natural-log local values returned by a native local entry point.
+class NativeNames:
+    """Conventional capability and method names for one adapter family."""
 
-    ``global_value`` may be supplied by the native call from the same local
-    calculation (no recomputation), or left ``None`` so the shared protocol
-    derives the global value as the mean of the local values.
-    """
+    root: str
+    method_prefix: str
 
-    local_values: ndarray
-    global_value: float | None = None
+    @property
+    def global_capability(self) -> str:
+        return f"{self.root}.global"
+
+    @property
+    def local_capability(self) -> str:
+        return f"{self.root}.local"
+
+    def method(self, suffix: str) -> str:
+        return f"{self.method_prefix}_{suffix}"
+
+
+def native_names(family: str, approach: str, *, method_family=None) -> NativeNames:
+    method_family = method_family or family.replace(".", "_")
+    return NativeNames(
+        root=f"{family}.{approach}",
+        method_prefix=f"{method_family}_{approach}",
+    )
 
 
 @dataclass(frozen=True)
@@ -136,7 +155,7 @@ class NativeOperation:
     capability: str
     prepare: Callable[[Any], Any]
     invoke_global: Callable[[Any, Any, Any], float] | None
-    invoke_local: Callable[[Any, Any, Any], LocalNats] | None = None
+    invoke_local: Callable[[Any, Any, Any], LocalResult] | None = None
     global_capability: str | None = None
     local_capability: str | None = None
     predicate: Callable[[Any], bool] | None = None
@@ -165,17 +184,10 @@ def register_operation(operation: NativeOperation):
     return adapter
 
 
-def _scale_zero_base_scalar(value) -> float:
-    value = float(value)
-    # Python base 0 maps defined finite results to 0, but non-finite values
-    # (for undefined estimators such as no-coincidence ANSB) must be preserved.
-    return 0.0 if isfinite(value) else value
-
-
 def _scale_global(native_global, scale: float) -> float:
     value = float(native_global)
     if scale == 0.0:
-        return _scale_zero_base_scalar(value)
+        return scale_zero_base_scalar(value)
     return value * scale
 
 
@@ -192,14 +204,9 @@ def _scale_local(
             f"{type(local_nats)} with shape {getattr(local_nats, 'shape', None)}."
         )
     if scale == 0.0:
-        if isfinite(local_nats).all():
-            local_values = zeros(len(local_nats), dtype=float64)
-        else:
-            local_values = where(isfinite(local_nats), 0.0, local_nats).astype(
-                float64, copy=False
-            )
+        local_values = scale_zero_base_values(local_nats)
         if native_global is not None:
-            global_value = _scale_zero_base_scalar(native_global)
+            global_value = scale_zero_base_scalar(native_global)
         elif derive_global:
             global_value = float(mean(local_values))
         else:
@@ -217,10 +224,19 @@ def _scale_local(
     return global_value, local_values
 
 
+def validate_native_tuple(result, size: int, entry_point: str, fields):
+    """Validate a documented native diagnostic tuple return contract."""
+    if not isinstance(result, tuple) or len(result) != size:
+        raise RuntimeError(
+            f"Native {entry_point} entry point must return ({', '.join(fields)})."
+        )
+    return result
+
+
 def _invoke_local(operation: NativeOperation, native, prepared, estimator):
     local_result = operation.invoke_local(native, prepared, estimator)
-    if not isinstance(local_result, LocalNats):
-        raise RuntimeError("Native local entry point must return a LocalNats object.")
+    if not isinstance(local_result, LocalResult):
+        raise RuntimeError("Native local entry point must return a LocalResult object.")
     return local_result.local_values, local_result.global_value
 
 
@@ -282,12 +298,7 @@ def _run_operation(
             operation, native, prepared, estimator
         )
         global_value, local_values = _scale_local(local_nats, native_global, scale)
-        return BackendResult(
-            global_value,
-            local_values,
-            "rust",
-            local_state="loaded",
-        )
+        return BackendResult(global_value, local_values, "rust")
 
     if operation.invoke_global is None:
         return unsupported(

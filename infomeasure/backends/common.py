@@ -3,6 +3,7 @@
 from numpy import ascontiguousarray, int32, log, unique, zeros
 from numpy import float64, isfinite, where
 
+from ..utils.config import logger
 from ..utils.exceptions import BackendUnavailableError
 from .models import BackendResult
 from .native import load_native, native_capabilities
@@ -32,23 +33,31 @@ def entropy_scale(base):
     return 1.0 / log(base)
 
 
+def scale_zero_base_scalar(value) -> float:
+    """Map finite values to 0 for base 0 while preserving NaN/infinity."""
+    value = float(value)
+    return 0.0 if isfinite(value) else value
+
+
+def scale_zero_base_values(values):
+    """Map finite local values to 0 for base 0 while preserving NaN/infinity."""
+    if isfinite(values).all():
+        return zeros(len(values), dtype=float64)
+    return where(isfinite(values), 0.0, values).astype(float64, copy=False)
+
+
 def convert_result(native_global, local_nats, base):
     """Scale a native natural-log result into the Python estimator's base."""
     scale = entropy_scale(base)
     if scale == 0.0:
         # Base 0 maps defined finite values to 0, while non-finite native
         # results (e.g. undefined estimators) must be preserved.
-        native_value = float(native_global)
-        global_value = 0.0 if isfinite(native_value) else native_value
-        if local_nats is None:
-            local_values = None
-        elif isfinite(local_nats).all():
-            local_values = zeros(len(local_nats), dtype=float64)
-        else:
-            local_values = where(isfinite(local_nats), 0.0, local_nats).astype(
-                float64, copy=False
-            )
-        return BackendResult(global_value, local_values, "rust")
+        local_values = (
+            None if local_nats is None else scale_zero_base_values(local_nats)
+        )
+        return BackendResult(
+            scale_zero_base_scalar(native_global), local_values, "rust"
+        )
 
     local_values = None if local_nats is None else local_nats * scale
     return BackendResult(float(native_global) * scale, local_values, "rust")
@@ -75,6 +84,48 @@ def native_for(selected_backend: str, capability: str):
             f"The installed native backend does not provide {capability}.",
         )
     return native
+
+
+def raw_discrete_inputs(estimator):
+    """Return lazy discrete raw observation arrays without materializing data."""
+    return estimator._native_raw_inputs()
+
+
+def raw_input_count(estimator):
+    """Return the raw observation-array count, or ``None`` if unavailable."""
+    raw = raw_discrete_inputs(estimator)
+    return None if raw is None else len(raw)
+
+
+def warn_ansb_space(n: int, k: int, threshold) -> bool:
+    """Emit ANSB undersampling/undefined warnings for one space.
+
+    Returns ``True`` when the space has no coincidences (``N == K``).
+    """
+    ratio = n / k if k > 0 else float("inf")
+    if ratio > threshold:
+        logger.warning(
+            f"Data is not sufficiently undersampled (N/K = {ratio:.3f} > {threshold}), "
+            "so calculation may diverge..."
+        )
+    if n - k == 0:
+        logger.warning("No coincidences in data - ANSB estimator is undefined")
+        return True
+    return False
+
+
+def warn_cwj_group(f1, f2) -> None:
+    """Emit the Chao-Wang-Jost warning when a space has no singletons/doubletons."""
+    if f1 == 0 and f2 == 0:
+        logger.warning(
+            "There are no singletons and doubletons in the data, "
+            "the corrections becomes negible."
+        )
+
+
+def warn_no_common_support() -> None:
+    """Emit the cross-entropy warning for disjoint supports."""
+    logger.warning("No common support between the two distributions.")
 
 
 def factorize_discrete(values, selected_backend: str):

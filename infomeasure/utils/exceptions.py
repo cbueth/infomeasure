@@ -1,5 +1,9 @@
 """Custom exceptions for the infomeasure package."""
 
+CROSS_ENTROPY_LOCAL_VALUES_ERROR = (
+    "Local values can only be calculated for (joint) entropy, not cross-entropy."
+)
+
 
 class TheoreticalInconsistencyError(Exception):
     """Exception raised when a method cannot be implemented due to theoretical inconsistencies.

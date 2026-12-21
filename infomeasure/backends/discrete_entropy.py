@@ -1,54 +1,34 @@
 """Adapters for native discrete entropy estimators."""
 
 from dataclasses import dataclass
-from io import UnsupportedOperation
+from functools import partial
+from typing import Callable
 
 from numpy import empty, float64
 from numpy import sum as np_sum
 
-from ..utils.config import logger
 from ..utils.exceptions import TheoreticalInconsistencyError
 from .common import (
     convert_result,
     factorize_discrete,
     native_for,
+    raw_discrete_inputs,
+    raw_input_count,
     unsupported,
+    warn_ansb_space,
+    warn_cwj_group,
 )
-from .models import NOT_APPLICABLE, BackendResult
+from .models import NOT_APPLICABLE, BackendResult, LocalResult
 from .protocol import (
-    LocalNats,
     NativeArray,
     NativeOperation,
     native_array,
+    native_names,
     register_operation,
+    validate_native_tuple,
 )
 from .registry import register_adapter
-
-
-def _local_error_factory(exception_type, message):
-    return lambda: exception_type(message)
-
-
-_BONACHELA_LOCAL_ERROR = _local_error_factory(
-    TheoreticalInconsistencyError,
-    "Local values are not implemented for Bonachela estimator due to "
-    "theoretical inconsistencies in the mathematical foundation.",
-)
-_CHAO_WANG_JOST_LOCAL_ERROR = _local_error_factory(
-    TheoreticalInconsistencyError,
-    "Local values are not implemented for Chao Wang Jost estimator. "
-    "The Chao Wang Jost correction involves global sample statistics (singletons, "
-    "doubletons) and complex bias corrections that cannot be meaningfully "
-    "decomposed into local contributions. The correction term depends on the "
-    "entire sample structure and cannot be attributed to individual observations "
-    "in a theoretically consistent manner.",
-)
-_ANSB_LOCAL_ERROR = _local_error_factory(
-    TheoreticalInconsistencyError,
-    "Local values extraction is not implemented for ANSB estimator. "
-    "The ANSB estimator is based on global statistics (coincidences) "
-    "and does not provide meaningful local entropy values for individual data points.",
-)
+from .validation import bayes_alpha_kind, count_override
 
 
 def _prepare_entropy(estimator, selected_backend: str):
@@ -91,38 +71,13 @@ def _global_only(estimator, selected_backend, capability, invoke):
     return convert_result(global_nats, None, estimator.base)
 
 
-def _count_override(value):
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        return NotImplemented
-    return value
-
-
-def _bayes_alpha_kind(alpha):
-    if isinstance(alpha, (int, float)):
-        return "value", float(alpha)
-    if isinstance(alpha, str):
-        lowered = alpha.lower()
-        if lowered in ("jeffrey", "laplace", "sch-grass"):
-            return lowered, 0.0
-        if alpha == "min-max":
-            return "min-max", 0.0
-    # Reproduce Python's validation message for invalid concentration values.
-    raise ValueError(
-        "Concentration parameter must be a float or one of the following"
-        "strings: \n'jeffrey', 'laplace', 'sch-grass', 'min-max'\n"
-        f"Received: {alpha}"
-    )
-
-
 def _bayes(estimator, selected_backend):
-    k_override = _count_override(estimator.K_param)
+    k_override = count_override(estimator.K_param)
     if k_override is NotImplemented:
         return unsupported(
             selected_backend, "Native Bayes entropy requires a non-negative integer K."
         )
-    alpha_kind, alpha_value = _bayes_alpha_kind(estimator.alpha)
+    alpha_kind, alpha_value = bayes_alpha_kind(estimator.alpha)
     return _global_only(
         estimator,
         selected_backend,
@@ -134,7 +89,7 @@ def _bayes(estimator, selected_backend):
 
 
 def _ansb(estimator, selected_backend):
-    k_override = _count_override(estimator.k_given)
+    k_override = count_override(estimator.k_given)
     threshold = estimator.undersampled
     if (
         k_override is NotImplemented
@@ -156,18 +111,8 @@ def _ansb(estimator, selected_backend):
 
     discrete = estimator.data[0]
     k_effective = discrete.K if k_override is None else k_override
-    ratio = discrete.N / k_effective if k_effective > 0 else float("inf")
-    if ratio > threshold:
-        logger.warning(
-            f"Data is not sufficiently undersampled (N/K = {ratio:.3f} > {threshold}), "
-            "so calculation may diverge..."
-        )
-
-    coincidences = discrete.N - k_effective
-    if coincidences == 0:
-        logger.warning("No coincidences in data - ANSB estimator is undefined")
-        return BackendResult(float("nan"), None, "rust")
-    if coincidences < 0:
+    undefined = warn_ansb_space(discrete.N, k_effective, threshold)
+    if undefined or discrete.N - k_effective < 0:
         return BackendResult(float("nan"), None, "rust")
 
     global_nats = native.discrete_entropy_ansb(
@@ -186,11 +131,7 @@ def _chao_wang_jost(estimator, selected_backend):
         return None
 
     counts = estimator.data[0].counts
-    if np_sum(counts == 1) == 0 and np_sum(counts == 2) == 0:
-        logger.warning(
-            "There are no singletons and doubletons in the data, "
-            "the corrections becomes negible."
-        )
+    warn_cwj_group(np_sum(counts == 1), np_sum(counts == 2))
     global_nats = native.discrete_entropy_chao_wang_jost(codes.ctypes.data, n)
     return convert_result(global_nats, None, estimator.base)
 
@@ -220,33 +161,26 @@ class _PreparedEntropy:
 
 
 @dataclass(frozen=True)
-class _PreparedBayesEntropy:
-    buffer: NativeArray
+class _PreparedBayesEntropy(_PreparedEntropy):
     alpha_kind: str
     alpha_value: float
     k_override: int | None
 
 
 @dataclass(frozen=True)
-class _PreparedAnsbEntropy:
-    buffer: NativeArray
+class _PreparedAnsbEntropy(_PreparedEntropy):
     k_override: int | None
     threshold: float
 
 
 def _is_single_entropy(estimator):
     """Whether the estimator is a single-array (non-cross) entropy request."""
-    raw = (
-        estimator._native_raw_inputs()
-        if hasattr(estimator, "_native_raw_inputs")
-        else None
-    )
-    return raw is not None and len(raw) == 1
+    return raw_input_count(estimator) == 1
 
 
 def _prepare_entropy_buffer(estimator):
     """O(1) descriptor preparation; ``NOT_APPLICABLE`` defers to legacy."""
-    raw = estimator._native_raw_inputs()
+    raw = raw_discrete_inputs(estimator)
     if raw is None or len(raw) != 1:
         return NOT_APPLICABLE
     values = raw[0]
@@ -259,10 +193,10 @@ def _prepare_entropy_buffer(estimator):
 
 
 def _prepare_bayes_entropy(estimator):
-    k_override = _count_override(estimator.K_param)
+    k_override = count_override(estimator.K_param)
     if k_override is NotImplemented:
         return NOT_APPLICABLE
-    alpha_kind, alpha_value = _bayes_alpha_kind(estimator.alpha)
+    alpha_kind, alpha_value = bayes_alpha_kind(estimator.alpha)
     prepared = _prepare_entropy_buffer(estimator)
     if prepared is NOT_APPLICABLE:
         return NOT_APPLICABLE
@@ -270,7 +204,7 @@ def _prepare_bayes_entropy(estimator):
 
 
 def _prepare_ansb_entropy(estimator):
-    k_override = _count_override(estimator.k_given)
+    k_override = count_override(estimator.k_given)
     threshold = estimator.undersampled
     if (
         k_override is NotImplemented
@@ -303,7 +237,7 @@ def _local_invoker(method):
             buffer.length,
             buffer.dtype,
         )
-        return LocalNats(local_nats, global_nats)
+        return LocalResult(local_nats, global_nats)
 
     return invoke
 
@@ -331,44 +265,25 @@ def _ansb_entropy_global(native, prepared, estimator):
     the override is known, undefined cases are rejected before invoking native.
     """
     buffer = prepared.buffer
+
+    def invoke(k_override):
+        result = native.discrete_entropy_ansb_global(
+            buffer.address, buffer.length, buffer.dtype, k_override
+        )
+        return validate_native_tuple(
+            result, 2, "ANSB entropy", ("global_nats", "n_unique")
+        )
+
     k_effective = prepared.k_override
     global_nats = None
     if k_effective is None:
-        result = native.discrete_entropy_ansb_global(
-            buffer.address,
-            buffer.length,
-            buffer.dtype,
-            None,
-        )
-        if not isinstance(result, tuple) or len(result) != 2:
-            raise RuntimeError(
-                "Native ANSB entropy entry point must return (global_nats, n_unique)."
-            )
-        global_nats, k_effective = result
-    ratio = buffer.length / k_effective if k_effective > 0 else float("inf")
-    if ratio > prepared.threshold:
-        logger.warning(
-            f"Data is not sufficiently undersampled (N/K = {ratio:.3f} > "
-            f"{prepared.threshold}), so calculation may diverge..."
-        )
-    coincidences = buffer.length - k_effective
-    if coincidences == 0:
-        logger.warning("No coincidences in data - ANSB estimator is undefined")
+        global_nats, k_effective = invoke(None)
+    if warn_ansb_space(buffer.length, k_effective, prepared.threshold):
         return float("nan")
-    if coincidences < 0:
+    if buffer.length - k_effective < 0:
         return float("nan")
     if global_nats is None:
-        result = native.discrete_entropy_ansb_global(
-            buffer.address,
-            buffer.length,
-            buffer.dtype,
-            k_effective,
-        )
-        if not isinstance(result, tuple) or len(result) != 2:
-            raise RuntimeError(
-                "Native ANSB entropy entry point must return (global_nats, n_unique)."
-            )
-        global_nats, _ = result
+        global_nats, _ = invoke(k_effective)
     return global_nats
 
 
@@ -382,152 +297,121 @@ def _chao_wang_jost_entropy_global(native, prepared, estimator):
     result = native.discrete_entropy_chao_wang_jost_global(
         buffer.address, buffer.length, buffer.dtype
     )
-    if not isinstance(result, tuple) or len(result) != 3:
-        raise RuntimeError(
-            "Native Chao-Wang-Jost entropy entry point must return "
-            "(global_nats, n_singletons, n_doubletons)."
-        )
-    global_nats, f1, f2 = result
-    if f1 == 0 and f2 == 0:
-        logger.warning(
-            "There are no singletons and doubletons in the data, "
-            "the corrections becomes negible."
-        )
+    global_nats, f1, f2 = validate_native_tuple(
+        result,
+        3,
+        "Chao-Wang-Jost entropy",
+        ("global_nats", "n_singletons", "n_doubletons"),
+    )
+    warn_cwj_group(f1, f2)
     return global_nats
 
 
-def _register_lazy_entropy():
-    from ..estimators.entropy.ansb import AnsbEntropyEstimator
+@dataclass(frozen=True)
+class _EntropySpec:
+    estimator_type: type
+    approach: str
+    with_local: bool = False
+    prepare: Callable = _prepare_entropy_buffer
+    invoke_global: Callable | None = None
+    local_unavailable_error: Callable[[], BaseException] | None = None
+    legacy_adapter: Callable | None = None
+
+
+def _build_entropy_specs():
+    from ..estimators.entropy.ansb import (
+        AnsbEntropyEstimator,
+        LOCAL_VALUES_ERROR as ANSB_LOCAL_VALUES_ERROR,
+    )
     from ..estimators.entropy.bayes import BayesEntropyEstimator
-    from ..estimators.entropy.bonachela import BonachelaEntropyEstimator
+    from ..estimators.entropy.bonachela import (
+        BonachelaEntropyEstimator,
+        LOCAL_VALUES_ERROR as BONACHELA_LOCAL_VALUES_ERROR,
+    )
     from ..estimators.entropy.chao_shen import ChaoShenEntropyEstimator
-    from ..estimators.entropy.chao_wang_jost import ChaoWangJostEntropyEstimator
+    from ..estimators.entropy.chao_wang_jost import (
+        ChaoWangJostEntropyEstimator,
+        LOCAL_VALUES_ERROR as CHAO_WANG_JOST_LOCAL_VALUES_ERROR,
+    )
     from ..estimators.entropy.discrete import DiscreteEntropyEstimator
     from ..estimators.entropy.grassberger import GrassbergerEntropyEstimator
     from ..estimators.entropy.miller_madow import MillerMadowEntropyEstimator
     from ..estimators.entropy.shrink import ShrinkEntropyEstimator
     from ..estimators.entropy.zhang import ZhangEntropyEstimator
 
-    local_estimators = {
-        DiscreteEntropyEstimator: "mle",
-        MillerMadowEntropyEstimator: "miller_madow",
-        ShrinkEntropyEstimator: "shrink",
-        GrassbergerEntropyEstimator: "grassberger",
-        ZhangEntropyEstimator: "zhang",
-    }
-    for estimator_type, approach in local_estimators.items():
-        root = f"entropy.discrete.{approach}"
-        register_operation(
-            NativeOperation(
-                estimator_type=estimator_type,
-                capability=root,
-                prepare=_prepare_entropy_buffer,
-                invoke_global=_global_invoker(f"discrete_entropy_{approach}_global"),
-                invoke_local=_local_invoker(f"discrete_entropy_{approach}_local"),
-                global_capability=f"{root}.global",
-                local_capability=f"{root}.local",
-                predicate=_is_single_entropy,
-            )
-        )
+    def local_error(message):
+        return partial(TheoreticalInconsistencyError, message)
 
-    global_estimators = {
-        BonachelaEntropyEstimator: ("bonachela", _BONACHELA_LOCAL_ERROR),
-        ChaoShenEntropyEstimator: ("chao_shen", None),
-    }
-    for estimator_type, (approach, local_error) in global_estimators.items():
-        root = f"entropy.discrete.{approach}"
-        register_operation(
-            NativeOperation(
-                estimator_type=estimator_type,
-                capability=root,
-                prepare=_prepare_entropy_buffer,
-                invoke_global=_global_invoker(f"discrete_entropy_{approach}_global"),
-                global_capability=f"{root}.global",
-                predicate=_is_single_entropy,
-                local_unavailable_error=local_error,
-            )
-        )
-
-    cwj_root = "entropy.discrete.chao_wang_jost"
-    register_operation(
-        NativeOperation(
-            estimator_type=ChaoWangJostEntropyEstimator,
-            capability=cwj_root,
-            prepare=_prepare_entropy_buffer,
+    return (
+        _EntropySpec(DiscreteEntropyEstimator, "mle", with_local=True),
+        _EntropySpec(MillerMadowEntropyEstimator, "miller_madow", with_local=True),
+        _EntropySpec(ShrinkEntropyEstimator, "shrink", with_local=True),
+        _EntropySpec(GrassbergerEntropyEstimator, "grassberger", with_local=True),
+        _EntropySpec(ZhangEntropyEstimator, "zhang", with_local=True),
+        _EntropySpec(
+            BonachelaEntropyEstimator,
+            "bonachela",
+            local_unavailable_error=local_error(BONACHELA_LOCAL_VALUES_ERROR),
+        ),
+        _EntropySpec(ChaoShenEntropyEstimator, "chao_shen"),
+        _EntropySpec(
+            ChaoWangJostEntropyEstimator,
+            "chao_wang_jost",
             invoke_global=_chao_wang_jost_entropy_global,
-            global_capability=f"{cwj_root}.global",
-            predicate=_is_single_entropy,
-            local_unavailable_error=_CHAO_WANG_JOST_LOCAL_ERROR,
-        )
-    )
-
-    register_operation(
-        NativeOperation(
-            estimator_type=BayesEntropyEstimator,
-            capability="entropy.discrete.bayes",
+            local_unavailable_error=local_error(CHAO_WANG_JOST_LOCAL_VALUES_ERROR),
+            legacy_adapter=_chao_wang_jost,
+        ),
+        _EntropySpec(
+            BayesEntropyEstimator,
+            "bayes",
             prepare=_prepare_bayes_entropy,
             invoke_global=_bayes_entropy_global,
-            global_capability="entropy.discrete.bayes.global",
-            predicate=_is_single_entropy,
-        )
-    )
-
-    register_operation(
-        NativeOperation(
-            estimator_type=AnsbEntropyEstimator,
-            capability="entropy.discrete.ansb",
+            legacy_adapter=_bayes,
+        ),
+        _EntropySpec(
+            AnsbEntropyEstimator,
+            "ansb",
             prepare=_prepare_ansb_entropy,
             invoke_global=_ansb_entropy_global,
-            global_capability="entropy.discrete.ansb.global",
-            predicate=_is_single_entropy,
-            local_unavailable_error=_ANSB_LOCAL_ERROR,
-        )
+            local_unavailable_error=local_error(ANSB_LOCAL_VALUES_ERROR),
+            legacy_adapter=_ansb,
+        ),
     )
+
+
+def _entropy_names(approach: str):
+    return native_names("entropy.discrete", approach, method_family="discrete_entropy")
 
 
 def register():
     """Register adapters for discrete entropy estimator classes."""
-    from ..estimators.entropy.ansb import AnsbEntropyEstimator
-    from ..estimators.entropy.bayes import BayesEntropyEstimator
-    from ..estimators.entropy.bonachela import BonachelaEntropyEstimator
-    from ..estimators.entropy.chao_shen import ChaoShenEntropyEstimator
-    from ..estimators.entropy.chao_wang_jost import ChaoWangJostEntropyEstimator
-    from ..estimators.entropy.discrete import DiscreteEntropyEstimator
-    from ..estimators.entropy.grassberger import GrassbergerEntropyEstimator
-    from ..estimators.entropy.miller_madow import MillerMadowEntropyEstimator
-    from ..estimators.entropy.shrink import ShrinkEntropyEstimator
-    from ..estimators.entropy.zhang import ZhangEntropyEstimator
-
+    specs = _build_entropy_specs()
     # Protocol-v2 adapters are tried first.  If the installed binding only
     # advertises the older capabilities they defer to the legacy adapters
     # registered below, preserving existing behavior exactly.
-    _register_lazy_entropy()
-
-    operations = {
-        DiscreteEntropyEstimator: _local_adapter(
-            "entropy.discrete.mle", "discrete_entropy_mle"
-        ),
-        MillerMadowEntropyEstimator: _local_adapter(
-            "entropy.discrete.miller_madow", "discrete_entropy_miller_madow"
-        ),
-        ShrinkEntropyEstimator: _local_adapter(
-            "entropy.discrete.shrink", "discrete_entropy_shrink"
-        ),
-        GrassbergerEntropyEstimator: _local_adapter(
-            "entropy.discrete.grassberger", "discrete_entropy_grassberger"
-        ),
-        ZhangEntropyEstimator: _local_adapter(
-            "entropy.discrete.zhang", "discrete_entropy_zhang"
-        ),
-        BonachelaEntropyEstimator: _global_adapter(
-            "entropy.discrete.bonachela", "discrete_entropy_bonachela"
-        ),
-        ChaoShenEntropyEstimator: _global_adapter(
-            "entropy.discrete.chao_shen", "discrete_entropy_chao_shen"
-        ),
-        ChaoWangJostEntropyEstimator: _chao_wang_jost,
-        BayesEntropyEstimator: _bayes,
-        AnsbEntropyEstimator: _ansb,
-    }
-    for estimator_type, adapter in operations.items():
-        register_adapter(estimator_type, adapter)
+    for spec in specs:
+        names = _entropy_names(spec.approach)
+        invoke_global = spec.invoke_global or _global_invoker(names.method("global"))
+        invoke_local = (
+            _local_invoker(names.method("local")) if spec.with_local else None
+        )
+        register_operation(
+            NativeOperation(
+                estimator_type=spec.estimator_type,
+                capability=names.root,
+                prepare=spec.prepare,
+                invoke_global=invoke_global,
+                invoke_local=invoke_local,
+                global_capability=names.global_capability,
+                local_capability=names.local_capability if spec.with_local else None,
+                predicate=_is_single_entropy,
+                local_unavailable_error=spec.local_unavailable_error,
+            )
+        )
+    for spec in specs:
+        names = _entropy_names(spec.approach)
+        legacy_adapter = spec.legacy_adapter
+        if legacy_adapter is None:
+            factory = _local_adapter if spec.with_local else _global_adapter
+            legacy_adapter = factory(names.root, names.method_prefix)
+        register_adapter(spec.estimator_type, legacy_adapter)

@@ -15,9 +15,12 @@ from infomeasure.backends import discrete_cross_entropy as ce_adapter
 from infomeasure.backends import discrete_entropy as entropy_adapter
 from infomeasure.backends import discrete_mi_cmi as mi_adapter
 from infomeasure.backends import registry
-from infomeasure.backends.models import NOT_APPLICABLE, BackendResult
+from infomeasure.backends.models import (
+    NOT_APPLICABLE,
+    BackendResult,
+    LocalResult,
+)
 from infomeasure.backends.protocol import (
-    LocalNats,
     NativeArray,
     NativeOperation,
     _scale_global,
@@ -55,6 +58,13 @@ def isolate_registry():
     yield
     registry._ADAPTERS[:] = adapters
     registry._LOADED = loaded
+
+
+@pytest.fixture
+def native(monkeypatch):
+    native = FakeLazyNative()
+    monkeypatch.setattr(common, "load_native", lambda: native)
+    return native
 
 
 def _python_reference(data=DATA, **kwargs):
@@ -114,9 +124,7 @@ class PrepSpy:
         assert self.unique == 0
 
 
-def test_global_only_skips_discrete_data_and_locals(monkeypatch):
-    native = FakeLazyNative()
-    monkeypatch.setattr(common, "load_native", lambda: native)
+def test_global_only_skips_discrete_data_and_locals(monkeypatch, native):
     expected_global, _ = _python_reference()
 
     spy = PrepSpy(monkeypatch)
@@ -124,8 +132,6 @@ def test_global_only_skips_discrete_data_and_locals(monkeypatch):
         est = im.estimator(DATA, measure="h", approach="discrete")
         # Construction is lazy too: no DiscreteData materialization yet.
         assert est.backend_used is None
-        assert est._discrete_data is None
-        assert est._lazy_values[0]._resolved is None
         value = est.global_val()
 
     assert_allclose(value, expected_global)
@@ -134,10 +140,6 @@ def test_global_only_skips_discrete_data_and_locals(monkeypatch):
     assert est.res_local is None
     assert native.global_calls == 1
     assert native.local_calls == 0
-    assert est._discrete_data is None
-    assert est._lazy_values[0]._resolved is None
-    assert est._local_state == "lazy"
-    assert est._local_loader is not None
     spy.assert_clean()
 
     # Repeat global call: no new native call, no materialization.
@@ -146,9 +148,7 @@ def test_global_only_skips_discrete_data_and_locals(monkeypatch):
     spy.assert_clean()
 
 
-def test_public_calculate_defaults_to_global_only(monkeypatch):
-    native = FakeLazyNative()
-    monkeypatch.setattr(common, "load_native", lambda: native)
+def test_public_calculate_defaults_to_global_only(native):
     expected_global, expected_local = _python_reference()
 
     with im.backend("auto"):
@@ -167,10 +167,7 @@ def test_public_calculate_defaults_to_global_only(monkeypatch):
 
 def test_direct_raw_data_assignment_materializes_on_demand():
     est = im.estimator(array([1, 2, 1], dtype=int64), measure="h", approach="discrete")
-    assert est._discrete_data is None
     est.data = (array([3, 3, 4], dtype=int64),)
-    assert est._raw_inputs is not None
-    assert est._discrete_data is None
     discrete = est.data
     assert len(discrete) == 1
     assert_allclose(discrete[0].counts, array([2, 1]))
@@ -190,9 +187,7 @@ def test_lazy_discrete_snapshot_semantics_are_documented_and_lazy():
 
 
 @pytest.mark.parametrize("base", ["e", 2, 10, 0])
-def test_local_first_computes_locals_once_and_derives_global(monkeypatch, base):
-    native = FakeLazyNative()
-    monkeypatch.setattr(common, "load_native", lambda: native)
+def test_local_first_computes_locals_once_and_derives_global(monkeypatch, native, base):
     expected_global, expected_local = _python_reference(base=base)
 
     spy = PrepSpy(monkeypatch)
@@ -204,15 +199,12 @@ def test_local_first_computes_locals_once_and_derives_global(monkeypatch, base):
     assert native.local_calls == 1
     assert native.global_calls == 0
     assert est.backend_used == "rust"
-    assert est._local_state == "loaded"
-    assert est._local_loader is None
     assert est.res_local is locals_result
     assert_allclose(est.res_global, mean(locals_result))
     assert_allclose(est.global_val(), expected_global, atol=1e-12)
     if base == 0:
         assert_allclose(locals_result, zeros(len(DATA)))
         assert est.res_global == 0.0
-    assert est._discrete_data is None
     spy.assert_clean()
 
     # Repeated calls are cache hits with no extra native/local work.
@@ -223,9 +215,7 @@ def test_local_first_computes_locals_once_and_derives_global(monkeypatch, base):
     spy.assert_clean()
 
 
-def test_global_then_local_uses_lazy_loader_once(monkeypatch):
-    native = FakeLazyNative()
-    monkeypatch.setattr(common, "load_native", lambda: native)
+def test_global_then_local_uses_lazy_loader_once(monkeypatch, native):
     expected_global, expected_local = _python_reference()
 
     spy = PrepSpy(monkeypatch)
@@ -244,8 +234,6 @@ def test_global_then_local_uses_lazy_loader_once(monkeypatch):
     assert native.local_calls == 1  # lazy loader computed locals once
     assert est.res_global == first_global  # returned value never perturbed
     assert est.res_local is local_values
-    assert est._local_state == "loaded"
-    assert est._local_loader is None
     assert est.backend_used == "rust"
     spy.assert_clean()
 
@@ -255,9 +243,7 @@ def test_global_then_local_uses_lazy_loader_once(monkeypatch):
     assert native.local_calls == 1
 
 
-def test_python_backend_behavior_remains_exactly_reference(monkeypatch):
-    native = FakeLazyNative()
-    monkeypatch.setattr(common, "load_native", lambda: native)
+def test_python_backend_behavior_remains_exactly_reference(monkeypatch, native):
     expected_global, expected_local = _python_reference()
 
     spy = PrepSpy(monkeypatch)
@@ -278,9 +264,7 @@ def test_python_backend_behavior_remains_exactly_reference(monkeypatch):
     assert spy.factorize == 0
 
 
-def test_new_binding_unsupported_entropy_inputs_defer_to_legacy(monkeypatch):
-    native = FakeLazyNative()
-    monkeypatch.setattr(common, "load_native", lambda: native)
+def test_new_binding_unsupported_entropy_inputs_defer_to_legacy(native):
     cases = [
         array(["b", "a", "b", "c"], dtype=object),
         array(["b", "a", "b", "c"]),
@@ -298,9 +282,7 @@ def test_new_binding_unsupported_entropy_inputs_defer_to_legacy(monkeypatch):
         with im.backend("python"):
             expected = im.entropy(data, approach="discrete")
         for backend in ("auto", "rust"):
-            native.legacy_entropy_calls = 0
-            native.global_calls = 0
-            native.local_calls = 0
+            native.reset_calls()
             with im.backend(backend):
                 est = im.estimator(data, measure="h", approach="discrete")
                 value = est.global_val()
@@ -311,9 +293,7 @@ def test_new_binding_unsupported_entropy_inputs_defer_to_legacy(monkeypatch):
             assert native.local_calls == 0
 
 
-def test_new_binding_unsupported_cross_entropy_inputs_defer_to_legacy(monkeypatch):
-    native = FakeLazyNative()
-    monkeypatch.setattr(common, "load_native", lambda: native)
+def test_new_binding_unsupported_cross_entropy_inputs_defer_to_legacy(native):
     cases = [
         (
             array(["a", "b", "a"], dtype=object),
@@ -327,8 +307,7 @@ def test_new_binding_unsupported_cross_entropy_inputs_defer_to_legacy(monkeypatc
         with im.backend("python"):
             expected = im.cross_entropy(p, q, approach="discrete")
         for backend in ("auto", "rust"):
-            native.legacy_cross_calls = 0
-            native.cross_global_calls = 0
+            native.reset_calls()
             with im.backend(backend):
                 est = im.estimator(p, q, measure="cross_entropy", approach="discrete")
                 value = est.global_val()
@@ -404,7 +383,6 @@ def test_legacy_adapter_remains_active_for_old_binding(monkeypatch):
     assert est.backend_used == "rust"
     assert legacy.calls == 1
     # Old adapter behavior is unchanged (legacy adapter factorizes/materializes).
-    assert est._discrete_data is not None
 
 
 def test_legacy_cross_entropy_fallback_for_old_binding(monkeypatch):
@@ -414,7 +392,7 @@ def test_legacy_cross_entropy_fallback_for_old_binding(monkeypatch):
         expected = im.cross_entropy(P_CROSS, Q_CROSS, approach="discrete")
 
     for backend in ("auto", "rust"):
-        legacy.cross_calls = 0
+        legacy.reset_calls()
         with im.backend(backend):
             est = im.estimator(
                 P_CROSS, Q_CROSS, measure="cross_entropy", approach="discrete"
@@ -473,13 +451,11 @@ def test_new_binding_missing_local_capability_auto_vs_rust(monkeypatch):
     assert est.backend_used == "rust"
     assert native.global_calls == 1
     assert native.local_calls == 0
-    assert est._local_state == "unavailable_backend"
     with pytest.raises(UnsupportedOperation, match="from the Rust backend"):
         est.local_vals()
 
     # Local-first auto falls back to Python before any Rust call.
-    native = GlobalOnlyNative()
-    monkeypatch.setattr(common, "load_native", lambda: native)
+    native.reset_calls()
     with im.backend("auto"):
         auto_local = im.estimator(DATA, measure="h", approach="discrete")
         local_values = auto_local.local_vals()
@@ -498,9 +474,7 @@ def test_new_binding_missing_local_capability_auto_vs_rust(monkeypatch):
     assert native.local_calls == 0
 
 
-def test_mi_cmi_new_protocol_global_and_local(monkeypatch):
-    native = FakeLazyNative()
-    monkeypatch.setattr(common, "load_native", lambda: native)
+def test_mi_cmi_new_protocol_global_and_local(monkeypatch, native):
     with im.backend("python"):
         mi_ref = im.estimator(MI_X, MI_Y, measure="mi", approach="discrete")
         mi_global_ref = mi_ref.global_val()
@@ -535,7 +509,7 @@ def test_mi_cmi_new_protocol_global_and_local(monkeypatch):
     assert cmi_global.res_local is None
     spy.assert_clean()
 
-    native = FakeLazyNative()
+    native.reset_calls()
     with im.backend("auto"):
         mi_local = im.estimator(MI_X, MI_Y, measure="mi", approach="discrete")
         mi_locals = mi_local.local_vals()
@@ -554,7 +528,7 @@ def test_mi_cmi_new_protocol_global_and_local(monkeypatch):
     assert cmi_local.res_global == pytest.approx(mean(cmi_locals))
     spy.assert_clean()
 
-    native = FakeLazyNative()
+    native.reset_calls()
     with im.backend("rust"):
         mi_both = im.estimator(MI_X, MI_Y, measure="mi", approach="discrete")
         first = mi_both.global_val()
@@ -567,9 +541,7 @@ def test_mi_cmi_new_protocol_global_and_local(monkeypatch):
     assert mi_both.res_global == first
 
 
-def test_mi_float_nan_and_unsupported_inputs_preserve_legacy_path(monkeypatch, caplog):
-    native = FakeLazyNative()
-    monkeypatch.setattr(common, "load_native", lambda: native)
+def test_mi_float_nan_and_unsupported_inputs_preserve_legacy_path(native, caplog):
     x = array([1.0, float("nan"), 2.0, 1.0])
     y = array([1.0, 2.0, 2.0, 1.0])
     with im.backend("python"), caplog.at_level("WARNING"):
@@ -636,10 +608,8 @@ def test_base_zero_nonfinite_scaling_preserved():
 
 
 def test_ansb_entropy_protocol_values_warnings_and_undefined_base_zero(
-    monkeypatch, caplog
+    monkeypatch, native, caplog
 ):
-    native = FakeLazyNative()
-    monkeypatch.setattr(common, "load_native", lambda: native)
     defined = array([1, 1, 2, 3], dtype=int64)
     with im.backend("python"), warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
@@ -651,10 +621,10 @@ def test_ansb_entropy_protocol_values_warnings_and_undefined_base_zero(
         assert est.global_val() == pytest.approx(expected)
     assert est.backend_used == "rust"
     assert native.ansb_global_calls == 1
-    assert est._discrete_data is None
     spy.assert_clean()
 
     # Undefined (no coincidences) with base 0 must preserve NaN, not turn into 0.
+    native.reset_calls()
     unique = array([1, 2, 3, 4, 5], dtype=int64)
     with im.backend("python"), warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
@@ -668,7 +638,7 @@ def test_ansb_entropy_protocol_values_warnings_and_undefined_base_zero(
         value = est_unique.global_val()
     assert isnan(value)
     assert est_unique.backend_used == "rust"
-    assert native.ansb_global_calls == 2
+    assert native.ansb_global_calls == 1
     assert any(
         "No coincidences in data - ANSB estimator is undefined" in record.message
         for record in caplog.records
@@ -676,6 +646,7 @@ def test_ansb_entropy_protocol_values_warnings_and_undefined_base_zero(
     assert est_unique.res_local is None
 
     # Defined finite base-0 result retains Python's zero semantics.
+    native.reset_calls()
     with im.backend("python"), warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
         py_defined_base = im.entropy(defined, approach="ansb", base=0, undersampled=10)
@@ -685,12 +656,12 @@ def test_ansb_entropy_protocol_values_warnings_and_undefined_base_zero(
         )
         assert est_defined_base.global_val() == pytest.approx(py_defined_base)
     assert est_defined_base.res_global == 0.0
-    assert native.ansb_global_calls == 3
+    assert native.ansb_global_calls == 1
 
     # K override guards undefined cases before the native call.
     override_data = array([1, 2, 3], dtype=int64)
     for k_override, expect_no_coincidences in ((5, False), (3, True)):
-        native.ansb_global_calls = 0
+        native.reset_calls()
         caplog.clear()
         with caplog.at_level("WARNING"), im.backend("rust"):
             override = im.estimator(
@@ -733,11 +704,7 @@ def test_ansb_entropy_protocol_values_warnings_and_undefined_base_zero(
         ("ansb", {}),
     ],
 )
-def test_protocol_unavailable_local_messages_match_python(
-    monkeypatch, approach, kwargs
-):
-    native = FakeLazyNative()
-    monkeypatch.setattr(common, "load_native", lambda: native)
+def test_protocol_unavailable_local_messages_match_python(native, approach, kwargs):
     with im.backend("python"):
         py_est = im.estimator(DATA, measure="h", approach=approach, **kwargs)
         with pytest.raises(Exception) as py_exc:
@@ -752,12 +719,15 @@ def test_protocol_unavailable_local_messages_match_python(
             est.local_vals()
     assert str(rust_exc.value) == str(py_exc.value)
     assert est.res_local is None
-    assert est._local_state == "unavailable_estimator"
+    calls = {
+        "bonachela": "global_calls",
+        "chao_wang_jost": "cwj_global_calls",
+        "ansb": "ansb_global_calls",
+    }
+    assert getattr(native, calls[approach]) == 1
 
 
-def test_cwj_entropy_and_mi_warning_metadata_results(monkeypatch, caplog):
-    native = FakeLazyNative()
-    monkeypatch.setattr(common, "load_native", lambda: native)
+def test_cwj_entropy_and_mi_warning_metadata_results(monkeypatch, native, caplog):
     with im.backend("python"):
         expected = im.entropy(DATA, approach="chao_wang_jost")
 
@@ -767,9 +737,9 @@ def test_cwj_entropy_and_mi_warning_metadata_results(monkeypatch, caplog):
         assert est.global_val() == pytest.approx(expected)
     assert est.backend_used == "rust"
     assert native.cwj_global_calls == 1
-    assert est._discrete_data is None
     spy.assert_clean()
 
+    native.reset_calls()
     caplog.clear()
     with caplog.at_level("WARNING"), im.backend("auto"):
         constant = im.estimator(
@@ -780,13 +750,14 @@ def test_cwj_entropy_and_mi_warning_metadata_results(monkeypatch, caplog):
         constant_value = constant.global_val()
     assert constant_value == 0.0
     assert constant.backend_used == "rust"
-    assert native.cwj_global_calls == 2
+    assert native.cwj_global_calls == 1
     assert any(
         "There are no singletons and doubletons in the data, "
         "the corrections becomes negible." in record.message
         for record in caplog.records
     )
 
+    native.reset_calls()
     caplog.clear()
     with caplog.at_level("WARNING"), im.backend("rust"):
         mi_cwj = im.estimator(MI_X, MI_Y, measure="mi", approach="chao_wang_jost")
@@ -803,9 +774,7 @@ def test_cwj_entropy_and_mi_warning_metadata_results(monkeypatch, caplog):
     spy.assert_clean()
 
 
-def test_mi_and_cmi_ansb_warning_metadata_and_undefined(monkeypatch, caplog):
-    native = FakeLazyNative()
-    monkeypatch.setattr(common, "load_native", lambda: native)
+def test_mi_and_cmi_ansb_warning_metadata_and_undefined(monkeypatch, native, caplog):
     spy = PrepSpy(monkeypatch)
     caplog.clear()
     with caplog.at_level("WARNING"), im.backend("rust"):
@@ -826,6 +795,7 @@ def test_mi_and_cmi_ansb_warning_metadata_and_undefined(monkeypatch, caplog):
     assert any("N/K = 2.000" in message for message in undersampled_messages)
     assert not any("No coincidences" in record.message for record in caplog.records)
 
+    native.reset_calls()
     unique = array([0, 1, 2, 3], dtype=int64)
     caplog.clear()
     with caplog.at_level("WARNING"), im.backend("rust"):
@@ -835,7 +805,7 @@ def test_mi_and_cmi_ansb_warning_metadata_and_undefined(monkeypatch, caplog):
         undefined_value = mi_undefined.global_val()
     assert isnan(undefined_value)
     assert mi_undefined.backend_used == "rust"
-    assert native.mi_ansb_calls == 2
+    assert native.mi_ansb_calls == 1
     no_coincidence_messages = [
         record.message
         for record in caplog.records
@@ -866,9 +836,7 @@ def test_mi_and_cmi_ansb_warning_metadata_and_undefined(monkeypatch, caplog):
         im.estimator(MI_X, MI_Y, measure="mi", approach="ansb").global_val()
 
 
-def test_bayes_mi_and_cross_argument_plumbing(monkeypatch):
-    native = FakeLazyNative()
-    monkeypatch.setattr(common, "load_native", lambda: native)
+def test_bayes_mi_and_cross_argument_plumbing(monkeypatch, native):
     monkeypatch.setattr(
         mi_adapter,
         "_contains_nan",
@@ -934,28 +902,10 @@ def test_bayes_mi_and_cross_argument_plumbing(monkeypatch):
     assert native.mi_bayes_calls == 2
     assert native.cmi_bayes_calls == 1
     assert native.cross_bayes_global_calls == 2
-    assert cross_bayes._discrete_data is None
-    assert cross_numeric._discrete_data is None
     spy.assert_clean()
 
 
-def test_global_only_entropy_and_mi_protocol_paths(monkeypatch):
-    class GlobalOnlyNative(FakeLazyNative):
-        CAPABILITIES = FakeLazyNative.CAPABILITIES + (
-            "entropy.discrete.bonachela.global",
-            "mi.discrete.bonachela.global",
-        )
-
-        def discrete_entropy_bonachela_global(self, address, n, dtype):
-            self.global_calls += 1
-            return 1.0
-
-        def mi_discrete_bonachela_global(self, series_args, n):
-            self.mi_global_calls += 1
-            return 1.0
-
-    native = GlobalOnlyNative()
-    monkeypatch.setattr(common, "load_native", lambda: native)
+def test_global_only_entropy_and_mi_protocol_paths(native):
     with im.backend("rust"):
         entropy_est = im.estimator(DATA, measure="h", approach="bonachela")
         assert entropy_est.global_val() == pytest.approx(1.0)
@@ -966,16 +916,17 @@ def test_global_only_entropy_and_mi_protocol_paths(monkeypatch):
         mi_est = im.estimator(MI_X, MI_Y, measure="mi", approach="bonachela")
         assert mi_est.global_val() == pytest.approx(1.0)
         mi_est._extract_local_values = lambda: pytest.fail("Python extraction")
-        with pytest.raises(UnsupportedOperation):
+        with pytest.raises(
+            UnsupportedOperation,
+            match="Local values are not available for BonachelaMIEstimator.",
+        ):
             mi_est.local_vals()
     assert entropy_est.backend_used == mi_est.backend_used == "rust"
     assert native.global_calls == 1
     assert native.mi_global_calls == 1
 
 
-def test_cross_entropy_global_only_new_protocol(monkeypatch):
-    native = FakeLazyNative()
-    monkeypatch.setattr(common, "load_native", lambda: native)
+def test_cross_entropy_global_only_new_protocol(monkeypatch, native):
     p = array([1, 1, 2, 2, 3, 3, 3, 4], dtype=int64)
     q = array([2, 3, 3, 5, 6], dtype=int64)
     with im.backend("python"):
@@ -992,7 +943,6 @@ def test_cross_entropy_global_only_new_protocol(monkeypatch):
     assert native.cross_global_calls == 1
     assert native.global_calls == 0
     assert native.local_calls == 0
-    assert est._discrete_data is None
     spy.assert_clean()
 
     with pytest.raises(UnsupportedOperation):
@@ -1001,9 +951,7 @@ def test_cross_entropy_global_only_new_protocol(monkeypatch):
     spy.assert_clean()
 
 
-def test_cross_entropy_no_common_support_warning_new_protocol(monkeypatch, caplog):
-    native = FakeLazyNative()
-    monkeypatch.setattr(common, "load_native", lambda: native)
+def test_cross_entropy_no_common_support_warning_new_protocol(native, caplog):
     p = array([1, 2], dtype=int64)
     q = array([3, 4], dtype=int64)
     with caplog.at_level("WARNING"), im.backend("auto"):
@@ -1011,15 +959,14 @@ def test_cross_entropy_no_common_support_warning_new_protocol(monkeypatch, caplo
         value = est.global_val()
     assert value == 0.0
     assert est.backend_used == "rust"
+    assert native.cross_global_calls == 1
     assert any(
         "No common support between the two distributions." in record.message
         for record in caplog.records
     )
 
 
-def test_other_entropy_and_cross_approaches_use_protocol(monkeypatch):
-    native = FakeLazyNative()
-    monkeypatch.setattr(common, "load_native", lambda: native)
+def test_other_entropy_and_cross_approaches_use_protocol(monkeypatch, native):
     with im.backend("python"):
         mm_ref = im.estimator(DATA, measure="h", approach="miller_madow")
         mm_global_ref = mm_ref.global_val()
@@ -1031,32 +978,30 @@ def test_other_entropy_and_cross_approaches_use_protocol(monkeypatch):
         mm = im.estimator(DATA, measure="h", approach="miller_madow")
         assert mm.global_val() == pytest.approx(mm_global_ref)
         assert mm.backend_used == "rust"
-        assert mm._discrete_data is None
         assert native.mm_global_calls == 1
         assert native.mm_local_calls == 0
         assert native.global_calls == 0
 
+        native.reset_calls()
         mm_local = im.estimator(DATA, measure="h", approach="miller_madow")
         assert_allclose(mm_local.local_vals(), mm_local_ref)
         assert mm_local.backend_used == "rust"
-        assert native.mm_global_calls == 1
+        assert native.mm_global_calls == 0
         assert native.mm_local_calls == 1
         assert native.local_calls == 0
 
+        native.reset_calls()
         cross_mm = im.estimator(
             P_CROSS, Q_CROSS, measure="cross_entropy", approach="miller_madow"
         )
         assert cross_mm.global_val() == pytest.approx(cross_mm_ref)
         assert cross_mm.backend_used == "rust"
-        assert cross_mm._discrete_data is None
         assert native.cross_mm_global_calls == 1
         assert native.cross_global_calls == 0
     spy.assert_clean()
 
 
-def test_new_binding_cross_entropy_invalid_base_auto_vs_rust(monkeypatch):
-    native = FakeLazyNative()
-    monkeypatch.setattr(common, "load_native", lambda: native)
+def test_new_binding_cross_entropy_invalid_base_auto_vs_rust(native):
     with im.backend("python"):
         expected = im.cross_entropy(P_CROSS, Q_CROSS, approach="discrete", base=0)
     with im.backend("auto"):
@@ -1129,7 +1074,9 @@ def test_native_runtime_error_is_not_retried_and_does_not_mutate_cache(
     assert est.res_global == 0.5
     assert est.res_local is None
     assert est.backend_used == "rust"
-    assert est._local_loader is not None
+    with pytest.raises(RuntimeError, match="native local failure"):
+        est.local_vals()
+    assert est.res_local is None
 
 
 def test_local_first_native_failure_leaves_caches_unset(monkeypatch):
@@ -1156,7 +1103,6 @@ def test_local_first_native_failure_leaves_caches_unset(monkeypatch):
     assert est.backend_used is None
     assert est.res_global is None
     assert est.res_local is None
-    assert est._discrete_data is None
     assert native.global_calls == 0
     assert native.local_calls == 1
 
@@ -1209,8 +1155,6 @@ def test_global_only_operation_preserves_estimator_local_error(monkeypatch):
     assert est.backend_used == "rust"
     assert est.res_global == 2.0
     assert est.res_local is None
-    assert est._discrete_data is None
-    assert est._local_state == "unavailable_estimator"
 
     with im.backend("rust"):
         est2 = GlobalOnlyDiscrete(data)
@@ -1223,7 +1167,6 @@ def test_global_only_operation_preserves_estimator_local_error(monkeypatch):
     assert est2.res_global == 2.0
     assert est2.res_local is None
     assert est2.backend_used == "rust"
-    assert est2._discrete_data is None
 
 
 def test_protocol_unavailable_local_never_calls_python_extraction(monkeypatch):
@@ -1362,7 +1305,7 @@ def test_multi_array_and_conditional_operation_protocol_pattern(monkeypatch):
 
     def invoke_local(native, prepared, estimator):
         records.append(("local", prepared.source.length, prepared.cond.length))
-        return LocalNats(zeros(prepared.n), None)
+        return LocalResult(zeros(prepared.n), None)
 
     register_operation(
         NativeOperation(
@@ -1448,7 +1391,6 @@ def test_local_capability_gap_after_global_never_retries_python(monkeypatch):
     assert est.res_global == 2.0
     assert est.res_local is None
     assert est.backend_used == "rust"
-    assert est._discrete_data is None
 
     # Local-first under auto falls back before any Rust call starts.
     with im.backend("auto"):
