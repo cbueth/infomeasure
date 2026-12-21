@@ -25,6 +25,7 @@ const CAPABILITIES: &[&str] = &[
     "entropy.discrete.shrink",
     "entropy.discrete.grassberger",
     "entropy.discrete.zhang",
+    "entropy.discrete.ansb",
     "entropy.discrete.bonachela",
     "entropy.discrete.chao_shen",
     "entropy.discrete.chao_wang_jost",
@@ -145,6 +146,23 @@ fn discrete_entropy_bayes(
     Ok(Entropy::new_bayes(read_data(data_ptr, n)?, alpha, k_override).global_value())
 }
 
+#[pyfunction]
+fn discrete_entropy_ansb(
+    data_ptr: usize,
+    n: usize,
+    k_override: Option<usize>,
+    undersampled_threshold: f64,
+) -> PyResult<f64> {
+    Ok(
+        Entropy::new_ansb_with_threshold(
+            read_data(data_ptr, n)?,
+            k_override,
+            undersampled_threshold,
+        )
+        .global_value(),
+    )
+}
+
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("BINDING_API_VERSION", BINDING_API_VERSION)?;
@@ -155,6 +173,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(discrete_entropy_shrink, module)?)?;
     module.add_function(wrap_pyfunction!(discrete_entropy_grassberger, module)?)?;
     module.add_function(wrap_pyfunction!(discrete_entropy_zhang, module)?)?;
+    module.add_function(wrap_pyfunction!(discrete_entropy_ansb, module)?)?;
     module.add_function(wrap_pyfunction!(discrete_entropy_bonachela, module)?)?;
     module.add_function(wrap_pyfunction!(discrete_entropy_chao_shen, module)?)?;
     module.add_function(wrap_pyfunction!(discrete_entropy_chao_wang_jost, module)?)?;

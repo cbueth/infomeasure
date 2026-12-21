@@ -76,6 +76,7 @@ def test_python_and_native_results_are_usable(require_native):
         ({"approach": "chao_shen"}, False),
         ({"approach": "chao_wang_jost"}, False),
         ({"approach": "bayes", "alpha": "jeffrey"}, False),
+        ({"approach": "ansb", "undersampled": 10}, False),
     ],
 )
 def test_discrete_entropy_operations(require_native, kwargs, has_local):

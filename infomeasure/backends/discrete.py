@@ -155,6 +155,49 @@ def _bayes(estimator, selected_backend):
     )
 
 
+def _ansb(estimator, selected_backend):
+    k_override = _count_override(estimator.k_given)
+    threshold = estimator.undersampled
+    if (
+        k_override is NotImplemented
+        or k_override == 0
+        or isinstance(threshold, bool)
+        or not isinstance(threshold, (int, float))
+    ):
+        return _unsupported(
+            selected_backend,
+            "Native ANSB entropy requires a positive integer K and numeric undersampled threshold.",
+        )
+    prepared = _prepare_entropy(estimator, selected_backend)
+    if prepared is None:
+        return None
+    codes, n = prepared
+    native = _load_native(selected_backend, "entropy.discrete.ansb")
+    if native is None:
+        return None
+
+    discrete = estimator.data[0]
+    k_effective = discrete.K if k_override is None else k_override
+    ratio = discrete.N / k_effective if k_effective > 0 else float("inf")
+    if ratio > threshold:
+        logger.warning(
+            f"Data is not sufficiently undersampled (N/K = {ratio:.3f} > {threshold}), "
+            "so calculation may diverge..."
+        )
+
+    coincidences = discrete.N - k_effective
+    if coincidences == 0:
+        logger.warning("No coincidences in data - ANSB estimator is undefined")
+        return BackendResult(float("nan"), None, "rust")
+    if coincidences < 0:
+        return BackendResult(float("nan"), None, "rust")
+
+    global_nats = native.discrete_entropy_ansb(
+        codes.ctypes.data, n, k_override, float("inf")
+    )
+    return _convert_result(global_nats, None, estimator.base)
+
+
 def _chao_wang_jost(estimator, selected_backend):
     prepared = _prepare_entropy(estimator, selected_backend)
     if prepared is None:
@@ -195,6 +238,7 @@ def _global_adapter(capability, method):
 
 @cache
 def _operations():
+    from ..estimators.entropy.ansb import AnsbEntropyEstimator
     from ..estimators.entropy.bayes import BayesEntropyEstimator
     from ..estimators.entropy.bonachela import BonachelaEntropyEstimator
     from ..estimators.entropy.chao_shen import ChaoShenEntropyEstimator
@@ -229,6 +273,7 @@ def _operations():
         ),
         ChaoWangJostEntropyEstimator: _chao_wang_jost,
         BayesEntropyEstimator: _bayes,
+        AnsbEntropyEstimator: _ansb,
     }
 
 
