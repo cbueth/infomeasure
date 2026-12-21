@@ -254,12 +254,12 @@ def test_miller_madow_te_statistical_test(rng_int, method, p_te, p_cte):
 @pytest.mark.parametrize(
     "rng_int,method,eff_te,eff_cte",
     [
-        (1, "permutation_test", 1.0012712760043667, 0.0),
-        (1, "bootstrap", 1.0074631039986939, 0.0),
-        (2, "permutation_test", 0.9992019340962991, 0.0),
-        (2, "bootstrap", 1.0116229970679638, 0.0),
-        (3, "permutation_test", 1.0024608869442286, 0.0),
-        (4, "permutation_test", 0.9962627039837995, 0.0),
+        (1, "permutation_test", 1.0012712760043667, -0.005930484677637522),
+        (1, "bootstrap", 1.0074631039986939, 0.00245752133512471),
+        (2, "permutation_test", 0.9992019340962991, -0.014231341386258096),
+        (2, "bootstrap", 1.0116229970679638, 0.006791172808451311),
+        (3, "permutation_test", 1.0024608869442286, 0.005845385506054068),
+        (4, "permutation_test", 0.9962627039837995, 0.0008319682576477597),
     ],
 )
 def test_miller_madow_te_effective_val(rng_int, method, eff_te, eff_cte):

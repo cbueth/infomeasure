@@ -350,6 +350,8 @@ class KSGCTEEstimator(BaseKSGTEEstimator, ConditionalTransferEntropyEstimator):
             dest_hist_len=self.dest_hist_len,
             cond_hist_len=self.cond_hist_len,
             step_size=self.step_size,
+            permute_src=self.permute_src,
+            resample_src=self.resample_src,
         )
 
         # Create KDTree for efficient nearest neighbor search in joint space

@@ -1014,6 +1014,9 @@ class ConditionalTransferEntropyEstimator(
         self.dest_hist_len = dest_hist_len
         self.cond_hist_len = cond_hist_len
         self.step_size = step_size
+        # Permutation/Resample flags - used by statistical tests and te_obs. slicing
+        self.permute_src = False
+        self.resample_src = False
         # Initialize Estimator ABC with the base
         super().__init__(base=base, **kwargs)
 
@@ -1074,6 +1077,8 @@ class ConditionalTransferEntropyEstimator(
             dest_hist_len=self.dest_hist_len,
             cond_hist_len=self.cond_hist_len,
             step_size=self.step_size,
+            permute_src=self.permute_src,
+            resample_src=self.resample_src,
         )
 
         est_cond_y_history_y_future = estimator(marginal_2_space_data, **kwargs)

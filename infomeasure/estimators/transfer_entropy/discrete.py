@@ -202,6 +202,8 @@ class DiscreteCTEEstimator(
             dest_hist_len=self.dest_hist_len,
             cond_hist_len=self.cond_hist_len,
             step_size=self.step_size,
+            permute_src=self.permute_src,
+            resample_src=self.resample_src,
         )
 
     def _extract_local_values(self) -> ndarray:
@@ -223,4 +225,6 @@ class DiscreteCTEEstimator(
             dest_hist_len=self.dest_hist_len,
             cond_hist_len=self.cond_hist_len,
             step_size=self.step_size,
+            permute_src=self.permute_src,
+            resample_src=self.resample_src,
         )
