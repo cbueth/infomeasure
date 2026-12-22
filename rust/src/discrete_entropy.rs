@@ -7,7 +7,10 @@ use infomeasure::estimators::traits::GlobalValue;
 use ndarray::Array1;
 use pyo3::prelude::*;
 
-use crate::common::{counts_from_frequencies, normalize_raw_buffer, parse_alpha, write_locals};
+use crate::common::{
+    counts_from_frequencies, normalize_variable_group_py, parse_alpha, write_scaled_locals,
+};
+use crate::stats::space_stats_from_counts;
 
 pub(crate) const CAPABILITIES: &[&str] = &[
     "entropy.discrete.mle.global",
@@ -30,9 +33,9 @@ pub(crate) const CAPABILITIES: &[&str] = &[
 macro_rules! discrete_global {
     ($name:ident, $borrowed:ident, $borrowed_alphabet:ident) => {
         #[pyfunction]
-        fn $name(data_ptr: usize, n: usize, dtype: &str) -> PyResult<f64> {
-            let normalized = normalize_raw_buffer(data_ptr, n, dtype)?;
-            let codes = normalized.codes.as_slice();
+        fn $name(data: &Bound<'_, PyAny>) -> PyResult<f64> {
+            let normalized = normalize_variable_group_py(data)?;
+            let codes = normalized.as_slice();
             let estimator = match normalized.alphabet {
                 Some(alphabet) => Entropy::$borrowed_alphabet(codes, alphabet),
                 None => Entropy::$borrowed(codes),
@@ -45,12 +48,13 @@ macro_rules! discrete_global {
 macro_rules! discrete_local {
     ($name:ident, $builder:ident) => {
         #[pyfunction]
-        fn $name(data_ptr: usize, local_ptr: usize, n: usize, dtype: &str) -> PyResult<()> {
-            let normalized = normalize_raw_buffer(data_ptr, n, dtype)?;
+        fn $name(data: &Bound<'_, PyAny>, local_ptr: usize, scale: f64) -> PyResult<f64> {
+            let normalized = normalize_variable_group_py(data)?;
+            let rows = normalized.rows;
             let codes = normalized.codes.into_owned();
             let estimator = Entropy::$builder(Array1::from_vec(codes));
-            write_locals(&estimator, local_ptr, n)?;
-            Ok(())
+            let (_, global) = write_scaled_locals(&estimator, local_ptr, rows, scale, Some(rows))?;
+            Ok(global)
         }
     };
 }
@@ -58,9 +62,9 @@ macro_rules! discrete_local {
 // --- Maximum-likelihood -----------------------------------------------------
 
 #[pyfunction]
-fn discrete_entropy_mle_global(data_ptr: usize, n: usize, dtype: &str) -> PyResult<f64> {
-    let normalized = normalize_raw_buffer(data_ptr, n, dtype)?;
-    let codes = normalized.codes.as_slice();
+fn discrete_entropy_mle_global(data: &Bound<'_, PyAny>) -> PyResult<f64> {
+    let normalized = normalize_variable_group_py(data)?;
+    let codes = normalized.as_slice();
     let estimator = match normalized.alphabet {
         Some(alphabet) => Entropy::new_discrete_from_slice_with_alphabet(codes, alphabet),
         None => Entropy::new_discrete_from_slice(codes),
@@ -70,16 +74,16 @@ fn discrete_entropy_mle_global(data_ptr: usize, n: usize, dtype: &str) -> PyResu
 
 #[pyfunction]
 fn discrete_entropy_mle_local(
-    data_ptr: usize,
+    data: &Bound<'_, PyAny>,
     local_ptr: usize,
-    n: usize,
-    dtype: &str,
-) -> PyResult<()> {
-    let normalized = normalize_raw_buffer(data_ptr, n, dtype)?;
+    scale: f64,
+) -> PyResult<f64> {
+    let normalized = normalize_variable_group_py(data)?;
+    let rows = normalized.rows;
     let codes = normalized.codes.into_owned();
     let estimator = Entropy::new_discrete(Array1::from_vec(codes));
-    write_locals(&estimator, local_ptr, n)?;
-    Ok(())
+    let (_, global) = write_scaled_locals(&estimator, local_ptr, rows, scale, Some(rows))?;
+    Ok(global)
 }
 
 // --- Bias-corrected / Bayesian / coverage estimators ------------------------
@@ -124,45 +128,33 @@ discrete_global!(
     new_chao_shen_from_slice_with_alphabet
 );
 
-/// Calculate global Chao-Wang-Jost entropy and report the singleton/doubleton
-/// frequencies `(global_nats, n_singletons, n_doubletons)`.
+/// Calculate global Chao-Wang-Jost entropy and report compact space statistics
+/// `(global_nats, (n, k, f1, f2))` for Python-owned warnings.
 #[pyfunction]
 fn discrete_entropy_chao_wang_jost_global(
-    data_ptr: usize,
-    n: usize,
-    dtype: &str,
-) -> PyResult<(f64, usize, usize)> {
-    let normalized = normalize_raw_buffer(data_ptr, n, dtype)?;
-    let codes = normalized.codes.as_slice();
+    data: &Bound<'_, PyAny>,
+) -> PyResult<(f64, (usize, usize, usize, usize))> {
+    let normalized = normalize_variable_group_py(data)?;
+    let codes = normalized.as_slice();
     let frequencies = count_frequencies_slice(codes);
-    let mut n_singletons = 0usize;
-    let mut n_doubletons = 0usize;
-    for &count in frequencies.values() {
-        if count == 1 {
-            n_singletons += 1;
-        } else if count == 2 {
-            n_doubletons += 1;
-        }
-    }
+    let stats = space_stats_from_counts(&frequencies);
     let support = counts_from_frequencies(frequencies, "Chao-Wang-Jost")?;
     let estimator = Entropy::new_chao_wang_jost_from_counts(&support);
-    Ok((estimator.global_value(), n_singletons, n_doubletons))
+    Ok((estimator.global_value(), stats.tuple()))
 }
 
 /// Calculate global Bayesian entropy with the requested Dirichlet prior and
 /// optional support-size override.
 #[pyfunction]
 fn discrete_entropy_bayes_global(
-    data_ptr: usize,
-    n: usize,
-    dtype: &str,
+    data: &Bound<'_, PyAny>,
     alpha_kind: &str,
     alpha_value: f64,
     k_override: Option<usize>,
 ) -> PyResult<f64> {
     let alpha = parse_alpha(alpha_kind, alpha_value)?;
-    let normalized = normalize_raw_buffer(data_ptr, n, dtype)?;
-    let codes = normalized.codes.as_slice();
+    let normalized = normalize_variable_group_py(data)?;
+    let codes = normalized.as_slice();
     let estimator = match normalized.alphabet {
         Some(alphabet) => {
             Entropy::new_bayes_from_slice_with_alphabet(codes, alphabet, alpha, k_override)
@@ -172,31 +164,30 @@ fn discrete_entropy_bayes_global(
     Ok(estimator.global_value())
 }
 
-/// Calculate global ANSB entropy and report the observed alphabet size
-/// `(global_nats, n_unique)`.
+/// Calculate global ANSB entropy and report compact space statistics
+/// `(global_nats, (n, k, f1, f2))` for Python-owned warnings.
 ///
 /// The Python adapter owns warning emission and the undefined/no-coincidence
 /// decision. Returning NaN without invoking the core for non-positive
 /// coincidences keeps the core's process-wide stderr warnings suppressed.
 #[pyfunction]
 fn discrete_entropy_ansb_global(
-    data_ptr: usize,
-    n: usize,
-    dtype: &str,
+    data: &Bound<'_, PyAny>,
     k_override: Option<usize>,
-) -> PyResult<(f64, usize)> {
-    let normalized = normalize_raw_buffer(data_ptr, n, dtype)?;
-    let codes = normalized.codes.as_slice();
+) -> PyResult<(f64, (usize, usize, usize, usize))> {
+    let normalized = normalize_variable_group_py(data)?;
+    let codes = normalized.as_slice();
     let frequencies = count_frequencies_slice(codes);
-    let n_unique = frequencies.len();
-    let k_effective = k_override.unwrap_or(n_unique);
+    let stats = space_stats_from_counts(&frequencies);
+    let n = stats.n;
+    let k_effective = k_override.unwrap_or(stats.k);
     if n <= k_effective {
-        return Ok((f64::NAN, n_unique));
+        return Ok((f64::NAN, stats.tuple()));
     }
     let support = counts_from_frequencies(frequencies, "ANSB")?;
     let estimator =
         Entropy::new_ansb_from_counts_with_threshold(&support, k_override, f64::INFINITY);
-    Ok((estimator.global_value(), n_unique))
+    Ok((estimator.global_value(), stats.tuple()))
 }
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {

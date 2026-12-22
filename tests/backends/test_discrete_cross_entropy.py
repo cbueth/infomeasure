@@ -27,6 +27,10 @@ from numpy.testing import assert_allclose
 
 import infomeasure as im
 from infomeasure.backends import common
+from infomeasure.backends.descriptors import (
+    discrete_array_descriptor,
+    typed_array_descriptor,
+)
 from infomeasure.utils.data import DiscreteData
 from infomeasure.utils.exceptions import UnsupportedBackendOperationError
 from tests.backends.fake_native import FakeLazyNative
@@ -602,30 +606,33 @@ def test_adapter_calls_direct_cross_entropy_with_different_lengths(
         )
 
         @staticmethod
-        def discrete_cross_entropy_mle_global(p_ptr, p_n, p_dtype, q_ptr, q_n, q_dtype):
-            calls.append(("mle", p_n, q_n))
+        def discrete_cross_entropy_mle_global(p_data, q_data):
+            calls.append(("mle", p_data[0][1], q_data[0][1]))
             return 1.0, True
 
         @staticmethod
-        def discrete_cross_entropy_miller_madow_global(
-            p_ptr, p_n, p_dtype, q_ptr, q_n, q_dtype
-        ):
-            calls.append(("miller_madow", p_n, q_n))
+        def discrete_cross_entropy_miller_madow_global(p_data, q_data):
+            calls.append(("miller_madow", p_data[0][1], q_data[0][1]))
             return 1.0, True
 
         @staticmethod
         def discrete_cross_entropy_bayes_global(
-            p_ptr,
-            p_n,
-            p_dtype,
-            q_ptr,
-            q_n,
-            q_dtype,
+            p_data,
+            q_data,
             alpha_kind,
             alpha_value,
             k_override,
         ):
-            calls.append(("bayes", p_n, q_n, alpha_kind, alpha_value, k_override))
+            calls.append(
+                (
+                    "bayes",
+                    p_data[0][1],
+                    q_data[0][1],
+                    alpha_kind,
+                    alpha_value,
+                    k_override,
+                )
+            )
             return 1.0, True
 
     monkeypatch.setattr(common, "load_native", lambda: RecordingNative())
@@ -662,8 +669,8 @@ def test_adapter_calls_direct_cross_entropy_with_different_lengths(
 def test_native_cross_entropy_direct_descriptor_abi(require_native):
     p = array([1, 1, 2, 3], dtype=int64)
     q = array([1, 2, 2, 4], dtype=int64)
-    p_dtype = p.dtype.str
-    q_dtype = q.dtype.str
+    p_wire = (discrete_array_descriptor(p).wire,)
+    q_wire = (discrete_array_descriptor(q).wire,)
     cases = (
         ("mle", "discrete", {}, ()),
         ("miller_madow", "miller_madow", {}, ()),
@@ -673,15 +680,7 @@ def test_native_cross_entropy_direct_descriptor_abi(require_native):
         function = getattr(
             require_native, f"discrete_cross_entropy_{method_name}_global"
         )
-        args = (
-            int(p.ctypes.data),
-            len(p),
-            p_dtype,
-            int(q.ctypes.data),
-            len(q),
-            q_dtype,
-            *extra,
-        )
+        args = (p_wire, q_wire, *extra)
         value, common_support = function(*args)
         assert common_support is True
         assert isinstance(value, float)
@@ -689,41 +688,34 @@ def test_native_cross_entropy_direct_descriptor_abi(require_native):
 
     disjoint_p = array([1, 2], dtype=int64)
     disjoint_q = array([3, 4], dtype=int64)
+    disjoint_p_wire = (discrete_array_descriptor(disjoint_p).wire,)
+    disjoint_q_wire = (discrete_array_descriptor(disjoint_q).wire,)
     for method_name, _, _, extra in cases:
         function = getattr(
             require_native, f"discrete_cross_entropy_{method_name}_global"
         )
         value, common_support = function(
-            int(disjoint_p.ctypes.data),
-            len(disjoint_p),
-            disjoint_p.dtype.str,
-            int(disjoint_q.ctypes.data),
-            len(disjoint_q),
-            disjoint_q.dtype.str,
+            disjoint_p_wire,
+            disjoint_q_wire,
             *extra,
         )
         assert value == 0.0
         assert common_support is False
 
-    with pytest.raises(ValueError, match="Unsupported raw integer buffer dtype"):
-        require_native.discrete_cross_entropy_miller_madow_global(
-            int(p.ctypes.data), len(p), p_dtype, int(q.ctypes.data), len(q), "<f8"
-        )
+    float_wire = (typed_array_descriptor(array([1.0, 2.0])).wire,)
+    with pytest.raises(ValueError, match="Unsupported discrete label dtype"):
+        require_native.discrete_cross_entropy_miller_madow_global(p_wire, float_wire)
     with pytest.raises(ValueError, match="must not be empty"):
         require_native.discrete_cross_entropy_bayes_global(
-            int(p.ctypes.data),
-            0,
-            p_dtype,
-            int(q.ctypes.data),
-            len(q),
-            q_dtype,
+            ((int(p.ctypes.data), 0, 1, 5, 8, 0),),
+            q_wire,
             "jeffrey",
             0.0,
             None,
         )
     with pytest.raises(ValueError, match="must not be null"):
         require_native.discrete_cross_entropy_miller_madow_global(
-            0, 1, p_dtype, int(q.ctypes.data), len(q), q_dtype
+            ((0, 1, 1, 5, 8, 0),), q_wire
         )
 
 
@@ -771,8 +763,8 @@ def test_native_cross_entropy_supported_dtypes_prep_is_o1(
 
 CROSS_LAYOUT_CASES = (
     (
-        array(SAMPLE_P, dtype=int64)[::2],
-        array(SAMPLE_Q, dtype=int64)[::2],
+        array([[1, 2, 3, 4], [2, 1, 2, 1], [1, 2, 1, 2]], dtype=int64)[:, ::2],
+        array([1, 2, 1], dtype=int64),
     ),
     (_unaligned_int32(), array([1, 2, 2, 1], dtype=int64)),
     (
@@ -856,9 +848,7 @@ def test_cross_entropy_runtime_error_does_not_fallback(monkeypatch):
     class BrokenNative(FakeLazyNative):
         CAPABILITIES = ("cross_entropy.discrete.miller_madow.global",)
 
-        def discrete_cross_entropy_miller_madow_global(
-            self, p_address, p_n, p_dtype, q_address, q_n, q_dtype
-        ):
+        def discrete_cross_entropy_miller_madow_global(self, p_data, q_data):
             raise RuntimeError("native cross failure")
 
     native = BrokenNative()

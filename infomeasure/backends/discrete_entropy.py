@@ -2,7 +2,6 @@
 
 from dataclasses import dataclass
 from functools import partial
-from math import isfinite, isinf
 from typing import Callable
 
 from numpy import empty, float64
@@ -11,24 +10,30 @@ from ..utils.exceptions import TheoreticalInconsistencyError
 from .common import (
     raw_discrete_inputs,
     raw_input_count,
+    validate_space_stats,
     warn_ansb_space,
-    warn_cwj_group,
+    warn_cwj_stats,
 )
 from .models import NOT_APPLICABLE, LocalResult
+from .native import method_resolver
+from .preparation import PreparedVariable, prepare_variable
 from .protocol import (
-    NativeArray,
     NativeOperation,
-    native_array,
     native_names,
     register_operation,
     validate_native_tuple,
 )
 from .validation import (
-    INT64_MAX,
-    USIZE_MAX,
-    bayes_alpha_kind,
-    count_override,
+    observation_n_bound,
+    validate_ansb_parameters,
+    validate_bayes_parameters,
+    validate_observations,
 )
+
+_BAYES_NUMERIC_REASON = (
+    "Native Bayes entropy requires a finite non-negative numeric alpha."
+)
+_BAYES_OVERFLOW_REASON = "Native Bayes entropy alpha would overflow in f64."
 
 
 def _is_single_entropy(estimator):
@@ -39,94 +44,54 @@ def _is_single_entropy(estimator):
     return len(estimator.data) == 1
 
 
-def _validate_entropy_observations(estimator):
-    """Return an explicit unsupported reason for counts-only inputs."""
-    if raw_discrete_inputs(estimator) is None:
-        return (
-            "Native discrete estimator requires observations, not counts or "
-            "probabilities."
-        )
-    return None
+def _bayes_parameters(estimator):
+    n_bound = observation_n_bound(estimator, 1)
+    return validate_bayes_parameters(
+        estimator.alpha,
+        estimator.K_param,
+        measure="entropy",
+        n_bound=n_bound,
+        numeric_as_float=True,
+        numeric_reason=_BAYES_NUMERIC_REASON,
+        overflow_reason=_BAYES_OVERFLOW_REASON,
+    )
 
 
-def _bayes_entropy_parameters(alpha, k_param, n_bound):
-    """Validate entropy Bayes parameters; return ``((params), reason)``."""
-    k_override = count_override(k_param, max_value=USIZE_MAX)
-    if k_override is NotImplemented:
-        return None, "Native Bayes entropy requires a non-negative integer K."
-    alpha_kind, alpha_value = bayes_alpha_kind(alpha, case_mismatch_error=True)
-    if alpha_kind == "value":
-        if isinstance(alpha, int) and (alpha < 0 or alpha > INT64_MAX - n_bound):
-            return (
-                None,
-                "Native Bayes entropy requires a finite non-negative numeric alpha.",
-            )
-        if not isfinite(alpha_value) or alpha_value < 0:
-            return (
-                None,
-                "Native Bayes entropy requires a finite non-negative numeric alpha.",
-            )
-        k_bound = max(n_bound, k_override or 0, 1)
-        if isinf(alpha_value * k_bound) or isinf(alpha_value + n_bound):
-            return None, "Native Bayes entropy alpha would overflow in f64."
-    if k_override == 0 and alpha_kind in ("sch-grass", "min-max"):
-        return None, "Native Bayes entropy requires a positive K for adaptive alpha."
-    return (alpha_kind, alpha_value, k_override), None
+def _ansb_parameters(estimator):
+    return validate_ansb_parameters(
+        estimator.k_given, estimator.undersampled, measure="entropy"
+    )
 
 
-def _ansb_entropy_parameters(estimator):
-    """Validate ANSB entropy parameters; return ``((params), reason)``."""
-    k_override = count_override(estimator.k_given, max_value=USIZE_MAX)
-    threshold = estimator.undersampled
-    if (
-        k_override is NotImplemented
-        or k_override == 0
-        or isinstance(threshold, bool)
-        or not isinstance(threshold, (int, float))
-    ):
-        return (
-            None,
-            "Native ANSB entropy requires a positive integer K and numeric "
-            "undersampled threshold.",
-        )
-    return (k_override, threshold), None
-
-
-def _entropy_n_bound(estimator):
-    """Return the observation length bound without materializing raw inputs."""
-    raw = raw_discrete_inputs(estimator)
-    if raw is None:
-        discrete = getattr(estimator, "_discrete_data", None)
-        if discrete and len(discrete) == 1:
-            return int(discrete[0].N)
-        return 0
-    if len(raw) != 1:
-        return 0
-    try:
-        return len(raw[0])
-    except TypeError:
-        return 0
+def _validate_entropy(estimator):
+    return validate_observations(estimator)
 
 
 def _validate_bayes_entropy(estimator):
-    _, reason = _bayes_entropy_parameters(
-        estimator.alpha, estimator.K_param, _entropy_n_bound(estimator)
-    )
+    _, reason = _bayes_parameters(estimator)
     if reason is not None:
         return reason
-    return _validate_entropy_observations(estimator)
+    return validate_observations(estimator)
 
 
 def _validate_ansb_entropy(estimator):
-    _, reason = _ansb_entropy_parameters(estimator)
+    _, reason = _ansb_parameters(estimator)
     if reason is not None:
         return reason
-    return _validate_entropy_observations(estimator)
+    return validate_observations(estimator)
 
 
 @dataclass(frozen=True)
 class _PreparedEntropy:
-    buffer: NativeArray
+    variable: PreparedVariable
+
+    @property
+    def wire(self):
+        return self.variable.wire
+
+    @property
+    def length(self) -> int:
+        return self.variable.length
 
 
 @dataclass(frozen=True)
@@ -147,68 +112,66 @@ def _prepare_entropy_buffer(estimator):
     raw = raw_discrete_inputs(estimator)
     if raw is None or len(raw) != 1:
         return NOT_APPLICABLE
-    values = raw[0]
-    if isinstance(values, tuple) or getattr(values, "ndim", None) != 1:
-        return NOT_APPLICABLE
-    descriptor = native_array(values)
-    if descriptor is None:
-        return NOT_APPLICABLE
-    return _PreparedEntropy(descriptor)
+    prepared = prepare_variable(raw[0])
+    if not isinstance(prepared, PreparedVariable):
+        return prepared
+    return _PreparedEntropy(prepared)
 
 
 def _prepare_bayes_entropy(estimator):
-    params, _ = _bayes_entropy_parameters(
-        estimator.alpha, estimator.K_param, _entropy_n_bound(estimator)
-    )
+    params, _ = _bayes_parameters(estimator)
     if params is None:
         return NOT_APPLICABLE
     prepared = _prepare_entropy_buffer(estimator)
-    if prepared is NOT_APPLICABLE:
-        return NOT_APPLICABLE
+    if not isinstance(prepared, _PreparedEntropy):
+        return prepared
     alpha_kind, alpha_value, k_override = params
-    return _PreparedBayesEntropy(prepared.buffer, alpha_kind, alpha_value, k_override)
+    return _PreparedBayesEntropy(prepared.variable, alpha_kind, alpha_value, k_override)
 
 
 def _prepare_ansb_entropy(estimator):
-    params, _ = _ansb_entropy_parameters(estimator)
+    params, _ = _ansb_parameters(estimator)
     if params is None:
         return NOT_APPLICABLE
     prepared = _prepare_entropy_buffer(estimator)
-    if prepared is NOT_APPLICABLE:
-        return NOT_APPLICABLE
+    if not isinstance(prepared, _PreparedEntropy):
+        return prepared
     k_override, threshold = params
-    return _PreparedAnsbEntropy(prepared.buffer, k_override, threshold)
+    return _PreparedAnsbEntropy(prepared.variable, k_override, threshold)
 
 
 def _global_invoker(method):
+    resolve = method_resolver(method)
+
     def invoke(native, prepared, estimator):
-        buffer = prepared.buffer
-        return getattr(native, method)(buffer.address, buffer.length, buffer.dtype)
+        return resolve(native)(prepared.wire)
 
     return invoke
 
 
 def _local_invoker(method):
-    def invoke(native, prepared, estimator):
-        buffer = prepared.buffer
-        local_nats = empty(buffer.length, dtype=float64)
-        global_nats = getattr(native, method)(
-            buffer.address,
-            int(local_nats.ctypes.data),
-            buffer.length,
-            buffer.dtype,
+    resolve = method_resolver(method)
+
+    def invoke(native, prepared, estimator, scale):
+        local_scaled = empty(prepared.length, dtype=float64)
+        global_scaled = resolve(native)(
+            prepared.wire,
+            int(local_scaled.ctypes.data),
+            scale,
         )
-        return LocalResult(local_nats, global_nats)
+        return LocalResult(local_scaled, global_scaled)
 
     return invoke
 
 
+_BAYES_GLOBAL = method_resolver("discrete_entropy_bayes_global")
+_ANSB_GLOBAL = method_resolver("discrete_entropy_ansb_global")
+_CWJ_GLOBAL = method_resolver("discrete_entropy_chao_wang_jost_global")
+
+
 def _bayes_entropy_global(native, prepared, estimator):
-    buffer = prepared.buffer
-    return native.discrete_entropy_bayes_global(
-        buffer.address,
-        buffer.length,
-        buffer.dtype,
+    return _BAYES_GLOBAL(native)(
+        prepared.wire,
         prepared.alpha_kind,
         prepared.alpha_value,
         prepared.k_override,
@@ -218,53 +181,52 @@ def _bayes_entropy_global(native, prepared, estimator):
 def _ansb_entropy_global(native, prepared, estimator):
     """Run ANSB with Python-owned k_override/undefined guards.
 
-    Native descriptor contract: ``discrete_entropy_ansb_global(address, n,
-    dtype, k_override)`` returns ``(global_nats, n_unique)`` and is safe for
-    ``N == K`` (no coincidences), returning a non-finite value. Python applies
-    the k_override, warns and returns NaN for undefined cases without silently
-    changing results. When the override is known, undefined cases are rejected
-    before invoking native.
+    Native contract: ``discrete_entropy_ansb_global(wire, k_override)`` returns
+    ``(global_nats, (n, k, f1, f2))`` and is safe for ``N == K`` (no
+    coincidences), returning a non-finite value. Python applies the k_override,
+    warns and returns NaN for undefined cases without silently changing
+    results. When the override is known, undefined cases are rejected before
+    invoking native.
     """
-    buffer = prepared.buffer
 
     def invoke(k_override):
-        result = native.discrete_entropy_ansb_global(
-            buffer.address, buffer.length, buffer.dtype, k_override
+        result = _ANSB_GLOBAL(native)(prepared.wire, k_override)
+        global_nats, stats = validate_native_tuple(
+            result, 2, "ANSB entropy", ("global_nats", "stats")
         )
-        return validate_native_tuple(
-            result, 2, "ANSB entropy", ("global_nats", "n_unique")
-        )
+        validate_space_stats(stats, "ANSB entropy")
+        return global_nats, stats
 
-    k_effective = prepared.k_override
-    global_nats = None
-    if k_effective is None:
-        global_nats, k_effective = invoke(None)
-    if warn_ansb_space(buffer.length, k_effective, prepared.threshold):
+    if prepared.k_override is None:
+        global_nats, stats = invoke(None)
+        n = stats[0]
+        k_effective = stats[1]
+        if warn_ansb_space(n, k_effective, prepared.threshold):
+            return float("nan")
+        if n - k_effective < 0:
+            return float("nan")
+        return global_nats
+
+    n = prepared.length
+    if warn_ansb_space(n, prepared.k_override, prepared.threshold):
         return float("nan")
-    if buffer.length - k_effective < 0:
+    if n - prepared.k_override < 0:
         return float("nan")
-    if global_nats is None:
-        global_nats, _ = invoke(k_effective)
+    global_nats, _ = invoke(prepared.k_override)
     return global_nats
 
 
 def _chao_wang_jost_entropy_global(native, prepared, estimator):
-    """Run CWJ with native warning metadata contract.
+    """Run CWJ with Rust warning-metadata contract.
 
-    Native descriptor contract: returns a 3-tuple
-    ``(global_nats, n_singletons, n_doubletons)``; Python owns warning text.
+    Native contract returns ``(global_nats, (n, k, f1, f2))``; Python owns the
+    warning text.
     """
-    buffer = prepared.buffer
-    result = native.discrete_entropy_chao_wang_jost_global(
-        buffer.address, buffer.length, buffer.dtype
+    result = _CWJ_GLOBAL(native)(prepared.wire)
+    global_nats, stats = validate_native_tuple(
+        result, 2, "Chao-Wang-Jost entropy", ("global_nats", "stats")
     )
-    global_nats, f1, f2 = validate_native_tuple(
-        result,
-        3,
-        "Chao-Wang-Jost entropy",
-        ("global_nats", "n_singletons", "n_doubletons"),
-    )
-    warn_cwj_group(f1, f2)
+    warn_cwj_stats(stats)
     return global_nats
 
 
@@ -276,7 +238,7 @@ class _EntropySpec:
     prepare: Callable = _prepare_entropy_buffer
     invoke_global: Callable | None = None
     local_unavailable_error: Callable[[], BaseException] | None = None
-    validate: Callable | None = _validate_entropy_observations
+    validate: Callable | None = _validate_entropy
 
 
 def _build_entropy_specs():
@@ -363,5 +325,6 @@ def register():
                 predicate=_is_single_entropy,
                 validate=spec.validate,
                 local_unavailable_error=spec.local_unavailable_error,
+                scaled_locals=True,
             )
         )

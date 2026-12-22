@@ -11,21 +11,26 @@ from .common import (
     warn_no_common_support,
 )
 from .models import NOT_APPLICABLE
+from .native import method_resolver
+from .preparation import PreparedVariable, prepare_variable
 from .protocol import (
-    NativeArray,
     NativeNames,
     NativeOperation,
-    native_arrays,
     native_names,
     register_operation,
     validate_native_tuple,
 )
 from .validation import (
-    USIZE_MAX,
-    bayes_alpha_kind,
-    count_override,
     is_supported_base,
-    numeric_alpha_value,
+    observation_n_k_pairs,
+    validate_bayes_parameters,
+    validate_observations,
+    validate_supported_base,
+)
+
+_BAYES_NUMERIC_REASON = (
+    "Native Bayes cross-entropy requires a finite non-negative numeric alpha "
+    "representable by the core."
 )
 
 
@@ -41,71 +46,33 @@ def _is_cross_entropy(estimator):
     return len(estimator.data) == 2
 
 
-def _bayes_cross_parameters(alpha, k_param, n_k_pairs):
-    """Validate shared Bayes cross-entropy args; return (params, reason)."""
-    alpha_kind, alpha_raw = bayes_alpha_kind(
-        alpha, numeric_as_float=False, case_mismatch_error=True
+def _bayes_parameters(estimator):
+    pairs = observation_n_k_pairs(estimator, 2) or [(0, 0), (0, 0)]
+    return validate_bayes_parameters(
+        estimator.alpha,
+        estimator.K_param,
+        measure="cross-entropy",
+        k_pairs=pairs,
+        numeric_as_float=False,
+        numeric_reason=_BAYES_NUMERIC_REASON,
+        count_first=False,
     )
-    k_override = count_override(k_param, max_value=USIZE_MAX)
-    if k_override is NotImplemented:
-        return None, "Native Bayes cross-entropy requires a non-negative integer K."
-    if alpha_kind == "value":
-        effective_pairs = [
-            (n, k_override if k_override is not None else k) for n, k in n_k_pairs
-        ]
-        alpha_value = numeric_alpha_value(alpha_raw, effective_pairs)
-        if alpha_value is NotImplemented:
-            return (
-                None,
-                "Native Bayes cross-entropy requires a finite non-negative numeric "
-                "alpha representable by the core.",
-            )
-    else:
-        alpha_value = alpha_raw
-    if k_override == 0 and alpha_kind in ("sch-grass", "min-max"):
-        return (
-            None,
-            "Native Bayes cross-entropy requires a positive K for adaptive alpha.",
-        )
-    return (alpha_kind, alpha_value, k_override), None
-
-
-def _cross_n_k_pairs(estimator):
-    """Return ``(n, k)`` bounds without materializing raw observations."""
-    raw = raw_discrete_inputs(estimator)
-    if raw is None:
-        discrete = getattr(estimator, "_discrete_data", None)
-        if discrete and len(discrete) == 2:
-            return [(int(item.N), int(item.K)) for item in discrete]
-        return None
-    if len(raw) != 2:
-        return None
-    try:
-        p_n, q_n = (len(values) for values in raw)
-    except TypeError:
-        return None
-    max_n = max(p_n, q_n)
-    return [(p_n, max_n), (q_n, max_n)]
 
 
 def _validate_cross_entropy(estimator):
     """Return explicit unsupported reasons for cross-entropy inputs."""
-    if not is_supported_base(estimator.base):
-        return "Native discrete cross-entropy requires a positive base other than 1."
-    raw = raw_discrete_inputs(estimator)
-    if raw is None:
-        return (
-            "Native discrete estimator requires observations, not counts or "
-            "probabilities."
-        )
-    if len(raw) != 2:
-        return "Native discrete cross-entropy requires two data arrays."
-    return None
+    reason = validate_supported_base(estimator.base, measure="discrete cross-entropy")
+    if reason is not None:
+        return reason
+    return validate_observations(
+        estimator,
+        expected_count=2,
+        length_reason="Native discrete cross-entropy requires two data arrays.",
+    )
 
 
 def _validate_bayes_cross_entropy(estimator):
-    pairs = _cross_n_k_pairs(estimator) or [(0, 0), (0, 0)]
-    params, reason = _bayes_cross_parameters(estimator.alpha, estimator.K_param, pairs)
+    params, reason = _bayes_parameters(estimator)
     if params is None:
         return reason
     return _validate_cross_entropy(estimator)
@@ -113,8 +80,8 @@ def _validate_bayes_cross_entropy(estimator):
 
 @dataclass(frozen=True)
 class _PreparedCrossEntropy:
-    p: NativeArray
-    q: NativeArray
+    p: PreparedVariable
+    q: PreparedVariable
 
 
 @dataclass(frozen=True)
@@ -130,43 +97,44 @@ def _prepare_cross_descriptors(estimator):
         return NOT_APPLICABLE
     if not is_supported_base(estimator.base):
         return NOT_APPLICABLE
-    descriptors = native_arrays(raw)
-    if descriptors is None:
-        return NOT_APPLICABLE
-    return _PreparedCrossEntropy(*descriptors)
+    prepared_p = prepare_variable(raw[0])
+    if not isinstance(prepared_p, PreparedVariable):
+        return prepared_p
+    prepared_q = prepare_variable(raw[1])
+    if not isinstance(prepared_q, PreparedVariable):
+        return prepared_q
+    return _PreparedCrossEntropy(prepared_p, prepared_q)
 
 
 def _prepare_bayes_cross_entropy(estimator):
-    pairs = _cross_n_k_pairs(estimator) or [(0, 0), (0, 0)]
-    params, _ = _bayes_cross_parameters(estimator.alpha, estimator.K_param, pairs)
+    params, _ = _bayes_parameters(estimator)
     if params is None:
         return NOT_APPLICABLE
     prepared = _prepare_cross_descriptors(estimator)
-    if prepared is NOT_APPLICABLE:
-        return NOT_APPLICABLE
+    if not isinstance(prepared, _PreparedCrossEntropy):
+        return prepared
     alpha_kind, alpha_value, k_override = params
     return _PreparedBayesCrossEntropy(
-        prepared.p, prepared.q, alpha_kind, alpha_value, k_override
+        prepared.p,
+        prepared.q,
+        alpha_kind,
+        alpha_value,
+        k_override,
     )
 
 
 def _cross_entropy_global_invoker(method, *, with_bayes_args=False):
+    resolve = method_resolver(method)
+
     def invoke(native, prepared, estimator):
-        args = (
-            prepared.p.address,
-            prepared.p.length,
-            prepared.p.dtype,
-            prepared.q.address,
-            prepared.q.length,
-            prepared.q.dtype,
-        )
+        args = (prepared.p.wire, prepared.q.wire)
         if with_bayes_args:
             args += (
                 prepared.alpha_kind,
                 prepared.alpha_value,
                 prepared.k_override,
             )
-        result = getattr(native, method)(*args)
+        result = resolve(native)(*args)
         global_nats, common_support = validate_native_tuple(
             result, 2, method, ("global_nats", "common_support")
         )

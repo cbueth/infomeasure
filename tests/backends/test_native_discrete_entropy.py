@@ -27,11 +27,18 @@ from numpy.testing import assert_allclose
 
 import infomeasure as im
 from infomeasure.backends import common
+from infomeasure.backends.descriptors import (
+    discrete_array_descriptor,
+    typed_array_descriptor,
+)
 from infomeasure.estimators import entropy as entropy_module
 from infomeasure.utils.exceptions import UnsupportedBackendOperationError
 
 
 DATA = array([1, 1, 2, 3, 3, 4, 5], dtype=int64)
+NON_CONTIGUOUS_2D = array([[0, 1, 2], [3, 4, 5], [3, 4, 5], [0, 1, 2]], dtype=int64)[
+    :, ::2
+]
 COINCIDENCES = array([1, 1, 2, 3], dtype=int64)
 UNIQUE = array([1, 2, 3, 4, 5], dtype=int64)
 LOCAL_ENTROPY_CASES = (
@@ -220,56 +227,58 @@ def test_native_entropy_capabilities_and_direct_abi(require_native):
         assert not hasattr(require_native, f"discrete_entropy_{approach}")
         assert callable(getattr(require_native, f"discrete_entropy_{approach}_global"))
 
-    address = int(DATA.ctypes.data)
-    dtype = DATA.dtype.str
+    wire = (discrete_array_descriptor(DATA).wire,)
     for approach in LOCAL_APPROACHES:
         global_fn = getattr(require_native, f"discrete_entropy_{approach}_global")
         local_fn = getattr(require_native, f"discrete_entropy_{approach}_local")
-        assert global_fn(address, len(DATA), dtype) == pytest.approx(
-            _python_entropy(DATA, approach)
-        )
-        local_nats = zeros(len(DATA), dtype=float64)
-        assert local_fn(address, int(local_nats.ctypes.data), len(DATA), dtype) is None
-        assert_allclose(local_nats, _python_entropy_local(DATA, approach))
+        assert global_fn(wire) == pytest.approx(_python_entropy(DATA, approach))
+        local_scaled = zeros(len(DATA), dtype=float64)
+        global_scaled = local_fn(wire, int(local_scaled.ctypes.data), 1.0)
+        assert isinstance(global_scaled, float)
+        assert global_scaled == pytest.approx(_python_entropy(DATA, approach))
+        assert_allclose(local_scaled, _python_entropy_local(DATA, approach))
 
     for approach in ("bonachela", "chao_shen"):
-        value = getattr(require_native, f"discrete_entropy_{approach}_global")(
-            address, len(DATA), dtype
-        )
+        value = getattr(require_native, f"discrete_entropy_{approach}_global")(wire)
         assert isinstance(value, float)
         assert value == pytest.approx(_python_entropy(DATA, approach))
 
-    cwj_value, f1, f2 = require_native.discrete_entropy_chao_wang_jost_global(
-        address, len(DATA), dtype
-    )
+    cwj_value, stats = require_native.discrete_entropy_chao_wang_jost_global(wire)
     assert cwj_value == pytest.approx(_python_entropy(DATA, "chao_wang_jost"))
-    assert (f1, f2) == (3, 2)
+    assert stats[0] == len(DATA)
+    assert stats[1] == 5
+    assert (stats[2], stats[3]) == (3, 2)
 
-    coincidences_address = int(COINCIDENCES.ctypes.data)
-    ansb_value, n_unique = require_native.discrete_entropy_ansb_global(
-        coincidences_address, len(COINCIDENCES), COINCIDENCES.dtype.str, None
+    coincidences_wire = (discrete_array_descriptor(COINCIDENCES).wire,)
+    ansb_value, stats = require_native.discrete_entropy_ansb_global(
+        coincidences_wire, None
     )
-    assert n_unique == 3
+    assert stats[0] == len(COINCIDENCES)
+    assert stats[1] == 3
     assert ansb_value == pytest.approx(
         _python_entropy(COINCIDENCES, "ansb", undersampled=10)
     )
-    unique_address = int(UNIQUE.ctypes.data)
-    undefined_value, unique_count = require_native.discrete_entropy_ansb_global(
-        unique_address, len(UNIQUE), UNIQUE.dtype.str, None
+    unique_wire = (discrete_array_descriptor(UNIQUE).wire,)
+    undefined_value, stats = require_native.discrete_entropy_ansb_global(
+        unique_wire, None
     )
     assert math.isnan(undefined_value)
-    assert unique_count == len(UNIQUE)
+    assert stats[0] == len(UNIQUE)
+    assert stats[1] == len(UNIQUE)
 
     assert require_native.discrete_entropy_bayes_global(
-        address, len(DATA), dtype, "laplace", 0.0, 4
+        wire, "laplace", 0.0, 4
     ) == pytest.approx(_python_entropy(DATA, "bayes", alpha="laplace", K=4))
 
-    with pytest.raises(ValueError, match="Unsupported raw integer buffer dtype"):
-        require_native.discrete_entropy_shrink_global(address, len(DATA), "<f8")
+    float_wire = (typed_array_descriptor(array([1.0, 2.0])).wire,)
+    with pytest.raises(ValueError, match="Unsupported discrete label dtype"):
+        require_native.discrete_entropy_shrink_global(float_wire)
     with pytest.raises(ValueError, match="must not be empty"):
-        require_native.discrete_entropy_zhang_global(address, 0, dtype)
+        require_native.discrete_entropy_zhang_global(
+            ((int(DATA.ctypes.data), 0, 1, 5, 8, 0),)
+        )
     with pytest.raises(ValueError, match="must not be null"):
-        require_native.discrete_entropy_grassberger_global(0, 1, dtype)
+        require_native.discrete_entropy_grassberger_global(((0, 1, 1, 5, 8, 0),))
 
 
 @pytest.mark.parametrize("approach,kwargs", LOCAL_ENTROPY_CASES)
@@ -691,12 +700,11 @@ def test_native_entropy_unsupported_inputs_fall_back_to_python(
         array([1.0, 2.0, 1.0, 3.0]),
         array([1.0, nan, 2.0, nan, 1.0]),
         array([1 + 1j, 2 + 0j, 1 + 1j], dtype=complex128),
-        DATA[::2],
         _unaligned_int32(),
-        array([[0, 3], [4, 4], [4, 4], [0, 3]], dtype=int64),
+        NON_CONTIGUOUS_2D,
         (
             array([1, 2, 1, 2], dtype=int64),
-            array([4, 4, 5, 5], dtype=int64),
+            NON_CONTIGUOUS_2D,
         ),
     ]
     for data in cases:
@@ -784,7 +792,7 @@ def test_native_entropy_runtime_error_does_not_fallback(monkeypatch):
     class BrokenNative(FakeLazyNative):
         CAPABILITIES = ("entropy.discrete.shrink.global",)
 
-        def discrete_entropy_shrink_global(self, address, n, dtype):
+        def discrete_entropy_shrink_global(self, data):
             raise RuntimeError("native shrink failure")
 
     native = BrokenNative()
