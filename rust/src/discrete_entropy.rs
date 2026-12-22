@@ -1,35 +1,62 @@
 // SPDX-FileCopyrightText: 2026 Carlson Büth <code@cbueth.de>
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use infomeasure::estimators::approaches::discrete::bayes::AlphaParam;
+use infomeasure::estimators::approaches::discrete::discrete_utils::count_frequencies_slice;
 use infomeasure::estimators::entropy::Entropy;
 use infomeasure::estimators::traits::GlobalValue;
 use ndarray::Array1;
-use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-use crate::common::{normalize_raw_buffer, read_data, write_locals};
+use crate::common::{counts_from_frequencies, normalize_raw_buffer, parse_alpha, write_locals};
 
 pub(crate) const CAPABILITIES: &[&str] = &[
     "entropy.discrete.mle.global",
     "entropy.discrete.mle.local",
-    "entropy.discrete.miller_madow",
-    "entropy.discrete.shrink",
-    "entropy.discrete.grassberger",
-    "entropy.discrete.zhang",
-    "entropy.discrete.ansb",
-    "entropy.discrete.bonachela",
-    "entropy.discrete.chao_shen",
-    "entropy.discrete.chao_wang_jost",
-    "entropy.discrete.bayes",
+    "entropy.discrete.miller_madow.global",
+    "entropy.discrete.miller_madow.local",
+    "entropy.discrete.shrink.global",
+    "entropy.discrete.shrink.local",
+    "entropy.discrete.grassberger.global",
+    "entropy.discrete.grassberger.local",
+    "entropy.discrete.zhang.global",
+    "entropy.discrete.zhang.local",
+    "entropy.discrete.bonachela.global",
+    "entropy.discrete.chao_shen.global",
+    "entropy.discrete.chao_wang_jost.global",
+    "entropy.discrete.bayes.global",
+    "entropy.discrete.ansb.global",
 ];
 
-/// Calculate global discrete maximum-likelihood entropy from one raw label
-/// buffer.
-///
-/// The buffer descriptor is validated and normalized in Rust. The core
-/// borrowed-slice global-only constructor avoids an observation copy; dense
-/// normalized codes use the known-alphabet fast path.
+macro_rules! discrete_global {
+    ($name:ident, $borrowed:ident, $borrowed_alphabet:ident) => {
+        #[pyfunction]
+        fn $name(data_ptr: usize, n: usize, dtype: &str) -> PyResult<f64> {
+            let normalized = normalize_raw_buffer(data_ptr, n, dtype)?;
+            let codes = normalized.codes.as_slice();
+            let estimator = match normalized.alphabet {
+                Some(alphabet) => Entropy::$borrowed_alphabet(codes, alphabet),
+                None => Entropy::$borrowed(codes),
+            };
+            Ok(estimator.global_value())
+        }
+    };
+}
+
+macro_rules! discrete_local {
+    ($name:ident, $builder:ident) => {
+        #[pyfunction]
+        fn $name(data_ptr: usize, local_ptr: usize, n: usize, dtype: &str) -> PyResult<()> {
+            let normalized = normalize_raw_buffer(data_ptr, n, dtype)?;
+            let codes = normalized.codes.into_owned();
+            let estimator = Entropy::$builder(Array1::from_vec(codes));
+            write_locals(&estimator, local_ptr, n)?;
+            Ok(())
+        }
+    };
+}
+
+// --- Maximum-likelihood -----------------------------------------------------
+
 #[pyfunction]
 fn discrete_entropy_mle_global(data_ptr: usize, n: usize, dtype: &str) -> PyResult<f64> {
     let normalized = normalize_raw_buffer(data_ptr, n, dtype)?;
@@ -41,9 +68,6 @@ fn discrete_entropy_mle_global(data_ptr: usize, n: usize, dtype: &str) -> PyResu
     Ok(estimator.global_value())
 }
 
-/// Calculate local discrete maximum-likelihood entropy into the caller-owned
-/// output buffer. Returns ``None`` so the Python protocol derives the global
-/// value from the same local values (matching the local-first contract).
 #[pyfunction]
 fn discrete_entropy_mle_local(
     data_ptr: usize,
@@ -58,98 +82,153 @@ fn discrete_entropy_mle_local(
     Ok(())
 }
 
-#[pyfunction]
-fn discrete_entropy_miller_madow(data_ptr: usize, local_ptr: usize, n: usize) -> PyResult<f64> {
-    let estimator = Entropy::new_miller_madow(read_data(data_ptr, n)?);
-    write_locals(&estimator, local_ptr, n)?;
-    Ok(estimator.global_value())
-}
+// --- Bias-corrected / Bayesian / coverage estimators ------------------------
 
-#[pyfunction]
-fn discrete_entropy_shrink(data_ptr: usize, local_ptr: usize, n: usize) -> PyResult<f64> {
-    let estimator = Entropy::new_shrink(read_data(data_ptr, n)?);
-    write_locals(&estimator, local_ptr, n)?;
-    Ok(estimator.global_value())
-}
+discrete_global!(
+    discrete_entropy_miller_madow_global,
+    new_miller_madow_from_slice,
+    new_miller_madow_from_slice_with_alphabet
+);
+discrete_local!(discrete_entropy_miller_madow_local, new_miller_madow);
 
-#[pyfunction]
-fn discrete_entropy_grassberger(data_ptr: usize, local_ptr: usize, n: usize) -> PyResult<f64> {
-    let estimator = Entropy::new_grassberger(read_data(data_ptr, n)?);
-    write_locals(&estimator, local_ptr, n)?;
-    Ok(estimator.global_value())
-}
+discrete_global!(
+    discrete_entropy_shrink_global,
+    new_shrink_from_slice,
+    new_shrink_from_slice_with_alphabet
+);
+discrete_local!(discrete_entropy_shrink_local, new_shrink);
 
-#[pyfunction]
-fn discrete_entropy_zhang(data_ptr: usize, local_ptr: usize, n: usize) -> PyResult<f64> {
-    let estimator = Entropy::new_zhang(read_data(data_ptr, n)?);
-    write_locals(&estimator, local_ptr, n)?;
-    Ok(estimator.global_value())
-}
+discrete_global!(
+    discrete_entropy_grassberger_global,
+    new_grassberger_from_slice,
+    new_grassberger_from_slice_with_alphabet
+);
+discrete_local!(discrete_entropy_grassberger_local, new_grassberger);
 
-#[pyfunction]
-fn discrete_entropy_bonachela(data_ptr: usize, n: usize) -> PyResult<f64> {
-    Ok(Entropy::new_bonachela(read_data(data_ptr, n)?).global_value())
-}
+discrete_global!(
+    discrete_entropy_zhang_global,
+    new_zhang_from_slice,
+    new_zhang_from_slice_with_alphabet
+);
+discrete_local!(discrete_entropy_zhang_local, new_zhang);
 
-#[pyfunction]
-fn discrete_entropy_chao_shen(data_ptr: usize, n: usize) -> PyResult<f64> {
-    Ok(Entropy::new_chao_shen(read_data(data_ptr, n)?).global_value())
-}
+discrete_global!(
+    discrete_entropy_bonachela_global,
+    new_bonachela_from_slice,
+    new_bonachela_from_slice_with_alphabet
+);
 
-#[pyfunction]
-fn discrete_entropy_chao_wang_jost(data_ptr: usize, n: usize) -> PyResult<f64> {
-    Ok(Entropy::new_chao_wang_jost(read_data(data_ptr, n)?).global_value())
-}
+discrete_global!(
+    discrete_entropy_chao_shen_global,
+    new_chao_shen_from_slice,
+    new_chao_shen_from_slice_with_alphabet
+);
 
+/// Calculate global Chao-Wang-Jost entropy and report the singleton/doubleton
+/// frequencies `(global_nats, n_singletons, n_doubletons)`.
 #[pyfunction]
-fn discrete_entropy_bayes(
+fn discrete_entropy_chao_wang_jost_global(
     data_ptr: usize,
     n: usize,
+    dtype: &str,
+) -> PyResult<(f64, usize, usize)> {
+    let normalized = normalize_raw_buffer(data_ptr, n, dtype)?;
+    let codes = normalized.codes.as_slice();
+    let frequencies = count_frequencies_slice(codes);
+    let mut n_singletons = 0usize;
+    let mut n_doubletons = 0usize;
+    for &count in frequencies.values() {
+        if count == 1 {
+            n_singletons += 1;
+        } else if count == 2 {
+            n_doubletons += 1;
+        }
+    }
+    let support = counts_from_frequencies(frequencies, "Chao-Wang-Jost")?;
+    let estimator = Entropy::new_chao_wang_jost_from_counts(&support);
+    Ok((estimator.global_value(), n_singletons, n_doubletons))
+}
+
+/// Calculate global Bayesian entropy with the requested Dirichlet prior and
+/// optional support-size override.
+#[pyfunction]
+fn discrete_entropy_bayes_global(
+    data_ptr: usize,
+    n: usize,
+    dtype: &str,
     alpha_kind: &str,
     alpha_value: f64,
     k_override: Option<usize>,
 ) -> PyResult<f64> {
-    let alpha = match alpha_kind {
-        "value" => AlphaParam::Value(alpha_value),
-        "jeffrey" => AlphaParam::Jeffrey,
-        "laplace" => AlphaParam::Laplace,
-        "sch-grass" => AlphaParam::SchGrass,
-        "min-max" => AlphaParam::MinMax,
-        _ => {
-            return Err(PyValueError::new_err(format!(
-                "Unknown Bayes alpha kind {alpha_kind:?}."
-            )));
+    let alpha = parse_alpha(alpha_kind, alpha_value)?;
+    let normalized = normalize_raw_buffer(data_ptr, n, dtype)?;
+    let codes = normalized.codes.as_slice();
+    let estimator = match normalized.alphabet {
+        Some(alphabet) => {
+            Entropy::new_bayes_from_slice_with_alphabet(codes, alphabet, alpha, k_override)
         }
+        None => Entropy::new_bayes_from_slice(codes, alpha, k_override),
     };
-    Ok(Entropy::new_bayes(read_data(data_ptr, n)?, alpha, k_override).global_value())
+    Ok(estimator.global_value())
 }
 
+/// Calculate global ANSB entropy and report the observed alphabet size
+/// `(global_nats, n_unique)`.
+///
+/// The Python adapter owns warning emission and the undefined/no-coincidence
+/// decision. Returning NaN without invoking the core for non-positive
+/// coincidences keeps the core's process-wide stderr warnings suppressed.
 #[pyfunction]
-fn discrete_entropy_ansb(
+fn discrete_entropy_ansb_global(
     data_ptr: usize,
     n: usize,
+    dtype: &str,
     k_override: Option<usize>,
-    undersampled_threshold: f64,
-) -> PyResult<f64> {
-    Ok(Entropy::new_ansb_with_threshold(
-        read_data(data_ptr, n)?,
-        k_override,
-        undersampled_threshold,
-    )
-    .global_value())
+) -> PyResult<(f64, usize)> {
+    let normalized = normalize_raw_buffer(data_ptr, n, dtype)?;
+    let codes = normalized.codes.as_slice();
+    let frequencies = count_frequencies_slice(codes);
+    let n_unique = frequencies.len();
+    let k_effective = k_override.unwrap_or(n_unique);
+    if n <= k_effective {
+        return Ok((f64::NAN, n_unique));
+    }
+    let support = counts_from_frequencies(frequencies, "ANSB")?;
+    let estimator =
+        Entropy::new_ansb_from_counts_with_threshold(&support, k_override, f64::INFINITY);
+    Ok((estimator.global_value(), n_unique))
 }
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(discrete_entropy_mle_global, module)?)?;
     module.add_function(wrap_pyfunction!(discrete_entropy_mle_local, module)?)?;
-    module.add_function(wrap_pyfunction!(discrete_entropy_miller_madow, module)?)?;
-    module.add_function(wrap_pyfunction!(discrete_entropy_shrink, module)?)?;
-    module.add_function(wrap_pyfunction!(discrete_entropy_grassberger, module)?)?;
-    module.add_function(wrap_pyfunction!(discrete_entropy_zhang, module)?)?;
-    module.add_function(wrap_pyfunction!(discrete_entropy_ansb, module)?)?;
-    module.add_function(wrap_pyfunction!(discrete_entropy_bonachela, module)?)?;
-    module.add_function(wrap_pyfunction!(discrete_entropy_chao_shen, module)?)?;
-    module.add_function(wrap_pyfunction!(discrete_entropy_chao_wang_jost, module)?)?;
-    module.add_function(wrap_pyfunction!(discrete_entropy_bayes, module)?)?;
+    module.add_function(wrap_pyfunction!(
+        discrete_entropy_miller_madow_global,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(
+        discrete_entropy_miller_madow_local,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(discrete_entropy_shrink_global, module)?)?;
+    module.add_function(wrap_pyfunction!(discrete_entropy_shrink_local, module)?)?;
+    module.add_function(wrap_pyfunction!(
+        discrete_entropy_grassberger_global,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(
+        discrete_entropy_grassberger_local,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(discrete_entropy_zhang_global, module)?)?;
+    module.add_function(wrap_pyfunction!(discrete_entropy_zhang_local, module)?)?;
+    module.add_function(wrap_pyfunction!(discrete_entropy_bonachela_global, module)?)?;
+    module.add_function(wrap_pyfunction!(discrete_entropy_chao_shen_global, module)?)?;
+    module.add_function(wrap_pyfunction!(
+        discrete_entropy_chao_wang_jost_global,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(discrete_entropy_bayes_global, module)?)?;
+    module.add_function(wrap_pyfunction!(discrete_entropy_ansb_global, module)?)?;
     Ok(())
 }
