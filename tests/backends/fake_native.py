@@ -1,9 +1,8 @@
 """Stub native extension for lazy preparation protocol tests.
 
-It deliberately does not use NumPy's ``unique`` or the production
-``factorize_discrete`` helper: the stub stands in for Rust calculation work and
-reads borrowed buffers directly.  Production Python preparation is therefore
-observable separately (and must remain O(1)).
+The stub stands in for Rust calculation work and reads borrowed typed
+descriptors directly. Production Python preparation stays observable separately
+and must remain O(1).
 """
 
 import ctypes
@@ -11,22 +10,41 @@ import math
 
 from scipy.special import digamma
 
+from infomeasure.backends.descriptors import DTypeCode, FOREIGN_ENDIAN_FLAG
+
 _EULER_GAMMA = 0.5772156649015329
 _CTYPES = {
-    "<i8": ctypes.c_int64,
-    "=i8": ctypes.c_int64,
-    "|i1": ctypes.c_int8,
-    "<i1": ctypes.c_int8,
-    "<i2": ctypes.c_int16,
-    "<i4": ctypes.c_int32,
-    "<u1": ctypes.c_uint8,
-    "<u2": ctypes.c_uint16,
-    "<u4": ctypes.c_uint32,
-    "<u8": ctypes.c_uint64,
-    "<f4": ctypes.c_float,
-    "<f8": ctypes.c_double,
-    "=f8": ctypes.c_double,
+    int(DTypeCode.BOOL): ctypes.c_uint8,
+    int(DTypeCode.INT8): ctypes.c_int8,
+    int(DTypeCode.INT16): ctypes.c_int16,
+    int(DTypeCode.INT32): ctypes.c_int32,
+    int(DTypeCode.INT64): ctypes.c_int64,
+    int(DTypeCode.UINT8): ctypes.c_uint8,
+    int(DTypeCode.UINT16): ctypes.c_uint16,
+    int(DTypeCode.UINT32): ctypes.c_uint32,
+    int(DTypeCode.UINT64): ctypes.c_uint64,
+    int(DTypeCode.FLOAT32): ctypes.c_float,
+    int(DTypeCode.FLOAT64): ctypes.c_double,
 }
+_LEGACY_CTYPES = {
+    ("b", 1): ctypes.c_uint8,
+    ("i", 1): ctypes.c_int8,
+    ("i", 2): ctypes.c_int16,
+    ("i", 4): ctypes.c_int32,
+    ("i", 8): ctypes.c_int64,
+    ("u", 1): ctypes.c_uint8,
+    ("u", 2): ctypes.c_uint16,
+    ("u", 4): ctypes.c_uint32,
+    ("u", 8): ctypes.c_uint64,
+    ("f", 4): ctypes.c_float,
+    ("f", 8): ctypes.c_double,
+}
+
+
+def _legacy_ctype(dtype_string):
+    kind = dtype_string[1]
+    itemsize = int(dtype_string[2:])
+    return _LEGACY_CTYPES[(kind, itemsize)]
 
 
 def _counts(values):
@@ -34,6 +52,15 @@ def _counts(values):
     for value in values:
         counts[value] = counts.get(value, 0) + 1
     return counts
+
+
+def _space_stats(values):
+    counts = _counts(values)
+    n = len(values)
+    k = len(counts)
+    f1 = sum(1 for count in counts.values() if count == 1)
+    f2 = sum(1 for count in counts.values() if count == 2)
+    return (n, k, f1, f2)
 
 
 def _entropy_nats(values):
@@ -282,15 +309,69 @@ def _space_singleton_stats(series, cond=None):
     )
 
 
+def _scaled_values(values, scale):
+    if scale == 1.0:
+        return list(values)
+    if scale == 0.0:
+        return [value if not math.isfinite(value) else 0.0 for value in values]
+    return [value * scale for value in values]
+
+
 class _FakeNativeBase:
-    def _values(self, address, n, dtype):
-        ctype = _CTYPES[dtype]
-        buf = (ctype * n).from_address(address)
-        return list(buf)
+    @staticmethod
+    def _is_descriptor(value):
+        return (
+            isinstance(value, tuple) and len(value) == 6 and isinstance(value[0], int)
+        )
+
+    @staticmethod
+    def _group_descriptors(group):
+        if _FakeNativeBase._is_descriptor(group):
+            return [group]
+        return list(group)
 
     def _descriptor_values(self, descriptor):
-        address, length, dtype = descriptor
-        return self._values(address, length, dtype)
+        if len(descriptor) == 3:
+            address, length, dtype = descriptor
+            ctype = _legacy_ctype(dtype)
+            itemsize = ctypes.sizeof(ctype)
+            return [
+                ctype.from_address(address + index * itemsize).value
+                for index in range(length)
+            ]
+        address, rows, cols, dtype_code, row_stride, col_stride = descriptor
+        ctype = _CTYPES[dtype_code & ~FOREIGN_ENDIAN_FLAG]
+        return [
+            ctype.from_address(address + i * row_stride + j * col_stride).value
+            for i in range(rows)
+            for j in range(cols)
+        ]
+
+    def _group_rows(self, group):
+        descriptors = self._group_descriptors(group)
+        rows = descriptors[0][1]
+        total_cols = sum(descriptor[2] for descriptor in descriptors)
+        if total_cols == 1:
+            address, _, _, dtype_code, row_stride, _ = descriptors[0]
+            ctype = _CTYPES[dtype_code & ~FOREIGN_ENDIAN_FLAG]
+            return [
+                ctype.from_address(address + index * row_stride).value
+                for index in range(rows)
+            ]
+        result = []
+        for index in range(rows):
+            row = []
+            for descriptor in descriptors:
+                address, _, cols, dtype_code, row_stride, col_stride = descriptor
+                ctype = _CTYPES[dtype_code & ~FOREIGN_ENDIAN_FLAG]
+                for col in range(cols):
+                    row.append(
+                        ctype.from_address(
+                            address + index * row_stride + col * col_stride
+                        ).value
+                    )
+            result.append(tuple(row))
+        return result
 
     def _series_values(self, series_args):
         return [self._descriptor_values(descriptor) for descriptor in series_args]
@@ -303,9 +384,23 @@ class _FakeNativeBase:
         for index, value in enumerate(local_nats):
             out[index] = value
 
+    def _write_scaled_local(self, local_address, local_nats, scale):
+        if hasattr(self, "local_scales"):
+            self.local_scales.append(scale)
+        scaled = _scaled_values(local_nats, scale)
+        self._write_local(local_address, len(scaled), scaled)
+        count = len(local_nats)
+        if scale == 0.0:
+            return sum(scaled) / count if count else float("nan")
+        if scale == 1.0:
+            return sum(local_nats) / count if count else float("nan")
+        return sum(local_nats) / count * scale if count else float("nan")
+
 
 class FakeLazyNative(_FakeNativeBase):
-    """Fake binding: descriptor entropy/cross APIs plus legacy flat MI/CMI."""
+    """Fake binding for descriptor entropy/cross APIs and MI/CMI descriptors."""
+
+    BINDING_API_VERSION = 2
 
     CAPABILITIES = (
         "entropy.discrete.mle.global",
@@ -379,109 +474,107 @@ class FakeLazyNative(_FakeNativeBase):
         self.cmi_bayes_args = None
         self.legacy_mi_calls = 0
         self.legacy_cmi_calls = 0
+        self.local_scales = []
 
-    # --- New descriptor entropy API ---
-    def discrete_entropy_mle_global(self, address, n, dtype):
+    # --- Descriptor entropy API ---
+    def discrete_entropy_mle_global(self, data):
         self.global_calls += 1
-        return _entropy_nats(self._values(address, n, dtype))
+        return _entropy_nats(self._group_rows(data))
 
-    def discrete_entropy_mle_local(self, address, local_address, n, dtype):
+    def discrete_entropy_mle_local(self, data, local_address, scale):
         self.local_calls += 1
-        values = self._values(address, n, dtype)
-        self._write_local(local_address, n, _local_entropy_nats(values))
-        # Return None: the protocol must derive global from locals.
-        return None
+        values = self._group_rows(data)
+        return self._write_scaled_local(
+            local_address, _local_entropy_nats(values), scale
+        )
 
-    def discrete_entropy_miller_madow_global(self, address, n, dtype):
+    def discrete_entropy_miller_madow_global(self, data):
         self.mm_global_calls += 1
-        values = self._values(address, n, dtype)
+        values = self._group_rows(data)
         counts = _counts(values)
-        correction = (len(counts) - 1) / (2 * n)
+        correction = (len(counts) - 1) / (2 * len(values))
         return _entropy_nats(values) + correction
 
-    def discrete_entropy_miller_madow_local(self, address, local_address, n, dtype):
+    def discrete_entropy_miller_madow_local(self, data, local_address, scale):
         self.mm_local_calls += 1
-        values = self._values(address, n, dtype)
+        values = self._group_rows(data)
         counts = _counts(values)
-        correction = (len(counts) - 1) / (2 * n)
+        correction = (len(counts) - 1) / (2 * len(values))
         local = [value + correction for value in _local_entropy_nats(values)]
-        self._write_local(local_address, n, local)
-        return None
+        return self._write_scaled_local(local_address, local, scale)
 
-    def discrete_entropy_shrink_global(self, address, n, dtype):
+    def discrete_entropy_shrink_global(self, data):
         self.shrink_global_calls += 1
-        return _shrink_entropy_nats(self._values(address, n, dtype))
+        return _shrink_entropy_nats(self._group_rows(data))
 
-    def discrete_entropy_shrink_local(self, address, local_address, n, dtype):
+    def discrete_entropy_shrink_local(self, data, local_address, scale):
         self.shrink_local_calls += 1
-        values = self._values(address, n, dtype)
-        self._write_local(local_address, n, _shrink_local_nats(values))
-        return None
+        values = self._group_rows(data)
+        return self._write_scaled_local(
+            local_address, _shrink_local_nats(values), scale
+        )
 
-    def discrete_entropy_grassberger_global(self, address, n, dtype):
+    def discrete_entropy_grassberger_global(self, data):
         self.grassberger_global_calls += 1
-        return _grassberger_entropy_nats(self._values(address, n, dtype))
+        return _grassberger_entropy_nats(self._group_rows(data))
 
-    def discrete_entropy_grassberger_local(self, address, local_address, n, dtype):
+    def discrete_entropy_grassberger_local(self, data, local_address, scale):
         self.grassberger_local_calls += 1
-        values = self._values(address, n, dtype)
-        self._write_local(local_address, n, _grassberger_local_nats(values))
-        return None
+        values = self._group_rows(data)
+        return self._write_scaled_local(
+            local_address, _grassberger_local_nats(values), scale
+        )
 
-    def discrete_entropy_zhang_global(self, address, n, dtype):
+    def discrete_entropy_zhang_global(self, data):
         self.zhang_global_calls += 1
-        return _zhang_entropy_nats(self._values(address, n, dtype))
+        return _zhang_entropy_nats(self._group_rows(data))
 
-    def discrete_entropy_zhang_local(self, address, local_address, n, dtype):
+    def discrete_entropy_zhang_local(self, data, local_address, scale):
         self.zhang_local_calls += 1
-        values = self._values(address, n, dtype)
-        self._write_local(local_address, n, _zhang_local_nats(values))
-        return None
+        values = self._group_rows(data)
+        return self._write_scaled_local(local_address, _zhang_local_nats(values), scale)
 
-    def discrete_entropy_bonachela_global(self, address, n, dtype):
+    def discrete_entropy_bonachela_global(self, data):
         self.global_calls += 1
         return 1.0
 
-    def discrete_entropy_chao_shen_global(self, address, n, dtype):
+    def discrete_entropy_chao_shen_global(self, data):
         self.chao_shen_global_calls += 1
-        return _chao_shen_entropy_nats(self._values(address, n, dtype))
+        return _chao_shen_entropy_nats(self._group_rows(data))
 
-    def discrete_entropy_bayes_global(
-        self, address, n, dtype, alpha_kind, alpha_value, k_override
-    ):
+    def discrete_entropy_bayes_global(self, data, alpha_kind, alpha_value, k_override):
         self.bayes_entropy_calls += 1
         self.bayes_entropy_args = (alpha_kind, alpha_value, k_override)
         return 1.25
 
-    def discrete_entropy_ansb_global(self, address, n, dtype, k_override):
-        """Returns (global_nats, n_unique); safe (NaN) for no coincidences."""
+    def discrete_entropy_ansb_global(self, data, k_override):
+        """Returns (global_nats, (n, k, f1, f2)); safe (NaN) for no coincidences."""
         self.ansb_global_calls += 1
-        values = self._values(address, n, dtype)
-        n_unique = len(_counts(values))
+        values = self._group_rows(data)
+        stats = _space_stats(values)
+        n, n_unique = stats[0], stats[1]
         k_effective = k_override if k_override is not None else n_unique
-        return _ansb_entropy_nats(n, k_effective), n_unique
+        return _ansb_entropy_nats(n, k_effective), stats
 
-    def discrete_entropy_chao_wang_jost_global(self, address, n, dtype):
-        """Returns (global_nats, n_singletons, n_doubletons)."""
+    def discrete_entropy_chao_wang_jost_global(self, data):
+        """Returns (global_nats, (n, k, f1, f2))."""
         self.cwj_global_calls += 1
-        return _cwj_entropy_nats(self._values(address, n, dtype))
+        values = self._group_rows(data)
+        value, _, _ = _cwj_entropy_nats(values)
+        return value, _space_stats(values)
 
-    # --- New descriptor cross-entropy API ---
-    def discrete_cross_entropy_mle_global(
-        self, p_address, p_n, p_dtype, q_address, q_n, q_dtype
-    ):
+    # --- Descriptor cross-entropy API ---
+    def discrete_cross_entropy_mle_global(self, p_data, q_data):
         self.cross_global_calls += 1
         return _cross_entropy_nats(
-            self._values(p_address, p_n, p_dtype),
-            self._values(q_address, q_n, q_dtype),
+            self._group_rows(p_data),
+            self._group_rows(q_data),
         )
 
-    def discrete_cross_entropy_miller_madow_global(
-        self, p_address, p_n, p_dtype, q_address, q_n, q_dtype
-    ):
+    def discrete_cross_entropy_miller_madow_global(self, p_data, q_data):
         self.cross_mm_global_calls += 1
-        p_values = self._values(p_address, p_n, p_dtype)
-        q_values = self._values(q_address, q_n, q_dtype)
+        p_values = self._group_rows(p_data)
+        q_values = self._group_rows(q_data)
         value, common_support = _cross_entropy_nats(p_values, q_values)
         if not common_support:
             return 0.0, False
@@ -492,12 +585,8 @@ class FakeLazyNative(_FakeNativeBase):
 
     def discrete_cross_entropy_bayes_global(
         self,
-        p_address,
-        p_n,
-        p_dtype,
-        q_address,
-        q_n,
-        q_dtype,
+        p_data,
+        q_data,
         alpha_kind,
         alpha_value,
         k_override,
@@ -506,7 +595,7 @@ class FakeLazyNative(_FakeNativeBase):
         self.bayes_cross_args = (alpha_kind, alpha_value, k_override)
         return 0.75, True
 
-    # --- New descriptor MI/CMI API ---
+    # --- Descriptor MI/CMI API ---
     def mi_discrete_mle_global(self, series_args, n):
         self.mi_global_calls += 1
         return _mi_nats(self._series_values(series_args))

@@ -1,254 +1,54 @@
 // SPDX-FileCopyrightText: 2026 Carlson Büth <code@cbueth.de>
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Binding-side raw integer observation-buffer normalization.
+//! Binding-side raw observation-buffer normalization.
 //!
 //! This module is deliberately independent of PyO3, NumPy and the infomeasure
-//! core crate. It only turns validated raw integer buffers (pointer, length,
-//! dtype) into `i32` code buffers that the core can consume.
+//! core crate. It turns validated typed descriptors (pointer, shape, dtype
+//! code, byte strides) into `i32` code buffers that the core can consume.
 //!
 //! Design summary
 //! --------------
-//! * Narrow integer dtypes whose values embed exactly in `i32`
-//!   (`i8`, `i16`, `u8`, `u16`) are widened directly without hashing. A native
-//!   `i32` buffer is borrowed from the caller instead of being copied.
-//! * `i64`, `u64` and `u32` (which may exceed `i32::MAX`) are mapped to dense
-//!   codes `0..K-1` with one shared hash table over canonical `i128` labels.
-//!   `i128` holds every supported signed and unsigned 64-bit value without
-//!   wrapping, so equality is exact across mixed integer widths.
-//! * `normalize_one` / `normalize_independent` give each variable its own code
-//!   alphabet (compact dense codes for dense variables). This is the right mode
-//!   for entropy, MI, CMI, TE and CTE where code equality across *different*
-//!   variables is not meaningful: joint spaces key on tuples of per-variable
-//!   labels.
-//! * `normalize_shared` maps all buffers through one label table so equal
-//!   mathematical labels in different arrays share a code. This is required by
-//!   cross-entropy (P/Q support) and is also safe for MI/CMI if the caller
-//!   prefers uniform semantics over per-column alphabet compactness.
+//! * Contiguous one-dimensional `int32` buffers are borrowed zero-copy.
+//! * Strided one-dimensional views and narrow integer/bool buffers
+//!   (`i8`, `i16`, `u8`, `u16`, bool) are compacted in Rust without hashing;
+//!   their raw label values embed exactly in `i32`.
+//! * Wide integers (`i64`, `u32`, `u64`) first take an exact-fit `i32` scan;
+//!   values that all fit keep raw label codes without hashing. Labels outside
+//!   the exact `i32` range and joint/2D variable groups are mapped to dense
+//!   codes `0..K-1` with one shared hash table over canonical `i128`
+//!   labels/rows. `i128` holds every supported signed and unsigned 64-bit
+//!   value without wrapping, so equality is exact across mixed integer widths.
+//! * `normalize_group` gives one variable its own code alphabet (entropy, MI,
+//!   CMI, TE and CTE). For joint/2D groups the row tuple is encoded as one dense
+//!   code column in Rust so Python does not need to reduce joint spaces.
+//! * `normalize_groups_shared` maps all variable groups through one label table
+//!   so equal labels in different arrays share a code (cross-entropy support).
 //! * Dense codes are assigned in first-occurrence order. Setting
-//!   [`EncodeOptions::canonical_order`] also relabels dense codes in ascending
-//!   numeric-label order, matching `np.unique(..., return_inverse=True)` code
-//!   ordering at the cost of sorting the `K` distinct labels and one remap.
+//!   [`EncodeOptions::canonical_order`] relabels dense codes in ascending
+//!   numeric/lexicographic label order.
 //!
 //! Safety contract for all `normalize_*` functions
 //! ------------------------------------------------
 //! The caller (the PyO3 boundary) must guarantee, for the duration of the
 //! returned borrow `'a`:
-//! * each buffer pointer is valid for reads of `len * itemsize` bytes;
+//! * each descriptor pointer is valid for reads of every addressed element;
 //! * memory is alive and not mutated or resized;
-//! * the bytes are in the host's native endianness (the Python adapter checks
-//!   `dtype.isnative` in O(1) before calling);
+//! * the bytes are in the host's native endianness;
 //! * the pointer is aligned to the dtype's natural alignment (also validated
-//!   here before any typed slice is created).
-//!
-//! The current binding keeps the Python GIL for the whole synchronous call, so
-//! the Python adapter's array references pin the buffers for the call.
+//!   here before any typed load).
 
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
-use std::fmt;
 use std::hash::{BuildHasher, Hasher};
-use std::slice;
+
+#[cfg(test)]
+use crate::descriptor::NumericDType;
+use crate::descriptor::{BufferError, RawDescriptor, RawGroup};
 
 /// Exact largest number of distinct dense labels: codes `0..K-1` must fit in
 /// `i32`, which allows at most `i32::MAX` distinct labels.
 const MAX_DENSE_LABELS: usize = i32::MAX as usize;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum IntDType {
-    I8,
-    I16,
-    I32,
-    I64,
-    U8,
-    U16,
-    U32,
-    U64,
-}
-
-impl IntDType {
-    /// Parse a NumPy ``dtype.str`` descriptor (for example ``"<i8"`` or
-    /// ``"|b1"``) into the binding's raw integer dtype.
-    ///
-    /// Boolean labels occupy one byte with values 0/1, so they share the
-    /// unsigned byte normalization path without a separate in-memory
-    /// representation. Non-native byte orders are rejected up front.
-    pub(crate) fn from_numpy_descriptor(descriptor: &str) -> Result<Self, BufferError> {
-        let bytes = descriptor.as_bytes();
-        if bytes.len() != 3 {
-            return Err(BufferError::UnsupportedDType(descriptor.to_owned()));
-        }
-        let byte_order = bytes[0] as char;
-        let kind = bytes[1] as char;
-        let itemsize = match bytes[2] as char {
-            '1' => 1,
-            '2' => 2,
-            '4' => 4,
-            '8' => 8,
-            _ => return Err(BufferError::UnsupportedDType(descriptor.to_owned())),
-        };
-        match byte_order {
-            '|' if itemsize == 1 => {}
-            '=' => {}
-            '<' if cfg!(target_endian = "little") => {}
-            '>' if cfg!(target_endian = "big") => {}
-            '<' | '>' => {
-                return Err(BufferError::NonNativeByteOrder(descriptor.to_owned()));
-            }
-            _ => return Err(BufferError::UnsupportedDType(descriptor.to_owned())),
-        }
-        let dtype = match (kind, itemsize) {
-            ('b', 1) if byte_order == '|' => Self::U8,
-            ('b', 1) => return Err(BufferError::UnsupportedDType(descriptor.to_owned())),
-            ('i', 1) => Self::I8,
-            ('i', 2) => Self::I16,
-            ('i', 4) => Self::I32,
-            ('i', 8) => Self::I64,
-            ('u', 1) => Self::U8,
-            ('u', 2) => Self::U16,
-            ('u', 4) => Self::U32,
-            ('u', 8) => Self::U64,
-            _ => return Err(BufferError::UnsupportedDType(descriptor.to_owned())),
-        };
-        Ok(dtype)
-    }
-
-    pub(crate) const fn name(self) -> &'static str {
-        match self {
-            Self::I8 => "int8",
-            Self::I16 => "int16",
-            Self::I32 => "int32",
-            Self::I64 => "int64",
-            Self::U8 => "uint8",
-            Self::U16 => "uint16",
-            Self::U32 => "uint32",
-            Self::U64 => "uint64",
-        }
-    }
-
-    pub(crate) const fn itemsize(self) -> usize {
-        match self {
-            Self::I8 | Self::U8 => 1,
-            Self::I16 | Self::U16 => 2,
-            Self::I32 | Self::U32 => 4,
-            Self::I64 | Self::U64 => 8,
-        }
-    }
-
-    pub(crate) const fn align(self) -> usize {
-        match self {
-            Self::I8 | Self::U8 => std::mem::align_of::<i8>(),
-            Self::I16 | Self::U16 => std::mem::align_of::<i16>(),
-            Self::I32 | Self::U32 => std::mem::align_of::<i32>(),
-            Self::I64 | Self::U64 => std::mem::align_of::<i64>(),
-        }
-    }
-
-    /// Whether every value of this dtype is representable exactly in `i32`
-    /// without changing mathematical label equality.
-    pub(crate) const fn fits_i32_exactly(self) -> bool {
-        matches!(
-            self,
-            Self::I8 | Self::I16 | Self::I32 | Self::U8 | Self::U16
-        )
-    }
-}
-
-/// Raw pointer/length/dtype descriptor for one caller-owned integer array.
-///
-/// Constructing a descriptor does not dereference the pointer. No typed slice
-/// is created until `validate` has checked null, alignment and length bounds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RawIntBuffer {
-    ptr: usize,
-    len: usize,
-    dtype: IntDType,
-}
-
-impl RawIntBuffer {
-    pub(crate) const fn new(ptr: usize, len: usize, dtype: IntDType) -> Self {
-        Self { ptr, len, dtype }
-    }
-
-    /// Validate descriptor invariants required before forming any typed slice.
-    pub(crate) fn validate(&self) -> Result<(), BufferError> {
-        if self.len == 0 {
-            return Err(BufferError::Empty);
-        }
-        if self.ptr == 0 {
-            return Err(BufferError::NullPointer);
-        }
-        let align = self.dtype.align();
-        if !self.ptr.is_multiple_of(align) {
-            return Err(BufferError::Misaligned {
-                dtype: self.dtype.name(),
-                addr: self.ptr,
-                align,
-            });
-        }
-        let bytes = self
-            .len
-            .checked_mul(self.dtype.itemsize())
-            .ok_or(BufferError::ByteLengthOverflow)?;
-        if bytes > isize::MAX as usize {
-            return Err(BufferError::ByteLengthOverflow);
-        }
-        Ok(())
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum BufferError {
-    Empty,
-    NullPointer,
-    Misaligned {
-        dtype: &'static str,
-        addr: usize,
-        align: usize,
-    },
-    ByteLengthOverflow,
-    LengthOverflow,
-    TooManyLabels,
-    EmptyBatch,
-    UnsupportedDType(String),
-    NonNativeByteOrder(String),
-}
-
-impl fmt::Display for BufferError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Empty => write!(f, "The data array must not be empty."),
-            Self::NullPointer => write!(f, "The data buffer pointer must not be null."),
-            Self::Misaligned { dtype, addr, align } => write!(
-                f,
-                "The {dtype} data buffer at address {addr:#x} is not aligned to {align} bytes."
-            ),
-            Self::ByteLengthOverflow => write!(
-                f,
-                "The data buffer byte length overflows the supported slice range."
-            ),
-            Self::LengthOverflow => {
-                write!(f, "The combined data length overflows the supported range.")
-            }
-            Self::TooManyLabels => write!(
-                f,
-                "Native discrete estimators require codes fitting in int32."
-            ),
-            Self::EmptyBatch => write!(f, "At least one data buffer is required."),
-            Self::UnsupportedDType(dtype) => {
-                write!(f, "Unsupported raw integer buffer dtype {dtype}.")
-            }
-            Self::NonNativeByteOrder(dtype) => {
-                write!(
-                    f,
-                    "Unsupported non-native byte order for label dtype {dtype}."
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for BufferError {}
 
 /// Options for the dense encoding path. Borrowed/widened raw-label paths do not
 /// change their code space.
@@ -264,8 +64,8 @@ pub(crate) enum CodeBuffer<'a> {
     /// Zero-copy view into a caller-owned native `int32` buffer. Codes are the
     /// raw label values (possibly negative or sparse); they are still exact.
     Borrowed(&'a [i32]),
-    /// Owned normalized codes: either widened narrow values in original value
-    /// space or dense `0..K-1` codes from the hash encoder.
+    /// Owned normalized codes: either compacted/widened narrow values in
+    /// original value space or dense `0..K-1` codes from the row/label encoder.
     Owned(Vec<i32>),
 }
 
@@ -297,6 +97,7 @@ pub(crate) struct NormalizedCodes<'a> {
     /// `Some(K)` when codes are dense `0..K-1`; `None` when codes are raw or
     /// widened label values (alphabet unknown without scanning/counting).
     pub(crate) alphabet: Option<usize>,
+    pub(crate) rows: usize,
 }
 
 impl NormalizedCodes<'_> {
@@ -305,148 +106,292 @@ impl NormalizedCodes<'_> {
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct NormalizedBatch<'a> {
-    pub(crate) items: Vec<NormalizedCodes<'a>>,
-}
-
-/// Normalize one buffer. Native `int32` buffers are borrowed; narrower dtypes
-/// are widened without hashing; wider dtypes receive dense codes.
+/// Normalize one variable group independently. Native `int32` 1D contiguous
+/// buffers are borrowed; strided/narrow 1D buffers are compacted without
+/// hashing; wide single columns and joint/2D groups receive dense codes.
 ///
 /// # Safety
 /// See the module-level safety contract.
-pub(crate) unsafe fn normalize_one<'a>(
-    buffer: &RawIntBuffer,
+pub(crate) unsafe fn normalize_group<'a>(
+    group: &RawGroup,
     options: EncodeOptions,
 ) -> Result<NormalizedCodes<'a>, BufferError> {
-    buffer.validate()?;
-    unsafe { normalize_one_validated(buffer, options) }
-}
-
-/// Validate and normalize one buffer independently of all others.
-///
-/// # Safety
-/// See the module-level safety contract.
-#[cfg(test)]
-pub(crate) unsafe fn normalize_independent<'a>(
-    buffers: &[RawIntBuffer],
-    options: EncodeOptions,
-) -> Result<NormalizedBatch<'a>, BufferError> {
-    if buffers.is_empty() {
-        return Err(BufferError::EmptyBatch);
-    }
-    for buffer in buffers {
-        buffer.validate()?;
-    }
-    let mut items = Vec::with_capacity(buffers.len());
-    for buffer in buffers {
-        items.push(unsafe { normalize_one_validated(buffer, options) }?);
-    }
-    Ok(NormalizedBatch { items })
-}
-
-/// Normalize all buffers through one shared label table.
-///
-/// Equal mathematical integer labels in different buffers receive the same
-/// code, including across mixed signed/unsigned widths. If every buffer is a
-/// narrow dtype that embeds in `i32`, the encoding is exact raw-value widening
-/// (with `int32` borrowed). Otherwise all buffers are dense-encoded together.
-///
-/// # Safety
-/// See the module-level safety contract.
-pub(crate) unsafe fn normalize_shared<'a>(
-    buffers: &[RawIntBuffer],
-    options: EncodeOptions,
-) -> Result<NormalizedBatch<'a>, BufferError> {
-    if buffers.is_empty() {
-        return Err(BufferError::EmptyBatch);
-    }
-    for buffer in buffers {
-        buffer.validate()?;
-    }
-    if buffers.iter().all(|b| b.dtype.fits_i32_exactly()) {
-        let mut items = Vec::with_capacity(buffers.len());
-        for buffer in buffers {
-            items.push(unsafe { normalize_narrow_validated(buffer) });
+    group.validate_discrete()?;
+    if group.is_single_1d() {
+        let descriptor = &group.arrays[0];
+        if descriptor.dtype.fits_i32_exactly() {
+            return Ok(unsafe { normalize_narrow_1d(descriptor) });
         }
-        return Ok(NormalizedBatch { items });
+        if !options.canonical_order
+            && descriptor.dtype.is_wide_integer()
+            && let Some(codes) = unsafe { descriptor.try_compact_wide_i32() }
+        {
+            return Ok(NormalizedCodes {
+                codes: CodeBuffer::Owned(codes),
+                alphabet: None,
+                rows: descriptor.rows,
+            });
+        }
+        return unsafe { dense_encode_single_column(descriptor, options) };
     }
-    unsafe { dense_encode(buffers, options) }
+    let mut encoder = RowEncoder::new(options.canonical_order);
+    let mut row = Vec::with_capacity(group.column_count());
+    let mut codes = Vec::with_capacity(group.rows);
+    for index in 0..group.rows {
+        unsafe { fill_group_row(group, index, &mut row) };
+        encoder.encode_row(&row, &mut codes)?;
+    }
+    let alphabet = encoder.alphabet();
+    encoder.relabel(std::slice::from_mut(&mut codes));
+    Ok(NormalizedCodes {
+        codes: CodeBuffer::Owned(codes),
+        alphabet: Some(alphabet),
+        rows: group.rows,
+    })
 }
 
-unsafe fn normalize_one_validated<'a>(
-    buffer: &RawIntBuffer,
+/// Normalize every group independently, preserving a separate alphabet for each
+/// variable.
+///
+/// # Safety
+/// See the module-level safety contract.
+pub(crate) unsafe fn normalize_groups_independent<'a>(
+    groups: &[RawGroup],
+    options: EncodeOptions,
+) -> Result<Vec<NormalizedCodes<'a>>, BufferError> {
+    if groups.is_empty() {
+        return Err(BufferError::EmptyBatch);
+    }
+    let mut items = Vec::with_capacity(groups.len());
+    for group in groups {
+        items.push(unsafe { normalize_group(group, options) }?);
+    }
+    Ok(items)
+}
+
+/// Normalize all variable groups through one shared label table. Equal
+/// mathematical labels/rows in different groups receive the same code,
+/// including across mixed signed/unsigned widths. If every group is a single
+/// 1D narrow dtype that embeds in `i32`, the encoding is exact raw-value
+/// widening/compaction (with contiguous `int32` borrowed). Otherwise all groups
+/// are dense-encoded together.
+///
+/// # Safety
+/// See the module-level safety contract.
+pub(crate) unsafe fn normalize_groups_shared<'a>(
+    groups: &[RawGroup],
+    options: EncodeOptions,
+) -> Result<Vec<NormalizedCodes<'a>>, BufferError> {
+    if groups.is_empty() {
+        return Err(BufferError::EmptyBatch);
+    }
+    for group in groups {
+        group.validate_discrete()?;
+    }
+    if !options.canonical_order && groups.iter().all(|group| group.is_single_1d()) {
+        let mut items = Vec::with_capacity(groups.len());
+        let mut all_fit = true;
+        for group in groups {
+            let descriptor = &group.arrays[0];
+            if descriptor.dtype.fits_i32_exactly() {
+                items.push(unsafe { normalize_narrow_1d(descriptor) });
+            } else if descriptor.dtype.is_wide_integer()
+                && let Some(codes) = unsafe { descriptor.try_compact_wide_i32() }
+            {
+                items.push(NormalizedCodes {
+                    codes: CodeBuffer::Owned(codes),
+                    alphabet: None,
+                    rows: descriptor.rows,
+                });
+            } else {
+                all_fit = false;
+                break;
+            }
+        }
+        if all_fit {
+            return Ok(items);
+        }
+    }
+
+    // When any variable is a joint/2D group, Python reduces each joint group
+    // independently to sorted dense codes 0..K-1 and compares those integer
+    // labels with exact scalar labels on the other side. Map every side through
+    // one shared scalar-label table over exact canonical i128 values so wide or
+    // mixed-width single sides keep exact support equality.
+    if groups.iter().any(|group| !group.is_single_1d()) {
+        let reserve = groups
+            .iter()
+            .map(|group| group.rows)
+            .sum::<usize>()
+            .min(1 << 16);
+        let mut map: LabelMap =
+            HashMap::with_capacity_and_hasher(reserve, LabelHasherBuilder::new());
+        let mut encoded: Vec<Vec<i32>> = Vec::with_capacity(groups.len());
+        for group in groups {
+            let mut codes = Vec::with_capacity(group.rows);
+            if group.is_single_1d() {
+                let descriptor = &group.arrays[0];
+                for row in 0..descriptor.rows {
+                    let canonical = unsafe { descriptor.read_canonical(row, 0) };
+                    encode_shared_scalar(&mut map, canonical, &mut codes)?;
+                }
+            } else {
+                let normalized = unsafe {
+                    normalize_group(
+                        group,
+                        EncodeOptions {
+                            canonical_order: true,
+                        },
+                    )?
+                };
+                for &code in normalized.as_slice() {
+                    encode_shared_scalar(&mut map, i128::from(code), &mut codes)?;
+                }
+            }
+            encoded.push(codes);
+        }
+        let alphabet = map.len();
+        return Ok(groups
+            .iter()
+            .zip(encoded)
+            .map(|(group, codes)| NormalizedCodes {
+                codes: CodeBuffer::Owned(codes),
+                alphabet: Some(alphabet),
+                rows: group.rows,
+            })
+            .collect());
+    }
+
+    let mut encoder = RowEncoder::new(options.canonical_order);
+    let mut encoded: Vec<Vec<i32>> = Vec::with_capacity(groups.len());
+    for group in groups {
+        let mut row = Vec::with_capacity(group.column_count());
+        let mut codes = Vec::with_capacity(group.rows);
+        for index in 0..group.rows {
+            unsafe { fill_group_row(group, index, &mut row) };
+            encoder.encode_row(&row, &mut codes)?;
+        }
+        encoded.push(codes);
+    }
+    let alphabet = encoder.alphabet();
+    encoder.relabel(&mut encoded);
+    Ok(groups
+        .iter()
+        .zip(encoded)
+        .map(|(group, codes)| NormalizedCodes {
+            codes: CodeBuffer::Owned(codes),
+            alphabet: Some(alphabet),
+            rows: group.rows,
+        })
+        .collect())
+}
+
+unsafe fn normalize_narrow_1d<'a>(descriptor: &RawDescriptor) -> NormalizedCodes<'a> {
+    if descriptor.is_contiguous_i32_1d() {
+        return NormalizedCodes {
+            codes: CodeBuffer::Borrowed(unsafe { descriptor.borrow_i32() }),
+            alphabet: None,
+            rows: descriptor.rows,
+        };
+    }
+    let mut codes = Vec::with_capacity(descriptor.rows);
+    for row in 0..descriptor.rows {
+        codes.push(unsafe { descriptor.read_i32_exact(row, 0) });
+    }
+    NormalizedCodes {
+        codes: CodeBuffer::Owned(codes),
+        alphabet: None,
+        rows: descriptor.rows,
+    }
+}
+
+fn encode_shared_scalar(
+    map: &mut LabelMap,
+    canonical: i128,
+    out: &mut Vec<i32>,
+) -> Result<(), BufferError> {
+    let key = canonical as u128;
+    let next_code = map.len();
+    match map.entry(key) {
+        std::collections::hash_map::Entry::Occupied(entry) => {
+            out.push(*entry.get());
+        }
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            if next_code >= MAX_DENSE_LABELS {
+                return Err(BufferError::TooManyLabels);
+            }
+            let code = next_code as i32;
+            entry.insert(code);
+            out.push(code);
+        }
+    }
+    Ok(())
+}
+
+unsafe fn dense_encode_single_column<'a>(
+    descriptor: &RawDescriptor,
     options: EncodeOptions,
 ) -> Result<NormalizedCodes<'a>, BufferError> {
-    if buffer.dtype.fits_i32_exactly() {
-        Ok(unsafe { normalize_narrow_validated(buffer) })
-    } else {
-        let mut batch = unsafe { dense_encode(slice::from_ref(buffer), options) }?;
-        Ok(batch
-            .items
-            .pop()
-            .expect("dense encode returns one item per input buffer"))
-    }
-}
-
-unsafe fn normalize_narrow_validated<'a>(buffer: &RawIntBuffer) -> NormalizedCodes<'a> {
-    match buffer.dtype {
-        IntDType::I32 => NormalizedCodes {
-            codes: CodeBuffer::Borrowed(unsafe { i32_slice(buffer) }),
-            alphabet: None,
-        },
-        IntDType::I8 | IntDType::I16 | IntDType::U8 | IntDType::U16 => NormalizedCodes {
-            codes: CodeBuffer::Owned(unsafe { widen_narrow(buffer) }),
-            alphabet: None,
-        },
-        _ => unreachable!("normalize_narrow_validated only accepts narrow dtypes"),
-    }
-}
-
-unsafe fn i32_slice<'a>(buffer: &RawIntBuffer) -> &'a [i32] {
-    debug_assert_eq!(buffer.dtype, IntDType::I32);
-    debug_assert!(buffer.validate().is_ok());
-    unsafe { slice::from_raw_parts(buffer.ptr as *const i32, buffer.len) }
-}
-
-unsafe fn widen_narrow(buffer: &RawIntBuffer) -> Vec<i32> {
-    match buffer.dtype {
-        IntDType::I8 => unsafe { widen_typed::<i8>(buffer.ptr, buffer.len) },
-        IntDType::I16 => unsafe { widen_typed::<i16>(buffer.ptr, buffer.len) },
-        IntDType::U8 => unsafe { widen_typed::<u8>(buffer.ptr, buffer.len) },
-        IntDType::U16 => unsafe { widen_typed::<u16>(buffer.ptr, buffer.len) },
-        _ => unreachable!("widen_narrow only accepts narrow non-i32 dtypes"),
-    }
-}
-
-unsafe fn widen_typed<T: Copy + Into<i32>>(ptr: usize, len: usize) -> Vec<i32> {
-    let data: &[T] = unsafe { slice::from_raw_parts(ptr as *const T, len) };
-    let mut out = Vec::with_capacity(len);
-    out.extend(data.iter().map(|&value| value.into()));
-    out
-}
-
-trait CanonicalInteger: Copy {
-    fn to_i128(self) -> i128;
-}
-
-macro_rules! impl_canonical {
-    ($($ty:ty),* $(,)?) => {
-        $(impl CanonicalInteger for $ty {
-            #[inline]
-            fn to_i128(self) -> i128 {
-                i128::from(self)
+    let mut map: LabelMap =
+        HashMap::with_capacity_and_hasher(descriptor.rows.min(1 << 16), LabelHasherBuilder::new());
+    let mut labels: Option<Vec<i128>> = options
+        .canonical_order
+        .then(|| Vec::with_capacity(descriptor.rows.min(1 << 16)));
+    let mut codes = Vec::with_capacity(descriptor.rows);
+    for row in 0..descriptor.rows {
+        let canonical = unsafe { descriptor.read_canonical(row, 0) };
+        let key = canonical as u128;
+        let next_code = map.len();
+        match map.entry(key) {
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                codes.push(*entry.get());
             }
-        })*
-    };
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                if next_code >= MAX_DENSE_LABELS {
+                    return Err(BufferError::TooManyLabels);
+                }
+                let code = next_code as i32;
+                entry.insert(code);
+                if let Some(labels) = labels.as_mut() {
+                    labels.push(canonical);
+                }
+                codes.push(code);
+            }
+        }
+    }
+    let alphabet = map.len();
+    if options.canonical_order && alphabet > 1 {
+        let labels = labels.expect("labels are collected when canonical_order is true");
+        let mut order: Vec<usize> = (0..alphabet).collect();
+        order.sort_unstable_by_key(|&index| labels[index]);
+        let mut remap = vec![0i32; alphabet];
+        for (rank, &first_index) in order.iter().enumerate() {
+            remap[first_index] = rank as i32;
+        }
+        for code in &mut codes {
+            *code = remap[*code as usize];
+        }
+    }
+    Ok(NormalizedCodes {
+        codes: CodeBuffer::Owned(codes),
+        alphabet: Some(alphabet),
+        rows: descriptor.rows,
+    })
 }
 
-impl_canonical!(i8, i16, i32, i64, u8, u16, u32, u64);
+unsafe fn fill_group_row(group: &RawGroup, row: usize, out: &mut Vec<i128>) {
+    out.clear();
+    for descriptor in &group.arrays {
+        for col in 0..descriptor.cols {
+            out.push(unsafe { descriptor.read_canonical(row, col) });
+        }
+    }
+}
 
-/// Fast integer hasher for `u128` label keys (FxHash-style). A per-call random
-/// seed prevents adversarial integer sequences from forcing hash collisions,
-/// while code assignment itself stays first-occurrence and therefore
-/// independent of the seed.
+/// Fast integer hasher for `u128` label keys and `i128` row slices
+/// (FxHash-style). A per-call random seed prevents adversarial integer
+/// sequences from forcing hash collisions, while code assignment itself stays
+/// first-occurrence and therefore independent of the seed.
 struct IntHasher {
     state: u64,
     seed: u64,
@@ -507,6 +452,11 @@ impl Hasher for IntHasher {
     }
 
     #[inline]
+    fn write_u8(&mut self, value: u8) {
+        self.add(u64::from(value));
+    }
+
+    #[inline]
     fn write_u64(&mut self, value: u64) {
         self.add(value);
     }
@@ -529,130 +479,134 @@ impl Hasher for IntHasher {
 }
 
 type LabelMap = HashMap<u128, i32, LabelHasherBuilder>;
+type RowMap = HashMap<Box<[i128]>, i32, LabelHasherBuilder>;
 
-unsafe fn dense_encode<'a>(
-    buffers: &[RawIntBuffer],
-    options: EncodeOptions,
-) -> Result<NormalizedBatch<'a>, BufferError> {
-    let total_len = buffers.iter().try_fold(0usize, |acc, buffer| {
-        acc.checked_add(buffer.len)
-            .ok_or(BufferError::LengthOverflow)
-    })?;
-    let reserve = total_len.min(1 << 16);
-    let mut map: LabelMap = HashMap::with_capacity_and_hasher(reserve, LabelHasherBuilder::new());
-    let mut labels: Option<Vec<i128>> =
-        options.canonical_order.then(|| Vec::with_capacity(reserve));
+struct RowEncoder {
+    map: RowMap,
+    labels: Option<Vec<Box<[i128]>>>,
+}
 
-    let mut encoded: Vec<Vec<i32>> = Vec::with_capacity(buffers.len());
-    for buffer in buffers {
-        let mut codes = Vec::with_capacity(buffer.len);
-        unsafe { encode_buffer_into(buffer, &mut map, labels.as_mut(), &mut codes)? };
-        encoded.push(codes);
+impl RowEncoder {
+    fn new(canonical_order: bool) -> Self {
+        Self {
+            map: HashMap::with_hasher(LabelHasherBuilder::new()),
+            labels: canonical_order.then(Vec::new),
+        }
     }
 
-    let alphabet = map.len();
-    if options.canonical_order && alphabet > 1 {
-        let labels = labels.expect("labels are collected when canonical_order is true");
+    fn alphabet(&self) -> usize {
+        self.map.len()
+    }
+
+    fn encode_row(&mut self, row: &[i128], out: &mut Vec<i32>) -> Result<(), BufferError> {
+        if let Some(&code) = self.map.get(row) {
+            out.push(code);
+            return Ok(());
+        }
+        let next_code = self.map.len();
+        if next_code >= MAX_DENSE_LABELS {
+            return Err(BufferError::TooManyLabels);
+        }
+        let code = next_code as i32;
+        let owned: Box<[i128]> = row.to_vec().into_boxed_slice();
+        if let Some(labels) = self.labels.as_mut() {
+            labels.push(owned.clone());
+        }
+        self.map.insert(owned, code);
+        out.push(code);
+        Ok(())
+    }
+
+    fn relabel(&mut self, encoded: &mut [Vec<i32>]) {
+        let Some(labels) = self.labels.as_ref() else {
+            return;
+        };
+        let alphabet = labels.len();
+        if alphabet <= 1 {
+            return;
+        }
         let mut order: Vec<usize> = (0..alphabet).collect();
-        order.sort_unstable_by_key(|&index| labels[index]);
+        order.sort_unstable_by(|&left, &right| labels[left].cmp(&labels[right]));
         let mut remap = vec![0i32; alphabet];
         for (rank, &first_index) in order.iter().enumerate() {
             remap[first_index] = rank as i32;
         }
-        for codes in &mut encoded {
+        for codes in encoded.iter_mut() {
             for code in codes.iter_mut() {
                 *code = remap[*code as usize];
             }
         }
     }
-
-    let items = encoded
-        .into_iter()
-        .map(|codes| NormalizedCodes {
-            codes: CodeBuffer::Owned(codes),
-            alphabet: Some(alphabet),
-        })
-        .collect();
-    Ok(NormalizedBatch { items })
 }
 
-unsafe fn encode_buffer_into(
-    buffer: &RawIntBuffer,
-    map: &mut LabelMap,
-    labels: Option<&mut Vec<i128>>,
-    out: &mut Vec<i32>,
-) -> Result<(), BufferError> {
-    match buffer.dtype {
-        IntDType::I8 => unsafe {
-            encode_typed_into::<i8>(buffer.ptr, buffer.len, map, labels, out)
-        },
-        IntDType::I16 => unsafe {
-            encode_typed_into::<i16>(buffer.ptr, buffer.len, map, labels, out)
-        },
-        IntDType::I32 => unsafe {
-            encode_typed_into::<i32>(buffer.ptr, buffer.len, map, labels, out)
-        },
-        IntDType::I64 => unsafe {
-            encode_typed_into::<i64>(buffer.ptr, buffer.len, map, labels, out)
-        },
-        IntDType::U8 => unsafe {
-            encode_typed_into::<u8>(buffer.ptr, buffer.len, map, labels, out)
-        },
-        IntDType::U16 => unsafe {
-            encode_typed_into::<u16>(buffer.ptr, buffer.len, map, labels, out)
-        },
-        IntDType::U32 => unsafe {
-            encode_typed_into::<u32>(buffer.ptr, buffer.len, map, labels, out)
-        },
-        IntDType::U64 => unsafe {
-            encode_typed_into::<u64>(buffer.ptr, buffer.len, map, labels, out)
-        },
-    }
+/// Normalize one 1D descriptor as an independent variable (test convenience).
+#[cfg(test)]
+pub(crate) unsafe fn normalize_one<'a>(
+    descriptor: &RawDescriptor,
+    options: EncodeOptions,
+) -> Result<NormalizedCodes<'a>, BufferError> {
+    let group = RawGroup::new(vec![*descriptor])?;
+    unsafe { normalize_group(&group, options) }
 }
 
-unsafe fn encode_typed_into<T: CanonicalInteger>(
-    ptr: usize,
-    len: usize,
-    map: &mut LabelMap,
-    mut labels: Option<&mut Vec<i128>>,
-    out: &mut Vec<i32>,
-) -> Result<(), BufferError> {
-    let data: &[T] = unsafe { slice::from_raw_parts(ptr as *const T, len) };
-    for &value in data {
-        let canonical = value.to_i128();
-        let key = canonical as u128;
-        let next_code = map.len();
-        match map.entry(key) {
-            std::collections::hash_map::Entry::Occupied(entry) => {
-                out.push(*entry.get());
-            }
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                if next_code >= MAX_DENSE_LABELS {
-                    return Err(BufferError::TooManyLabels);
-                }
-                let code = next_code as i32;
-                entry.insert(code);
-                if let Some(labels) = labels.as_deref_mut() {
-                    labels.push(canonical);
-                }
-                out.push(code);
-            }
-        }
-    }
-    Ok(())
+/// Normalize several 1D descriptors independently (test convenience).
+#[cfg(test)]
+pub(crate) unsafe fn normalize_independent<'a>(
+    descriptors: &[RawDescriptor],
+    options: EncodeOptions,
+) -> Result<Vec<NormalizedCodes<'a>>, BufferError> {
+    let groups: Vec<RawGroup> = descriptors
+        .iter()
+        .map(|descriptor| RawGroup::new(vec![*descriptor]))
+        .collect::<Result<_, _>>()?;
+    unsafe { normalize_groups_independent(&groups, options) }
+}
+
+/// Normalize several 1D descriptors through one shared label table (test
+/// convenience).
+#[cfg(test)]
+pub(crate) unsafe fn normalize_shared<'a>(
+    descriptors: &[RawDescriptor],
+    options: EncodeOptions,
+) -> Result<Vec<NormalizedCodes<'a>>, BufferError> {
+    let groups: Vec<RawGroup> = descriptors
+        .iter()
+        .map(|descriptor| RawGroup::new(vec![*descriptor]))
+        .collect::<Result<_, _>>()?;
+    unsafe { normalize_groups_shared(&groups, options) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn desc<T>(values: &[T], dtype: IntDType) -> RawIntBuffer {
-        RawIntBuffer::new(values.as_ptr() as usize, values.len(), dtype)
+    fn desc<T>(values: &[T], dtype: NumericDType) -> RawDescriptor {
+        RawDescriptor::new(
+            values.as_ptr() as usize,
+            values.len(),
+            1,
+            dtype,
+            dtype.itemsize() as isize,
+            0,
+        )
     }
 
-    fn codes_of<T: Copy>(values: &[T], dtype: IntDType) -> Vec<i32> {
-        let buffer = desc(values, dtype);
-        unsafe { normalize_one(&buffer, EncodeOptions::default()) }
+    fn strided_desc<T>(
+        values: &[T],
+        len: usize,
+        dtype: NumericDType,
+        stride: isize,
+    ) -> RawDescriptor {
+        RawDescriptor::new(values.as_ptr() as usize, len, 1, dtype, stride, 0)
+    }
+
+    fn group_of(descriptors: Vec<RawDescriptor>) -> RawGroup {
+        RawGroup::new(descriptors).expect("valid group")
+    }
+
+    fn codes_of<T: Copy>(values: &[T], dtype: NumericDType) -> Vec<i32> {
+        let descriptor = desc(values, dtype);
+        unsafe { normalize_one(&descriptor, EncodeOptions::default()) }
             .expect("normalization succeeds")
             .codes
             .into_owned()
@@ -661,7 +615,7 @@ mod tests {
     #[test]
     fn int32_native_direct_path_borrows_without_copying() {
         let values = vec![-5, 0, 7, i32::MAX, i32::MIN, -5];
-        let buffer = desc(&values, IntDType::I32);
+        let buffer = desc(&values, NumericDType::I32);
         let normalized =
             unsafe { normalize_one(&buffer, EncodeOptions::default()) }.expect("valid");
         assert!(normalized.codes.is_borrowed());
@@ -678,18 +632,52 @@ mod tests {
     #[test]
     fn narrow_integers_widen_exactly() {
         assert_eq!(
-            codes_of(&[i8::MIN, -1, 0, i8::MAX], IntDType::I8),
+            codes_of(&[i8::MIN, -1, 0, i8::MAX], NumericDType::I8),
             vec![-128, -1, 0, 127]
         );
         assert_eq!(
-            codes_of(&[i16::MIN, -1, 0, i16::MAX], IntDType::I16),
+            codes_of(&[i16::MIN, -1, 0, i16::MAX], NumericDType::I16),
             vec![i32::from(i16::MIN), -1, 0, i32::from(i16::MAX)]
         );
-        assert_eq!(codes_of(&[0u8, 1, 255], IntDType::U8), vec![0, 1, 255]);
+        assert_eq!(codes_of(&[0u8, 1, 255], NumericDType::U8), vec![0, 1, 255]);
         assert_eq!(
-            codes_of(&[0u16, 1, u16::MAX], IntDType::U16),
+            codes_of(&[0u16, 1, u16::MAX], NumericDType::U16),
             vec![0, 1, 65535]
         );
+        assert_eq!(
+            codes_of(&[true, false, true], NumericDType::Bool),
+            vec![1, 0, 1]
+        );
+    }
+
+    #[test]
+    fn strided_int32_and_bool_views_compact_in_rust() {
+        let values = [1i32, 99, 2, 99, 1, 99, 3];
+        let descriptor = strided_desc(&values, 4, NumericDType::I32, 8);
+        let normalized =
+            unsafe { normalize_one(&descriptor, EncodeOptions::default()) }.expect("valid");
+        assert!(!normalized.codes.is_borrowed());
+        assert_eq!(normalized.alphabet, None);
+        assert_eq!(normalized.as_slice(), &[1, 2, 1, 3]);
+
+        let reversed = [5i32, 4, 3, 2, 1];
+        let descriptor = RawDescriptor::new(
+            (reversed.as_ptr() as usize) + 4 * std::mem::size_of::<i32>(),
+            5,
+            1,
+            NumericDType::I32,
+            -4,
+            0,
+        );
+        let normalized =
+            unsafe { normalize_one(&descriptor, EncodeOptions::default()) }.expect("valid");
+        assert_eq!(normalized.as_slice(), &[1, 2, 3, 4, 5]);
+
+        let booleans = [true, true, false, true, false];
+        let descriptor = strided_desc(&booleans, 3, NumericDType::Bool, 2);
+        let normalized =
+            unsafe { normalize_one(&descriptor, EncodeOptions::default()) }.expect("valid");
+        assert_eq!(normalized.as_slice(), &[1, 0, 0]);
     }
 
     #[test]
@@ -706,14 +694,13 @@ mod tests {
             42,
             i64::MAX - 1,
         ];
-        let buffer = desc(&values, IntDType::I64);
+        let buffer = desc(&values, NumericDType::I64);
         let normalized =
             unsafe { normalize_one(&buffer, EncodeOptions::default()) }.expect("valid");
         assert_eq!(normalized.alphabet, Some(7));
         assert!(!normalized.codes.is_borrowed());
         let codes = normalized.codes.as_slice();
         assert_eq!(codes, &[0, 1, 2, 3, 4, 1, 4, 0, 5, 6]);
-        // Equal labels share codes; unequal labels do not.
         let mut seen: HashMap<i64, i32> = HashMap::new();
         for (value, code) in values.iter().zip(codes.iter()) {
             assert_eq!(*seen.entry(*value).or_insert(*code), *code);
@@ -726,85 +713,152 @@ mod tests {
     fn uint64_max_and_signed_values_remain_distinct() {
         let signed = [-1i64, 0, 1, i64::MAX];
         let unsigned = [0u64, 1, u64::MAX, 1u64 << 63];
-        let buffers = [desc(&signed, IntDType::I64), desc(&unsigned, IntDType::U64)];
+        let buffers = [
+            desc(&signed, NumericDType::I64),
+            desc(&unsigned, NumericDType::U64),
+        ];
         let normalized = unsafe { normalize_shared(&buffers, EncodeOptions::default()) }
             .expect("valid shared normalization");
-        assert_eq!(normalized.items[0].alphabet, Some(6));
-        assert_eq!(normalized.items[1].alphabet, Some(6));
-        let a = normalized.items[0].as_slice();
-        let b = normalized.items[1].as_slice();
-        // First-seen order over signed then unsigned buffers.
+        assert_eq!(normalized[0].alphabet, Some(6));
+        assert_eq!(normalized[1].alphabet, Some(6));
+        let a = normalized[0].as_slice();
+        let b = normalized[1].as_slice();
         assert_eq!(a, &[0, 1, 2, 3]);
         assert_eq!(b, &[1, 2, 4, 5]);
-        assert_ne!(a[0], b[2]); // -1 != u64::MAX
-        assert_ne!(a[3], b[3]); // i64::MAX != 2**63
-        assert_eq!(a[1], b[0]); // 0 == 0
-        assert_eq!(a[2], b[1]); // 1 == 1
+        assert_ne!(a[0], b[2]);
+        assert_ne!(a[3], b[3]);
+        assert_eq!(a[1], b[0]);
+        assert_eq!(a[2], b[1]);
     }
 
     #[test]
     fn mixed_narrow_shared_path_uses_raw_values_and_borrows_i32() {
         let signed = [5i32, -1];
         let small = [5u8, 255, 5];
-        let buffers = [desc(&signed, IntDType::I32), desc(&small, IntDType::U8)];
+        let buffers = [
+            desc(&signed, NumericDType::I32),
+            desc(&small, NumericDType::U8),
+        ];
         let normalized = unsafe { normalize_shared(&buffers, EncodeOptions::default()) }
             .expect("valid shared normalization");
-        assert!(normalized.items[0].codes.is_borrowed());
-        assert!(!normalized.items[1].codes.is_borrowed());
-        assert_eq!(normalized.items[0].alphabet, None);
-        assert_eq!(normalized.items[0].as_slice(), &[5, -1]);
-        assert_eq!(normalized.items[1].as_slice(), &[5, 255, 5]);
-        // Equal mathematical label 5 shares raw code 5; -1 and 255 differ.
-        assert_eq!(
-            normalized.items[0].as_slice()[0],
-            normalized.items[1].as_slice()[0]
-        );
-        assert_ne!(
-            normalized.items[0].as_slice()[1],
-            normalized.items[1].as_slice()[1]
-        );
+        assert!(normalized[0].codes.is_borrowed());
+        assert!(!normalized[1].codes.is_borrowed());
+        assert_eq!(normalized[0].alphabet, None);
+        assert_eq!(normalized[0].as_slice(), &[5, -1]);
+        assert_eq!(normalized[1].as_slice(), &[5, 255, 5]);
+        assert_eq!(normalized[0].as_slice()[0], normalized[1].as_slice()[0]);
+        assert_ne!(normalized[0].as_slice()[1], normalized[1].as_slice()[1]);
     }
 
     #[test]
-    fn shared_batch_with_wide_dtype_dense_encodes_all_arrays() {
+    fn shared_batch_with_wide_dtype_uses_raw_codes_when_all_fit_i32() {
         let left = [5i32, 7, 5];
         let right = [5i64, 9, 5];
-        let buffers = [desc(&left, IntDType::I32), desc(&right, IntDType::I64)];
+        let buffers = [
+            desc(&left, NumericDType::I32),
+            desc(&right, NumericDType::I64),
+        ];
         let normalized = unsafe { normalize_shared(&buffers, EncodeOptions::default()) }
             .expect("valid shared normalization");
-        assert!(!normalized.items[0].codes.is_borrowed());
-        assert_eq!(normalized.items[0].alphabet, Some(3));
-        assert_eq!(normalized.items[0].as_slice(), &[0, 1, 0]);
-        assert_eq!(normalized.items[1].as_slice(), &[0, 2, 0]);
+        assert!(normalized[0].codes.is_borrowed());
+        assert!(!normalized[1].codes.is_borrowed());
+        assert_eq!(normalized[0].alphabet, None);
+        assert_eq!(normalized[1].alphabet, None);
+        assert_eq!(normalized[0].as_slice(), &[5, 7, 5]);
+        assert_eq!(normalized[1].as_slice(), &[5, 9, 5]);
+
+        let wide_right = [5u64, u64::MAX, 5];
+        let wide_buffers = [
+            desc(&left, NumericDType::I32),
+            desc(&wide_right, NumericDType::U64),
+        ];
+        let dense = unsafe { normalize_shared(&wide_buffers, EncodeOptions::default()) }
+            .expect("valid shared normalization");
+        assert!(!dense[0].codes.is_borrowed());
+        assert_eq!(dense[0].alphabet, Some(3));
+        assert_eq!(dense[0].as_slice(), &[0, 1, 0]);
+        assert_eq!(dense[1].as_slice(), &[0, 2, 0]);
+    }
+
+    #[test]
+    fn wide_integer_values_fitting_i32_use_raw_codes_without_hashing() {
+        let signed = [-3i64, 0, 7, -3];
+        let unsigned32 = [0u32, 1, i32::MAX as u32, 0];
+        let unsigned64 = [0u64, 1, i32::MAX as u64, 0];
+        for (normalized, expected) in [
+            (
+                unsafe {
+                    normalize_one(&desc(&signed, NumericDType::I64), EncodeOptions::default())
+                }
+                .expect("valid"),
+                vec![-3, 0, 7, -3],
+            ),
+            (
+                unsafe {
+                    normalize_one(
+                        &desc(&unsigned32, NumericDType::U32),
+                        EncodeOptions::default(),
+                    )
+                }
+                .expect("valid"),
+                vec![0, 1, i32::MAX, 0],
+            ),
+            (
+                unsafe {
+                    normalize_one(
+                        &desc(&unsigned64, NumericDType::U64),
+                        EncodeOptions::default(),
+                    )
+                }
+                .expect("valid"),
+                vec![0, 1, i32::MAX, 0],
+            ),
+        ] {
+            assert_eq!(normalized.alphabet, None);
+            assert!(!normalized.codes.is_borrowed());
+            assert_eq!(normalized.as_slice(), expected.as_slice());
+        }
+
+        let strided = [0i64, 99, 100, 99, 100, 99];
+        let descriptor = strided_desc(&strided, 3, NumericDType::I64, 16);
+        let normalized =
+            unsafe { normalize_one(&descriptor, EncodeOptions::default()) }.expect("valid");
+        assert_eq!(normalized.alphabet, None);
+        assert_eq!(normalized.as_slice(), &[0, 100, 100]);
     }
 
     #[test]
     fn independent_and_shared_alphabets_differ_as_expected() {
-        let first = [100i64, 200, 100];
-        let second = [300i64, 400, 300];
-        let buffers = [desc(&first, IntDType::I64), desc(&second, IntDType::I64)];
+        let first = [100i64 << 33, 200i64 << 33, 100i64 << 33];
+        let second = [300i64 << 33, 400i64 << 33, 300i64 << 33];
+        let buffers = [
+            desc(&first, NumericDType::I64),
+            desc(&second, NumericDType::I64),
+        ];
         let independent = unsafe { normalize_independent(&buffers, EncodeOptions::default()) }
             .expect("valid independent normalization");
-        assert_eq!(independent.items[0].as_slice(), &[0, 1, 0]);
-        assert_eq!(independent.items[1].as_slice(), &[0, 1, 0]);
-        assert_eq!(independent.items[0].alphabet, Some(2));
-        assert_eq!(independent.items[1].alphabet, Some(2));
+        assert_eq!(independent[0].as_slice(), &[0, 1, 0]);
+        assert_eq!(independent[1].as_slice(), &[0, 1, 0]);
+        assert_eq!(independent[0].alphabet, Some(2));
+        assert_eq!(independent[1].alphabet, Some(2));
 
         let shared = unsafe { normalize_shared(&buffers, EncodeOptions::default()) }
             .expect("valid shared normalization");
-        assert_eq!(shared.items[0].as_slice(), &[0, 1, 0]);
-        assert_eq!(shared.items[1].as_slice(), &[2, 3, 2]);
-        assert_eq!(shared.items[0].alphabet, Some(4));
-        assert_eq!(shared.items[1].alphabet, Some(4));
+        assert_eq!(shared[0].as_slice(), &[0, 1, 0]);
+        assert_eq!(shared[1].as_slice(), &[2, 3, 2]);
+        assert_eq!(shared[0].alphabet, Some(4));
+        assert_eq!(shared[1].alphabet, Some(4));
     }
 
     #[test]
     fn canonical_order_matches_numpy_unique_sorted_codes() {
         let values = [10i64, -2, 7, 10, -2];
-        let buffer = desc(&values, IntDType::I64);
+        let buffer = desc(&values, NumericDType::I64);
         let first_seen =
             unsafe { normalize_one(&buffer, EncodeOptions::default()) }.expect("valid");
-        assert_eq!(first_seen.codes.as_slice(), &[0, 1, 2, 0, 1]);
+        // Values fit i32 exactly, so the default path preserves raw labels.
+        assert_eq!(first_seen.codes.as_slice(), &[10, -2, 7, 10, -2]);
+        assert_eq!(first_seen.alphabet, None);
 
         let canonical = unsafe {
             normalize_one(
@@ -823,7 +877,10 @@ mod tests {
     fn canonical_order_shared_mixed_widths_is_numeric() {
         let signed = [-5i64, 10, 0];
         let unsigned = [10u64, 2, u64::MAX];
-        let buffers = [desc(&signed, IntDType::I64), desc(&unsigned, IntDType::U64)];
+        let buffers = [
+            desc(&signed, NumericDType::I64),
+            desc(&unsigned, NumericDType::U64),
+        ];
         let normalized = unsafe {
             normalize_shared(
                 &buffers,
@@ -833,57 +890,132 @@ mod tests {
             )
         }
         .expect("valid shared normalization");
-        // Sorted labels: -5 -> 0, 0 -> 1, 2 -> 2, 10 -> 3, u64::MAX -> 4.
-        assert_eq!(normalized.items[0].as_slice(), &[0, 3, 1]);
-        assert_eq!(normalized.items[1].as_slice(), &[3, 2, 4]);
-        assert_eq!(normalized.items[1].alphabet, Some(5));
+        assert_eq!(normalized[0].as_slice(), &[0, 3, 1]);
+        assert_eq!(normalized[1].as_slice(), &[3, 2, 4]);
+        assert_eq!(normalized[1].alphabet, Some(5));
     }
 
     #[test]
     fn single_label_and_duplicate_labels() {
         let constant = [42i64; 5];
-        let buffer = desc(&constant, IntDType::I64);
+        let buffer = desc(&constant, NumericDType::I64);
         let normalized =
             unsafe { normalize_one(&buffer, EncodeOptions::default()) }.expect("valid");
-        assert_eq!(normalized.alphabet, Some(1));
-        assert_eq!(normalized.codes.as_slice(), &[0, 0, 0, 0, 0]);
+        assert_eq!(normalized.alphabet, None);
+        assert_eq!(normalized.codes.as_slice(), &[42, 42, 42, 42, 42]);
+
+        let wide_constant = [i64::MAX; 5];
+        let wide_buffer = desc(&wide_constant, NumericDType::I64);
+        let wide_normalized =
+            unsafe { normalize_one(&wide_buffer, EncodeOptions::default()) }.expect("valid");
+        assert_eq!(wide_normalized.alphabet, Some(1));
+        assert_eq!(wide_normalized.codes.as_slice(), &[0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn single_element_strided_i32_is_still_borrowed() {
+        let storage = [7i32, 8, 9];
+        for stride in [0isize, 8, 16] {
+            let descriptor = RawDescriptor::new(
+                storage.as_ptr() as usize,
+                1,
+                1,
+                NumericDType::I32,
+                stride,
+                0,
+            );
+            let normalized =
+                unsafe { normalize_one(&descriptor, EncodeOptions::default()) }.expect("valid");
+            assert!(normalized.codes.is_borrowed());
+            assert_eq!(normalized.as_slice(), &[7]);
+        }
     }
 
     #[test]
     fn rejects_empty_null_misaligned_and_overflowing_descriptors() {
         let empty: [i64; 0] = [];
-        let empty_buf = RawIntBuffer::new(empty.as_ptr() as usize, 0, IntDType::I64);
+        let empty_buf = RawDescriptor::new(empty.as_ptr() as usize, 0, 1, NumericDType::I64, 8, 0);
         assert_eq!(empty_buf.validate(), Err(BufferError::Empty));
 
-        let null_buf = RawIntBuffer::new(0, 3, IntDType::I64);
+        let null_buf = RawDescriptor::new(0, 3, 1, NumericDType::I64, 8, 0);
         assert_eq!(null_buf.validate(), Err(BufferError::NullPointer));
 
-        // Round-trip through an explicitly unaligned pointer without ever
-        // dereferencing it: validation must fail before any slice is formed.
         let bytes = [0u8; 16];
         let unaligned = bytes.as_ptr() as usize + 1;
-        let misaligned = RawIntBuffer::new(unaligned, 1, IntDType::I32);
+        let misaligned = RawDescriptor::new(unaligned, 1, 1, NumericDType::I32, 4, 0);
         assert!(matches!(
             misaligned.validate(),
             Err(BufferError::Misaligned { dtype: "int32", .. })
         ));
 
-        let overflowing = RawIntBuffer::new(8, usize::MAX, IntDType::I64);
+        let overflowing = RawDescriptor::new(8, usize::MAX, 1, NumericDType::I64, 8, 0);
         assert_eq!(overflowing.validate(), Err(BufferError::ByteLengthOverflow));
     }
 
     #[test]
-    fn rejects_empty_batch_and_unknown_descriptor() {
-        let error = unsafe { normalize_shared(&[], EncodeOptions::default()) }
+    fn rejects_bad_strides_and_noncontiguous_2d_layouts() {
+        let values = [1i32, 2, 3, 4];
+        let bad_stride =
+            RawDescriptor::new(values.as_ptr() as usize, 2, 1, NumericDType::I32, 2, 0);
+        assert!(matches!(
+            bad_stride.validate(),
+            Err(BufferError::MisalignedStride { dtype: "int32", .. })
+        ));
+
+        let noncontiguous_2d =
+            RawDescriptor::new(values.as_ptr() as usize, 2, 2, NumericDType::I32, 16, 4);
+        assert!(matches!(
+            noncontiguous_2d.validate(),
+            Err(BufferError::UnsupportedLayout(_))
+        ));
+    }
+
+    #[test]
+    fn dtype_codes_decode_and_reject_foreign_endianness() {
+        assert_eq!(NumericDType::from_code(1).unwrap(), NumericDType::Bool);
+        assert_eq!(NumericDType::from_code(4).unwrap(), NumericDType::I32);
+        assert_eq!(NumericDType::from_code(9).unwrap(), NumericDType::U64);
+        assert_eq!(NumericDType::from_code(10).unwrap(), NumericDType::F32);
+        assert_eq!(NumericDType::from_code(11).unwrap(), NumericDType::F64);
+        assert!(matches!(
+            NumericDType::from_code(0x104),
+            Err(BufferError::NonNativeByteOrder(_))
+        ));
+        assert!(matches!(
+            NumericDType::from_code(99),
+            Err(BufferError::UnsupportedDTypeCode(99))
+        ));
+    }
+
+    #[test]
+    fn float_descriptor_is_typed_but_rejected_for_discrete_normalization() {
+        let values = [1.0f64, 2.0, 1.0];
+        let descriptor = desc(&values, NumericDType::F64);
+        assert_eq!(descriptor.validate(), Ok(()));
+        let group = group_of(vec![descriptor]);
+        assert!(matches!(
+            unsafe { normalize_group(&group, EncodeOptions::default()) },
+            Err(BufferError::UnsupportedDiscreteDType(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_empty_batch_and_row_count_mismatch() {
+        let error = unsafe { normalize_groups_shared(&[], EncodeOptions::default()) }
+            .expect_err("empty batch must fail");
+        assert_eq!(error, BufferError::EmptyBatch);
+        let error = unsafe { normalize_groups_independent(&[], EncodeOptions::default()) }
             .expect_err("empty batch must fail");
         assert_eq!(error, BufferError::EmptyBatch);
 
-        let error = unsafe { normalize_independent(&[], EncodeOptions::default()) }
-            .expect_err("empty batch must fail");
-        assert_eq!(error, BufferError::EmptyBatch);
-
-        let error = IntDType::from_numpy_descriptor("<f8").expect_err("unsupported dtype");
-        assert_eq!(error, BufferError::UnsupportedDType("<f8".to_string()));
+        let left = [1i32, 2];
+        let right = [1i32, 2, 3];
+        let mismatch = RawGroup::new(vec![
+            desc(&left, NumericDType::I32),
+            desc(&right, NumericDType::I32),
+        ]);
+        assert_eq!(mismatch, Err(BufferError::RowCountMismatch));
+        assert_eq!(RawGroup::new(vec![]), Err(BufferError::EmptyGroup));
     }
 
     #[test]
@@ -891,7 +1023,7 @@ mod tests {
         let storage = [1i32, 2, 3, 4, 5, 6];
         let offset = 2;
         let view = &storage[offset..];
-        let buffer = desc(view, IntDType::I32);
+        let buffer = desc(view, NumericDType::I32);
         let normalized =
             unsafe { normalize_one(&buffer, EncodeOptions::default()) }.expect("valid");
         assert!(normalized.codes.is_borrowed());
@@ -908,7 +1040,7 @@ mod tests {
     #[test]
     fn uint32_values_above_i32_max_do_not_wrap_or_collide() {
         let values = [0u32, u32::MAX, 2_147_483_648, i32::MAX as u32, 1];
-        let buffer = desc(&values, IntDType::U32);
+        let buffer = desc(&values, NumericDType::U32);
         let normalized =
             unsafe { normalize_one(&buffer, EncodeOptions::default()) }.expect("valid");
         assert_eq!(normalized.alphabet, Some(5));
@@ -923,19 +1055,22 @@ mod tests {
     fn independent_mixed_width_batch_keeps_compact_per_buffer_modes() {
         let narrow = [-3i16, -3, 8];
         let wide = [i64::MAX, -3, i64::MAX];
-        let buffers = [desc(&narrow, IntDType::I16), desc(&wide, IntDType::I64)];
+        let buffers = [
+            desc(&narrow, NumericDType::I16),
+            desc(&wide, NumericDType::I64),
+        ];
         let normalized = unsafe { normalize_independent(&buffers, EncodeOptions::default()) }
             .expect("valid independent normalization");
-        assert!(normalized.items[0].alphabet.is_none());
-        assert_eq!(normalized.items[0].as_slice(), &[-3, -3, 8]);
-        assert_eq!(normalized.items[1].alphabet, Some(2));
-        assert_eq!(normalized.items[1].as_slice(), &[0, 1, 0]);
+        assert!(normalized[0].alphabet.is_none());
+        assert_eq!(normalized[0].as_slice(), &[-3, -3, 8]);
+        assert_eq!(normalized[1].alphabet, Some(2));
+        assert_eq!(normalized[1].as_slice(), &[0, 1, 0]);
     }
 
     #[test]
     fn repeated_normalization_is_deterministic() {
         let values = [10i64, -2, 7, 10, i64::MIN, 7];
-        let buffer = desc(&values, IntDType::I64);
+        let buffer = desc(&values, NumericDType::I64);
         let first = unsafe { normalize_one(&buffer, EncodeOptions::default()) }
             .expect("valid")
             .codes
@@ -950,44 +1085,144 @@ mod tests {
     }
 
     #[test]
-    fn numpy_dtype_descriptors_parse_and_check_endianness() {
-        assert_eq!(
-            IntDType::from_numpy_descriptor("<i8").unwrap(),
-            IntDType::I64
-        );
-        assert_eq!(
-            IntDType::from_numpy_descriptor("|i1").unwrap(),
-            IntDType::I8
-        );
-        assert_eq!(
-            IntDType::from_numpy_descriptor("<u4").unwrap(),
-            IntDType::U32
-        );
-        assert_eq!(
-            IntDType::from_numpy_descriptor("|b1").unwrap(),
-            IntDType::U8
-        );
-        assert_eq!(
-            IntDType::from_numpy_descriptor("=i2").unwrap(),
-            IntDType::I16
-        );
-        let foreign = if cfg!(target_endian = "little") {
-            ">i4"
-        } else {
-            "<i4"
-        };
-        assert!(matches!(
-            IntDType::from_numpy_descriptor(foreign),
-            Err(BufferError::NonNativeByteOrder(_))
-        ));
-        for invalid in ["", "<f8", "<i16", "|i2", "<b1", "<i0"] {
-            assert!(
-                matches!(
-                    IntDType::from_numpy_descriptor(invalid),
-                    Err(BufferError::UnsupportedDType(_)) | Err(BufferError::NonNativeByteOrder(_))
-                ),
-                "unexpected acceptance for {invalid:?}"
-            );
+    fn joint_groups_encode_rows_and_mixed_widths_exactly() {
+        let first = [1i32, 2, 1, 2];
+        let second = [10u64, 10, 20, 10];
+        let group = group_of(vec![
+            desc(&first, NumericDType::I32),
+            desc(&second, NumericDType::U64),
+        ]);
+        let normalized =
+            unsafe { normalize_group(&group, EncodeOptions::default()) }.expect("valid");
+        assert_eq!(normalized.alphabet, Some(3));
+        assert_eq!(normalized.as_slice(), &[0, 1, 2, 1]);
+    }
+
+    #[test]
+    fn c_contiguous_2d_array_encodes_rows_as_joint_labels() {
+        let matrix = [[1i64, 2, 1], [2, 3, 2], [1, 2, 3]];
+        let descriptor =
+            RawDescriptor::new(matrix.as_ptr() as usize, 3, 3, NumericDType::I64, 24, 8);
+        let group = group_of(vec![descriptor]);
+        let normalized =
+            unsafe { normalize_group(&group, EncodeOptions::default()) }.expect("valid");
+        assert_eq!(normalized.as_slice(), &[0, 1, 2]);
+        assert_eq!(normalized.alphabet, Some(3));
+    }
+
+    #[test]
+    fn canonical_row_order_sorts_lexicographically() {
+        let first = [2i32, -1, 2];
+        let second = [0i32, 5, 0];
+        let group = group_of(vec![
+            desc(&first, NumericDType::I32),
+            desc(&second, NumericDType::I32),
+        ]);
+        let mut encoded = Vec::new();
+        let mut encoder = RowEncoder::new(true);
+        let mut row = Vec::new();
+        for index in 0..group.rows {
+            unsafe { fill_group_row(&group, index, &mut row) };
+            encoder.encode_row(&row, &mut encoded).expect("valid");
         }
+        let mut batches = vec![encoded];
+        encoder.relabel(&mut batches);
+        // Labels are (2, 0) and (-1, 5): sorted (-1, 5) -> 0, (2, 0) -> 1.
+        assert_eq!(batches[0], vec![1, 0, 1]);
+    }
+
+    #[test]
+    fn shared_joint_group_uses_independent_sorted_dense_codes() {
+        let matrix = [[1i32, 2], [2, 1], [1, 2], [3, 4]];
+        let matrix_descriptor =
+            RawDescriptor::new(matrix.as_ptr() as usize, 4, 2, NumericDType::I32, 8, 4);
+        let matrix_group = group_of(vec![matrix_descriptor]);
+        let labels = [1i32, 2, 1, 2];
+        let label_group = group_of(vec![desc(&labels, NumericDType::I32)]);
+        let normalized = unsafe {
+            normalize_groups_shared(&[matrix_group, label_group], EncodeOptions::default())
+        }
+        .expect("valid shared groups");
+        // Sorted unique rows: (1, 2) -> 0, (2, 1) -> 1, (3, 4) -> 2.
+        assert_eq!(normalized[0].as_slice(), &[0, 1, 0, 2]);
+        assert_eq!(normalized[0].alphabet, Some(3));
+        // The 1D side maps exact scalar labels through the same shared table.
+        assert_eq!(normalized[1].as_slice(), &[1, 2, 1, 2]);
+        assert_eq!(normalized[1].alphabet, Some(3));
+        assert!(!normalized[1].codes.is_borrowed());
+    }
+
+    #[test]
+    fn shared_joint_group_with_wide_single_side_preserves_exact_support() {
+        let matrix = [[1i32, 2], [2, 1], [1, 2], [3, 4]];
+        let matrix_descriptor =
+            RawDescriptor::new(matrix.as_ptr() as usize, 4, 2, NumericDType::I32, 8, 4);
+        let matrix_group = group_of(vec![matrix_descriptor]);
+        let wide = [0u64, 1u64 << 63, 0, 2];
+        let wide_group = group_of(vec![desc(&wide, NumericDType::U64)]);
+        let normalized = unsafe {
+            normalize_groups_shared(
+                &[matrix_group.clone(), wide_group.clone()],
+                EncodeOptions::default(),
+            )
+        }
+        .expect("valid shared groups");
+        assert_eq!(normalized[0].as_slice(), &[0, 1, 0, 2]);
+        // 0 matches joint code 0 and 2 matches joint code 2; 2^63 is an extra label.
+        assert_eq!(normalized[1].as_slice(), &[0, 3, 0, 2]);
+        assert_eq!(normalized[0].alphabet, Some(4));
+        assert_eq!(normalized[1].alphabet, Some(4));
+
+        let reversed = unsafe {
+            normalize_groups_shared(&[wide_group, matrix_group], EncodeOptions::default())
+        }
+        .expect("valid shared groups");
+        assert_eq!(reversed[0].as_slice(), &[0, 1, 0, 2]);
+        assert_eq!(reversed[1].as_slice(), &[0, 3, 0, 2]);
+        assert_eq!(reversed[0].alphabet, Some(4));
+        assert_eq!(reversed[1].alphabet, Some(4));
+    }
+
+    #[test]
+    fn single_column_2d_and_joint_component_geometry_is_unambiguous() {
+        let values = [10i32, 20, 10, 20];
+        let standalone =
+            RawDescriptor::new(values.as_ptr() as usize, 4, 1, NumericDType::I32, 4, 0);
+        let joint = RawDescriptor::new(values.as_ptr() as usize, 4, 1, NumericDType::I32, 4, 4);
+        assert!(group_of(vec![standalone]).is_single_1d());
+        assert!(!group_of(vec![joint]).is_single_1d());
+        let standalone_norm =
+            unsafe { normalize_group(&group_of(vec![standalone]), EncodeOptions::default()) }
+                .expect("valid standalone");
+        assert_eq!(standalone_norm.alphabet, None);
+        assert_eq!(standalone_norm.as_slice(), &[10, 20, 10, 20]);
+        let joint_norm =
+            unsafe { normalize_group(&group_of(vec![joint]), EncodeOptions::default()) }
+                .expect("valid joint");
+        assert_eq!(joint_norm.alphabet, Some(2));
+        assert_eq!(joint_norm.as_slice(), &[0, 1, 0, 1]);
+    }
+
+    #[test]
+    fn shared_groups_share_codes_row_wise() {
+        let p_cols = ([1i32, 2], [3i32, 4]);
+        let q_cols = ([2i32, 5], [4i32, 6]);
+        let p_group = group_of(vec![
+            desc(&p_cols.0, NumericDType::I32),
+            desc(&p_cols.1, NumericDType::I32),
+        ]);
+        let q_group = group_of(vec![
+            desc(&q_cols.0, NumericDType::I32),
+            desc(&q_cols.1, NumericDType::I32),
+        ]);
+        let normalized =
+            unsafe { normalize_groups_shared(&[p_group, q_group], EncodeOptions::default()) }
+                .expect("valid shared groups");
+        // Joint groups are reduced independently to sorted dense codes, matching
+        // Python's cross-entropy reduce_joint_space semantics.
+        assert_eq!(normalized[0].as_slice(), &[0, 1]);
+        assert_eq!(normalized[1].as_slice(), &[0, 1]);
+        assert_eq!(normalized[0].alphabet, Some(2));
+        assert_eq!(normalized[1].alphabet, Some(2));
     }
 }

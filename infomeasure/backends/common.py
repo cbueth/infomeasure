@@ -97,6 +97,16 @@ def raw_input_count(estimator):
     return None if raw is None else len(raw)
 
 
+def validate_space_stats(stats, entry_point: str):
+    """Validate compact Rust warning statistics ``(n, k, f1, f2)``."""
+    if not isinstance(stats, tuple) or len(stats) != 4:
+        raise RuntimeError(
+            f"Native {entry_point} entry point must return compact space "
+            "statistics (n, k, f1, f2)."
+        )
+    return stats
+
+
 def warn_ansb_space(n: int, k: int, threshold) -> bool:
     """Emit ANSB undersampling/undefined warnings for one space.
 
@@ -121,6 +131,12 @@ def warn_cwj_group(f1, f2) -> None:
             "There are no singletons and doubletons in the data, "
             "the corrections becomes negible."
         )
+
+
+def warn_cwj_stats(stats) -> None:
+    """Emit CWJ warnings from compact Rust ``(n, k, f1, f2)`` metadata."""
+    _, _, f1, f2 = validate_space_stats(stats, "Chao-Wang-Jost")
+    warn_cwj_group(f1, f2)
 
 
 def warn_no_common_support() -> None:

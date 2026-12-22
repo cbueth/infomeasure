@@ -151,16 +151,16 @@ def test_joint_and_cross_entropy_selection(require_native):
             ([1, 2, 1, 2], [4, 4, 5, 5]), measure="h", approach="discrete"
         )
         r_global, r_local = auto_joint.global_val(), auto_joint.local_vals()
-    assert auto_joint.backend_used == "python"
+    assert auto_joint.backend_used == "rust"
     assert_allclose(r_global, p_global)
     assert_allclose(r_local, p_local)
-    with (
-        im.backend("rust"),
-        pytest.raises(UnsupportedBackendOperationError),
-    ):
-        im.estimator(
+    with im.backend("rust"):
+        rust_joint = im.estimator(
             ([1, 2, 1, 2], [4, 4, 5, 5]), measure="h", approach="discrete"
-        ).global_val()
+        )
+        assert_allclose(rust_joint.global_val(), p_global)
+        assert_allclose(rust_joint.local_vals(), p_local)
+    assert rust_joint.backend_used == "rust"
 
     with im.backend("python"):
         python_cross = im.estimator(
@@ -242,7 +242,7 @@ def test_native_runtime_error_is_not_retried(monkeypatch):
         CAPABILITIES = ("entropy.discrete.mle.global",)
 
         @staticmethod
-        def discrete_entropy_mle_global(address, n, dtype):
+        def discrete_entropy_mle_global(descriptor):
             raise RuntimeError("native failure")
 
     monkeypatch.setattr(common, "load_native", lambda: BrokenNative())
