@@ -166,6 +166,96 @@ def _ansb_entropy_nats(n, k_effective):
     return (_EULER_GAMMA - math.log(2)) + 2 * math.log(n) - digamma(coincidences)
 
 
+def _shrink_probs(values):
+    n = len(values)
+    counts = _counts(values)
+    k = len(counts)
+    target = 1.0 / k
+    if n <= 1:
+        lam = 1.0
+    else:
+        probs = {label: count / n for label, count in counts.items()}
+        var_sum = sum(p * (1.0 - p) / (n - 1.0) for p in probs.values())
+        msp = sum((p - target) ** 2 for p in probs.values())
+        lam = 1.0 if msp == 0 else max(0.0, min(1.0, var_sum / msp))
+    return {
+        label: lam * target + (1.0 - lam) * (count / n)
+        for label, count in counts.items()
+    }
+
+
+def _shrink_entropy_nats(values):
+    probs = _shrink_probs(values)
+    return -sum(p * math.log(p) for p in probs.values() if p > 0.0)
+
+
+def _shrink_local_nats(values):
+    probs = _shrink_probs(values)
+    return [-math.log(probs[value]) for value in values]
+
+
+def _grassberger_local_nats(values):
+    n = len(values)
+    counts = _counts(values)
+    log_n = math.log(n)
+    return [
+        log_n - digamma(counts[value]) - ((-1) ** counts[value]) / (counts[value] + 1)
+        for value in values
+    ]
+
+
+def _grassberger_entropy_nats(values):
+    return sum(_grassberger_local_nats(values)) / len(values)
+
+
+def _zhang_t2(count, n):
+    if count == 0 or count >= n:
+        return 0.0
+    t1 = 1.0
+    total = 0.0
+    for k in range(1, n - count + 1):
+        factor = 1.0 - (count - 1.0) / (n - k)
+        t1 *= factor
+        total += t1 / k
+    return total
+
+
+def _zhang_contributions(values):
+    n = len(values)
+    counts = _counts(values)
+    return {label: _zhang_t2(count, n) for label, count in counts.items()}
+
+
+def _zhang_entropy_nats(values):
+    n = len(values)
+    counts = _counts(values)
+    return sum((count / n) * _zhang_t2(count, n) for count in counts.values())
+
+
+def _zhang_local_nats(values):
+    contributions = _zhang_contributions(values)
+    return [contributions[value] for value in values]
+
+
+def _chao_shen_entropy_nats(values):
+    n = len(values)
+    counts = _counts(values)
+    f1 = sum(1 for count in counts.values() if count == 1)
+    if f1 == n:
+        f1 -= 1
+    coverage = 1.0 - f1 / n
+    total = 0.0
+    for count in counts.values():
+        pa = coverage * (count / n)
+        if pa <= 0.0:
+            continue
+        la = 1.0 - (1.0 - pa) ** n
+        if la <= 0.0:
+            continue
+        total -= pa * math.log(pa) / la
+    return total
+
+
 def _space_counts(series, cond=None):
     n = len(series[0])
     if cond is None:
@@ -215,14 +305,21 @@ class _FakeNativeBase:
 
 
 class FakeLazyNative(_FakeNativeBase):
-    """Fake hybrid binding: new descriptor capabilities plus legacy methods."""
+    """Fake binding: descriptor entropy/cross APIs plus legacy flat MI/CMI."""
 
     CAPABILITIES = (
         "entropy.discrete.mle.global",
         "entropy.discrete.mle.local",
         "entropy.discrete.miller_madow.global",
         "entropy.discrete.miller_madow.local",
+        "entropy.discrete.shrink.global",
+        "entropy.discrete.shrink.local",
+        "entropy.discrete.grassberger.global",
+        "entropy.discrete.grassberger.local",
+        "entropy.discrete.zhang.global",
+        "entropy.discrete.zhang.local",
         "entropy.discrete.bonachela.global",
+        "entropy.discrete.chao_shen.global",
         "entropy.discrete.bayes.global",
         "entropy.discrete.ansb.global",
         "entropy.discrete.chao_wang_jost.global",
@@ -253,6 +350,13 @@ class FakeLazyNative(_FakeNativeBase):
         self.local_calls = 0
         self.mm_global_calls = 0
         self.mm_local_calls = 0
+        self.shrink_global_calls = 0
+        self.shrink_local_calls = 0
+        self.grassberger_global_calls = 0
+        self.grassberger_local_calls = 0
+        self.zhang_global_calls = 0
+        self.zhang_local_calls = 0
+        self.chao_shen_global_calls = 0
         self.bayes_entropy_calls = 0
         self.bayes_entropy_args = None
         self.ansb_global_calls = 0
@@ -304,9 +408,43 @@ class FakeLazyNative(_FakeNativeBase):
         self._write_local(local_address, n, local)
         return None
 
+    def discrete_entropy_shrink_global(self, address, n, dtype):
+        self.shrink_global_calls += 1
+        return _shrink_entropy_nats(self._values(address, n, dtype))
+
+    def discrete_entropy_shrink_local(self, address, local_address, n, dtype):
+        self.shrink_local_calls += 1
+        values = self._values(address, n, dtype)
+        self._write_local(local_address, n, _shrink_local_nats(values))
+        return None
+
+    def discrete_entropy_grassberger_global(self, address, n, dtype):
+        self.grassberger_global_calls += 1
+        return _grassberger_entropy_nats(self._values(address, n, dtype))
+
+    def discrete_entropy_grassberger_local(self, address, local_address, n, dtype):
+        self.grassberger_local_calls += 1
+        values = self._values(address, n, dtype)
+        self._write_local(local_address, n, _grassberger_local_nats(values))
+        return None
+
+    def discrete_entropy_zhang_global(self, address, n, dtype):
+        self.zhang_global_calls += 1
+        return _zhang_entropy_nats(self._values(address, n, dtype))
+
+    def discrete_entropy_zhang_local(self, address, local_address, n, dtype):
+        self.zhang_local_calls += 1
+        values = self._values(address, n, dtype)
+        self._write_local(local_address, n, _zhang_local_nats(values))
+        return None
+
     def discrete_entropy_bonachela_global(self, address, n, dtype):
         self.global_calls += 1
         return 1.0
+
+    def discrete_entropy_chao_shen_global(self, address, n, dtype):
+        self.chao_shen_global_calls += 1
+        return _chao_shen_entropy_nats(self._values(address, n, dtype))
 
     def discrete_entropy_bayes_global(
         self, address, n, dtype, alpha_kind, alpha_value, k_override

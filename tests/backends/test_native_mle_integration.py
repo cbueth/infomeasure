@@ -1,4 +1,4 @@
-"""Real-extension integration tests for MLE discrete entropy and cross-entropy."""
+"""Real-extension integration tests for migrated discrete entropy/cross ABI."""
 
 import sys
 
@@ -22,12 +22,8 @@ from numpy.testing import assert_allclose
 
 import infomeasure as im
 from infomeasure.backends import common
-from infomeasure.backends import discrete_cross_entropy as ce_adapter
 from infomeasure.backends import discrete_entropy as entropy_adapter
-from infomeasure.backends import discrete_mi_cmi as mi_adapter
-from infomeasure.utils.data import DiscreteData, LazyDiscreteData
 from infomeasure.utils.exceptions import UnsupportedBackendOperationError
-import infomeasure.utils.data as data_module
 from tests.backends.fake_native import FakeLazyNative
 
 
@@ -45,43 +41,6 @@ SUPPORTED_DTYPES = (
     uint64,
     bool_,
 )
-
-
-class _PrepGuard:
-    """Fail if the supported protocol path touches Python O(n) preparation."""
-
-    def __init__(self, monkeypatch):
-        self.calls = []
-
-        def fail(name):
-            def wrapped(*args, **kwargs):
-                self.calls.append(name)
-                raise AssertionError(f"unexpected Python preparation call: {name}")
-
-            return wrapped
-
-        monkeypatch.setattr(
-            DiscreteData,
-            "from_data",
-            classmethod(fail("DiscreteData.from_data")),
-        )
-        monkeypatch.setattr(
-            LazyDiscreteData, "resolve", fail("LazyDiscreteData.resolve")
-        )
-        monkeypatch.setattr(common, "factorize_discrete", fail("factorize_discrete"))
-        monkeypatch.setattr(
-            entropy_adapter, "factorize_discrete", fail("factorize_discrete")
-        )
-        monkeypatch.setattr(
-            ce_adapter, "factorize_discrete", fail("factorize_discrete")
-        )
-        monkeypatch.setattr(
-            mi_adapter, "factorize_discrete", fail("factorize_discrete")
-        )
-        monkeypatch.setattr(data_module, "unique", fail("numpy.unique"))
-
-    def assert_clean(self):
-        assert self.calls == []
 
 
 def _python_reference(data, *, base="e", local=False):
@@ -144,7 +103,7 @@ def test_native_mle_capabilities_and_direct_abi(require_native):
 
 @pytest.mark.parametrize("dtype", SUPPORTED_DTYPES)
 @pytest.mark.parametrize("flow", ["global_first", "local_first"])
-def test_native_mle_entropy_dtype_flows(require_native, monkeypatch, dtype, flow):
+def test_native_mle_entropy_dtype_flows(require_native, prep_guard, dtype, flow):
     if dtype is bool_:
         data = array([True, False, True, True, False, True], dtype=dtype)
     elif dtype(0).dtype.kind == "i" and dtype(0).dtype.itemsize < 8:
@@ -154,7 +113,7 @@ def test_native_mle_entropy_dtype_flows(require_native, monkeypatch, dtype, flow
 
     expected_global = _python_reference(data)
     expected_local = _python_reference(data, local=True)
-    guard = _PrepGuard(monkeypatch)
+    prep_guard()
 
     with im.backend("auto"):
         estimator = im.estimator(data, measure="h", approach="discrete")
@@ -169,15 +128,14 @@ def test_native_mle_entropy_dtype_flows(require_native, monkeypatch, dtype, flow
     assert estimator.backend_used == "rust"
     assert_allclose(estimator.global_val(), expected_global)
     assert_allclose(estimator.local_vals(), expected_local)
-    guard.assert_clean()
 
 
 @pytest.mark.parametrize("base", ["e", 2, 10, 0])
 @pytest.mark.parametrize("flow", ["global_first", "local_first"])
-def test_native_mle_entropy_base_semantics(require_native, monkeypatch, base, flow):
+def test_native_mle_entropy_base_semantics(require_native, prep_guard, base, flow):
     expected_global = _python_reference(DATA, base=base)
     expected_local = _python_reference(DATA, base=base, local=True)
-    guard = _PrepGuard(monkeypatch)
+    prep_guard()
 
     with im.backend("rust"):
         estimator = im.estimator(DATA, measure="h", approach="discrete", base=base)
@@ -196,7 +154,6 @@ def test_native_mle_entropy_base_semantics(require_native, monkeypatch, base, fl
     if base == 0:
         assert global_value == 0.0
         assert_allclose(local_values, zeros(len(DATA)))
-    guard.assert_clean()
 
 
 @pytest.mark.parametrize(
@@ -210,7 +167,7 @@ def test_native_mle_entropy_base_semantics(require_native, monkeypatch, base, fl
     ],
 )
 def test_native_cross_entropy_mle_supported_dtypes(
-    require_native, monkeypatch, p_dtype, q_dtype
+    require_native, prep_guard, p_dtype, q_dtype
 ):
     if p_dtype is bool_:
         p = array([True, False, True, True], dtype=p_dtype)
@@ -218,7 +175,7 @@ def test_native_cross_entropy_mle_supported_dtypes(
         p = array([1, 1, 2, 3], dtype=p_dtype)
     q = array([1, 2, 2, 4], dtype=q_dtype)
     expected = _python_cross_reference(p, q)
-    guard = _PrepGuard(monkeypatch)
+    prep_guard()
 
     with im.backend("auto"):
         estimator = im.estimator(p, q, measure="cross_entropy", approach="discrete")
@@ -226,14 +183,12 @@ def test_native_cross_entropy_mle_supported_dtypes(
 
     assert estimator.backend_used == "rust"
     assert_allclose(value, expected)
-    guard.assert_clean()
 
 
 def test_native_cross_entropy_support_status_and_warnings(
-    require_native, monkeypatch, caplog
+    require_native, prep_guard, caplog
 ):
-    guard = _PrepGuard(monkeypatch)
-
+    prep_guard()
     disjoint_p = array([1, 2], dtype=int64)
     disjoint_q = array([3, 4], dtype=int64)
     caplog.clear()
@@ -264,7 +219,6 @@ def test_native_cross_entropy_support_status_and_warnings(
     assert not [
         record for record in caplog.records if "No common support" in record.message
     ]
-    guard.assert_clean()
 
 
 def test_native_mle_unsupported_inputs_fall_back_to_python(require_native):
@@ -342,33 +296,38 @@ def test_native_mle_unaligned_input_falls_back_to_python(require_native):
         im.estimator(data, measure="h", approach="discrete").global_val()
 
 
-def test_native_other_approaches_do_not_advertise_descriptor_capabilities(
+def test_native_migrated_approaches_do_not_advertise_old_flat_abi(
     require_native,
 ):
-    # Only MLE exposes descriptor entropy/cross-entropy capabilities.
     capabilities = set(require_native.CAPABILITIES)
-    assert "entropy.discrete.miller_madow.global" not in capabilities
-    assert "entropy.discrete.miller_madow.local" not in capabilities
-    assert "cross_entropy.discrete.miller_madow.global" not in capabilities
-
-    data = array([1, 1, 2, 3, 3, 4, 5], dtype=int64)
-    with im.backend("python"):
-        expected_global = im.estimator(
-            data, measure="h", approach="miller_madow"
-        ).global_val()
-        expected_local = im.estimator(
-            data, measure="h", approach="miller_madow"
-        ).local_vals()
-        expected_cross = im.cross_entropy(P_CROSS, Q_CROSS, approach="miller_madow")
-    with im.backend("auto"):
-        estimator = im.estimator(data, measure="h", approach="miller_madow")
-        assert_allclose(estimator.global_val(), expected_global)
-        assert_allclose(estimator.local_vals(), expected_local)
-        cross = im.estimator(
-            P_CROSS, Q_CROSS, measure="cross_entropy", approach="miller_madow"
+    local_entropy = ("miller_madow", "shrink", "grassberger", "zhang")
+    global_entropy = (
+        "bonachela",
+        "chao_shen",
+        "chao_wang_jost",
+        "bayes",
+        "ansb",
+    )
+    for approach in local_entropy:
+        assert f"entropy.discrete.{approach}" not in capabilities
+        assert f"entropy.discrete.{approach}.global" in capabilities
+        assert f"entropy.discrete.{approach}.local" in capabilities
+        assert not hasattr(require_native, f"discrete_entropy_{approach}")
+        assert callable(getattr(require_native, f"discrete_entropy_{approach}_global"))
+        assert callable(getattr(require_native, f"discrete_entropy_{approach}_local"))
+    for approach in global_entropy:
+        assert f"entropy.discrete.{approach}" not in capabilities
+        assert f"entropy.discrete.{approach}.global" in capabilities
+        assert f"entropy.discrete.{approach}.local" not in capabilities
+        assert not hasattr(require_native, f"discrete_entropy_{approach}")
+        assert callable(getattr(require_native, f"discrete_entropy_{approach}_global"))
+    for approach in ("miller_madow", "bayes"):
+        assert f"cross_entropy.discrete.{approach}" not in capabilities
+        assert f"cross_entropy.discrete.{approach}.global" in capabilities
+        assert not hasattr(require_native, f"discrete_cross_entropy_{approach}")
+        assert callable(
+            getattr(require_native, f"discrete_cross_entropy_{approach}_global")
         )
-        assert_allclose(cross.global_val(), expected_cross)
-    assert estimator.backend_used == cross.backend_used == "rust"
 
 
 def test_native_runtime_error_does_not_trigger_hidden_python_fallback(

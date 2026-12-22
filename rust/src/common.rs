@@ -3,11 +3,12 @@
 
 use std::slice;
 
+use infomeasure::estimators::approaches::discrete::DiscreteCounts;
+use infomeasure::estimators::approaches::discrete::bayes::AlphaParam;
+use infomeasure::estimators::traits::LocalValues;
 use ndarray::Array1;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-
-use infomeasure::estimators::traits::LocalValues;
 
 use crate::raw_buffer::{
     BufferError, EncodeOptions, IntDType, NormalizedBatch, NormalizedCodes, RawIntBuffer,
@@ -39,6 +40,30 @@ pub(crate) fn normalize_raw_buffers(
 ) -> PyResult<NormalizedBatch<'static>> {
     // See `normalize_raw_buffer` for the caller-owned lifetime contract.
     unsafe { normalize_shared(buffers, EncodeOptions::default()) }.map_err(buffer_error)
+}
+
+pub(crate) fn parse_alpha(alpha_kind: &str, alpha_value: f64) -> PyResult<AlphaParam> {
+    match alpha_kind {
+        "value" => Ok(AlphaParam::Value(alpha_value)),
+        "jeffrey" => Ok(AlphaParam::Jeffrey),
+        "laplace" => Ok(AlphaParam::Laplace),
+        "sch-grass" => Ok(AlphaParam::SchGrass),
+        "min-max" => Ok(AlphaParam::MinMax),
+        _ => Err(PyValueError::new_err(format!(
+            "Unknown Bayes alpha kind {alpha_kind:?}."
+        ))),
+    }
+}
+
+/// Build validated support counts from an owned label-frequency map.
+pub(crate) fn counts_from_frequencies<I>(frequencies: I, label: &str) -> PyResult<DiscreteCounts>
+where
+    I: IntoIterator<Item = (i32, usize)>,
+{
+    let (labels, counts): (Vec<i32>, Vec<usize>) = frequencies.into_iter().unzip();
+    DiscreteCounts::try_from_vec(labels, counts).map_err(|error| {
+        PyRuntimeError::new_err(format!("Failed to build {label} support counts: {error}."))
+    })
 }
 
 pub(crate) fn require_buffer(ptr: usize, what: &str) -> PyResult<()> {
