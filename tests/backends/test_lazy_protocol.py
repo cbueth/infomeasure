@@ -1853,10 +1853,10 @@ def test_mi_cmi_protocol_helper_edges():
 
 
 @pytest.mark.parametrize("n_arrays", [1, 3])
-def test_mle_cross_entropy_validate_requires_two_data_arrays(n_arrays):
+def test_cross_entropy_validate_requires_two_data_arrays(n_arrays):
     arrays = tuple(array([1, 2], dtype=int64) for _ in range(n_arrays))
     estimator = SimpleNamespace(base="e", _native_raw_inputs=lambda: arrays)
-    assert ce_adapter._validate_mle_cross_entropy(estimator) == (
+    assert ce_adapter._validate_cross_entropy(estimator) == (
         "Native discrete cross-entropy requires two data arrays."
     )
 
