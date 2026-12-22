@@ -3,31 +3,32 @@
 This module is deliberately a thin reconciliation layer between Python's
 stateful estimator API and direct, stateless native calculation entry points.
 Python owns validation, warnings, base conversion, caching and fallback;
-native code receives borrowed array descriptors and scalar parameters and
-returns scalar/array results.  No Rust-side mirror of Python objects or state
-is required.
+native code receives compact typed array/group descriptors and scalar
+parameters and returns scalar/array results. No Rust-side mirror of Python
+objects or state is required.
 
 An adapter declares an operation with:
 
-* a prepare callback: O(1) validation plus borrowed array descriptors,
+* a prepare callback: O(1) validation plus compact typed descriptors,
 * a global-only invocation callback (required),
-* an optional local invocation callback.
+* an optional local invocation callback receiving the Python-decided scale.
 
-``prepare`` returns ``NOT_APPLICABLE`` when the input cannot be represented by
-zero-copy descriptors or when the adapter needs legacy validation instead.
-Dispatch then tries the legacy adapter before any Python fallback or native
-call happens.
-
-Zero-copy descriptor scope: the current binding/raw-buffer layer accepts only
-non-empty, C-contiguous, one-dimensional integer/bool label arrays.  Float,
-complex, object/string, NaN-label, non-contiguous, multi-dimensional/joint
-inputs intentionally keep the legacy/Python O(n) preparation and warning
-semantics (including NaN-label fallback and joint-space reduction).
+``prepare`` returns ``NOT_APPLICABLE`` when the request is not applicable to
+this adapter (so another adapter / Python fallback may handle it) or a
+``DescriptorRejection`` for an unsupported descriptor input. Descriptor
+rejections are handled pre-call: explicit ``rust`` raises the clear unsupported
+reason and ``auto`` emits any Python-owned fallback warning before using
+Python.
 
 The shared runner chooses the requested entry point, converts natural-log
 results using Python's log-base convention, and wraps local computation in a
 lazy loader so a later ``local_vals()`` call does not re-prepare inputs or
-switch backends.
+switch backends. Operations opting into native local scaling pass the
+Python-decided scale to the binding, which writes already-scaled locals and
+returns the scaled global in one pass; protocol never rescales or averages
+those locals in Python. The native global preserves Python's
+``mean(natural locals) * scale`` operation order, with compensated summation
+allowed to differ from NumPy's pairwise mean by a few ulp.
 """
 
 from dataclasses import dataclass, field
@@ -35,6 +36,8 @@ from typing import Any, Callable
 
 from numpy import mean, ndarray
 
+from ..utils.config import logger
+from ..utils.exceptions import UnsupportedBackendOperationError
 from . import common
 from .common import (
     entropy_scale,
@@ -42,6 +45,7 @@ from .common import (
     scale_zero_base_values,
     unsupported,
 )
+from .descriptors import DescriptorRejection
 from .models import (
     NATIVE_UNAVAILABLE,
     NOT_APPLICABLE,
@@ -51,15 +55,21 @@ from .models import (
 )
 from .registry import register_adapter
 
+__all__ = [
+    "NativeNames",
+    "NativeOperation",
+    "native_names",
+    "register_operation",
+    "validate_native_tuple",
+]
+
 
 @dataclass(frozen=True)
 class NativeArray:
-    """Borrowed one-dimensional array descriptor (O(1) to construct).
+    """Flat pointer/length/dtype descriptor used by the MI/CMI adapter.
 
-    ``owner`` keeps the source array alive for the duration of the call and
-    for lazy local loaders; it is never sent to native code.  ``address``,
-    ``length`` and ``dtype`` form the raw-buffer descriptor passed to the
-    binding ABI.
+    The shared discrete foundation uses the typed descriptors in
+    :mod:`infomeasure.backends.descriptors`.
     """
 
     address: int
@@ -70,32 +80,8 @@ class NativeArray:
     strides: tuple[int, ...]
     owner: Any = field(default=None, repr=False, compare=False)
 
-    @classmethod
-    def from_ndarray(cls, array: ndarray) -> "NativeArray":
-        if not isinstance(array, ndarray):
-            raise TypeError("NativeArray requires a numpy ndarray.")
-        return cls(
-            address=int(array.ctypes.data),
-            length=int(array.shape[0]),
-            dtype=array.dtype.str,
-            itemsize=int(array.dtype.itemsize),
-            shape=tuple(array.shape),
-            strides=tuple(array.strides),
-            owner=array,
-        )
 
-
-def native_array(array):
-    """Return a borrowed descriptor for an integer/bool 1D C-contiguous array.
-
-    Validation is O(1).  The current raw-buffer/descriptor scope is limited to
-    native-endian integer/bool labels (``dtype.kind`` in ``b/i/u``) with a
-    supported width, aligned data pointer and C-contiguous layout: their
-    equality semantics do not depend on float NaN handling.  ``None`` means the
-    input is not representable as a verified zero-copy descriptor and the
-    adapter should return ``NOT_APPLICABLE`` so legacy/Python preparation
-    handles it.
-    """
+def _legacy_native_array(array):
     if not isinstance(array, ndarray):
         return None
     if array.ndim != 1 or len(array) == 0:
@@ -113,19 +99,22 @@ def native_array(array):
     address = int(array.ctypes.data)
     if address == 0 or address % dtype.alignment:
         return None
-    return NativeArray.from_ndarray(array)
+    return NativeArray(
+        address=address,
+        length=int(array.shape[0]),
+        dtype=array.dtype.str,
+        itemsize=int(array.dtype.itemsize),
+        shape=tuple(array.shape),
+        strides=tuple(array.strides),
+        owner=array,
+    )
 
 
 def native_arrays(arrays):
-    """Return descriptors for multiple series, or ``None`` for legacy fallback.
-
-    MI/CMI (data series plus optional condition), cross-entropy (two series)
-    and TE/CTE (source, dest, optional condition) use the same helper without
-    elementwise Python work.
-    """
+    """Flat descriptors for MI/CMI adapter arrays."""
     descriptors = []
     for array in arrays:
-        descriptor = native_array(array)
+        descriptor = _legacy_native_array(array)
         if descriptor is None:
             return None
         descriptors.append(descriptor)
@@ -167,12 +156,17 @@ class NativeOperation:
     capability: str
     prepare: Callable[[Any], Any]
     invoke_global: Callable[[Any, Any, Any], float] | None
-    invoke_local: Callable[[Any, Any, Any], LocalResult] | None = None
+    invoke_local: Callable[[Any, Any, Any, float], LocalResult] | None = None
     global_capability: str | None = None
     local_capability: str | None = None
     predicate: Callable[[Any], bool] | None = None
     validate: Callable[[Any], str | None] | None = None
     local_unavailable_error: Callable[[], BaseException] | None = None
+    # True when invoke_local passes ``scale`` to the binding and receives
+    # already-scaled locals plus the scaled global. False applies Python
+    # scaling. With derive_global=False a local loader returns ``None`` as its
+    # global value.
+    scaled_locals: bool = False
 
     @property
     def required_global_capability(self) -> str:
@@ -204,6 +198,15 @@ def _scale_global(native_global, scale: float) -> float:
     return value * scale
 
 
+def _validate_local_array(local_values):
+    if not isinstance(local_values, ndarray) or local_values.ndim != 1:
+        raise RuntimeError(
+            "Native local values must be a one-dimensional array, got "
+            f"{type(local_values)} with shape "
+            f"{getattr(local_values, 'shape', None)}."
+        )
+
+
 def _scale_local(
     local_nats: ndarray,
     native_global,
@@ -211,11 +214,7 @@ def _scale_local(
     *,
     derive_global: bool = True,
 ):
-    if not isinstance(local_nats, ndarray) or local_nats.ndim != 1:
-        raise RuntimeError(
-            "Native local values must be a one-dimensional array, got "
-            f"{type(local_nats)} with shape {getattr(local_nats, 'shape', None)}."
-        )
+    _validate_local_array(local_nats)
     if scale == 0.0:
         local_values = scale_zero_base_values(local_nats)
         if native_global is not None:
@@ -246,11 +245,47 @@ def validate_native_tuple(result, size: int, entry_point: str, fields):
     return result
 
 
-def _invoke_local(operation: NativeOperation, native, prepared, estimator):
-    local_result = operation.invoke_local(native, prepared, estimator)
+def _descriptor_rejection(selected_backend: str, rejection: DescriptorRejection):
+    if selected_backend == "rust":
+        raise UnsupportedBackendOperationError(rejection.reason)
+    if selected_backend == "auto" and rejection.warning:
+        logger.warning(rejection.warning)
+    return None
+
+
+def _invoke_local(operation: NativeOperation, native, prepared, estimator, scale=1.0):
+    if operation.scaled_locals:
+        local_result = operation.invoke_local(native, prepared, estimator, scale)
+    else:
+        local_result = operation.invoke_local(native, prepared, estimator)
     if not isinstance(local_result, LocalResult):
         raise RuntimeError("Native local entry point must return a LocalResult object.")
-    return local_result.local_values, local_result.global_value
+    return local_result
+
+
+def _finish_local_result(
+    operation: NativeOperation,
+    local_result: LocalResult,
+    scale: float,
+    *,
+    derive_global: bool,
+):
+    local_values = local_result.local_values
+    if operation.scaled_locals:
+        _validate_local_array(local_values)
+        if not derive_global:
+            return None, local_values
+        if local_result.global_value is None:
+            raise RuntimeError(
+                "Native scaled-local entry point must return the scaled global value."
+            )
+        return float(local_result.global_value), local_values
+    return _scale_local(
+        local_values,
+        local_result.global_value,
+        scale,
+        derive_global=derive_global,
+    )
 
 
 def _unavailable_result(operation: NativeOperation, global_value: float):
@@ -285,16 +320,15 @@ def _run_operation(
     if request is ResultRequest.LOCAL:
         if has_local_entry:
             if operation.required_local_capability not in capabilities:
-                # Missing local entry: let a legacy adapter try before any
-                # native call starts; otherwise auto falls back to Python.
+                # Missing local entry: defer before any native call starts.
                 return NOT_APPLICABLE
             mode = "local"
         else:
             if operation.required_global_capability not in capabilities:
                 return NOT_APPLICABLE
-            # Preserve historical local_vals() behavior for estimators whose
-            # local values are mathematically undefined: calculate the global
-            # value, then raise the declared estimator-level error in Python.
+            # For estimators whose local values are mathematically undefined,
+            # calculate the global value and then raise the declared
+            # estimator-level error in Python.
             mode = "global_then_unavailable"
     else:
         if operation.required_global_capability not in capabilities:
@@ -302,6 +336,8 @@ def _run_operation(
         mode = "global"
 
     prepared = operation.prepare(estimator)
+    if isinstance(prepared, DescriptorRejection):
+        return _descriptor_rejection(selected_backend, prepared)
     if prepared is None or prepared is NOT_APPLICABLE:
         # Unsupported descriptor inputs defer to remaining registered adapters.
         return NOT_APPLICABLE
@@ -311,10 +347,10 @@ def _run_operation(
     scale = entropy_scale(estimator.base)
 
     if mode == "local":
-        local_nats, native_global = _invoke_local(
-            operation, native, prepared, estimator
+        local_result = _invoke_local(operation, native, prepared, estimator, scale)
+        global_value, local_values = _finish_local_result(
+            operation, local_result, scale, derive_global=True
         )
-        global_value, local_values = _scale_local(local_nats, native_global, scale)
         return BackendResult(global_value, local_values, "rust")
 
     if operation.invoke_global is None:
@@ -337,14 +373,9 @@ def _run_operation(
         )
 
     def local_loader():
-        local_nats, native_local_global = _invoke_local(
-            operation, native, prepared, estimator
-        )
-        local_global, local_values = _scale_local(
-            local_nats,
-            native_local_global,
-            scale,
-            derive_global=False,
+        local_result = _invoke_local(operation, native, prepared, estimator, scale)
+        local_global, local_values = _finish_local_result(
+            operation, local_result, scale, derive_global=False
         )
         return LocalResult(local_values, local_global)
 

@@ -22,7 +22,11 @@ from numpy.testing import assert_allclose
 
 import infomeasure as im
 from infomeasure.backends import common
-from infomeasure.backends import discrete_entropy as entropy_adapter
+from infomeasure.backends.descriptors import (
+    DTypeCode,
+    discrete_array_descriptor,
+    typed_array_descriptor,
+)
 from infomeasure.utils.exceptions import UnsupportedBackendOperationError
 from tests.backends.fake_native import FakeLazyNative
 
@@ -30,6 +34,9 @@ from tests.backends.fake_native import FakeLazyNative
 DATA = array([1, 1, 2, 3, 3, 4, 5], dtype=int64)
 P_CROSS = array([1, 1, 2, 2, 3, 3, 3, 4], dtype=int64)
 Q_CROSS = array([2, 3, 3, 5, 6], dtype=int64)
+NON_CONTIGUOUS_2D = array([[0, 1, 2], [3, 4, 5], [3, 4, 5], [0, 1, 2]], dtype=int64)[
+    :, ::2
+]
 SUPPORTED_DTYPES = (
     int8,
     int16,
@@ -70,35 +77,33 @@ def test_native_mle_capabilities_and_direct_abi(require_native):
 
     p = array([1, 2, 1], dtype=int64)
     q = array([3, 4], dtype=int64)
+    p_descriptor = (discrete_array_descriptor(p).wire,)
+    q_descriptor = (discrete_array_descriptor(q).wire,)
+    assert discrete_array_descriptor(p).dtype_code == DTypeCode.INT64
     value, common_support = require_native.discrete_cross_entropy_mle_global(
-        int(p.ctypes.data),
-        len(p),
-        p.dtype.str,
-        int(q.ctypes.data),
-        len(q),
-        q.dtype.str,
+        p_descriptor,
+        q_descriptor,
     )
     assert isinstance(value, float)
     assert common_support is False
 
     same_q = array([1, 2], dtype=int64)
     value, common_support = require_native.discrete_cross_entropy_mle_global(
-        int(p.ctypes.data),
-        len(p),
-        p.dtype.str,
-        int(same_q.ctypes.data),
-        len(same_q),
-        same_q.dtype.str,
+        p_descriptor,
+        (discrete_array_descriptor(same_q).wire,),
     )
     assert common_support is True
     assert value >= 0.0
 
-    with pytest.raises(ValueError, match="Unsupported raw integer buffer dtype"):
-        require_native.discrete_entropy_mle_global(int(p.ctypes.data), len(p), "<f8")
+    float_descriptor = (typed_array_descriptor(array([1.0, 2.0])).wire,)
+    with pytest.raises(ValueError, match="Unsupported discrete label dtype"):
+        require_native.discrete_entropy_mle_global(float_descriptor)
     with pytest.raises(ValueError, match="must not be empty"):
-        require_native.discrete_entropy_mle_global(int(p.ctypes.data), 0, "<i8")
+        require_native.discrete_entropy_mle_global(
+            ((int(p.ctypes.data), 0, 1, 5, 8, 0),)
+        )
     with pytest.raises(ValueError, match="must not be null"):
-        require_native.discrete_entropy_mle_global(0, 1, "<i8")
+        require_native.discrete_entropy_mle_global(((0, 1, 1, 5, 8, 0),))
 
 
 @pytest.mark.parametrize("dtype", SUPPORTED_DTYPES)
@@ -222,17 +227,15 @@ def test_native_cross_entropy_support_status_and_warnings(
 
 
 def test_native_mle_unsupported_inputs_fall_back_to_python(require_native):
-    joint = (
-        array([1, 2, 1, 2], dtype=int64),
-        array([4, 4, 5, 5], dtype=int64),
-    )
     cases = [
         array(["b", "a", "b", "c"], dtype=object),
         array([1.0, 2.0, 1.0, 3.0]),
-        DATA[::2],
-        array([[0, 3], [4, 4], [4, 4], [0, 3]], dtype=int64),
+        NON_CONTIGUOUS_2D,
         array([1, 2, 1], dtype=np_dtype(">i4" if sys.byteorder == "little" else "<i4")),
-        joint,
+        (
+            array([1, 2, 1, 2], dtype=int64),
+            NON_CONTIGUOUS_2D,
+        ),
     ]
     for data in cases:
         with im.backend("python"):
@@ -250,7 +253,7 @@ def test_native_mle_unsupported_inputs_fall_back_to_python(require_native):
 
     cross_cases = [
         (array([1.0, 2.0, 1.0]), array([2.0, 1.0, 1.0])),
-        (P_CROSS[::2], Q_CROSS[::2]),
+        (NON_CONTIGUOUS_2D, array([1, 2, 2, 1], dtype=int64)),
         (
             array(
                 [1, 2, 1], dtype=np_dtype(">i4" if sys.byteorder == "little" else "<i4")
@@ -339,7 +342,7 @@ def test_native_runtime_error_does_not_trigger_hidden_python_fallback(
             "entropy.discrete.mle.local",
         )
 
-        def discrete_entropy_mle_global(self, address, n, dtype):
+        def discrete_entropy_mle_global(self, data):
             raise RuntimeError("native global failure")
 
     monkeypatch.setattr(common, "load_native", lambda: BrokenNative())
@@ -380,8 +383,18 @@ def test_mle_specific_unsupported_reasons_under_explicit_rust(require_native):
 
 def test_native_mle_direct_protocol_preparation_is_zero_copy_for_bool(require_native):
     values = array([True, False, True, False], dtype=bool_)
-    descriptor = entropy_adapter.native_array(values)
+    descriptor = discrete_array_descriptor(values)
     assert descriptor is not None
     assert descriptor.address == int(values.ctypes.data)
-    assert descriptor.length == len(values)
-    assert descriptor.dtype == values.dtype.str
+    assert descriptor.rows == len(values)
+    assert descriptor.cols == 1
+    assert descriptor.dtype_code == DTypeCode.BOOL
+    assert descriptor.wire == (
+        int(values.ctypes.data),
+        len(values),
+        1,
+        int(DTypeCode.BOOL),
+        values.strides[0],
+        0,
+    )
+    assert descriptor.owner is values

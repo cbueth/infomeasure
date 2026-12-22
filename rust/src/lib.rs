@@ -3,21 +3,24 @@
 
 //! Thin, stateless binding for the `infomeasure` Python package.
 //!
-//! Python owns public validation, input preparation and logarithmic-unit
-//! conversion. The core owns estimator calculations. Buffers passed across
-//! this boundary are contiguous, primitive arrays owned by the caller; NumPy
-//! is deliberately not a Rust dependency.
+//! Python owns public validation, descriptor preparation, warnings and
+//! logarithmic-unit conversion. The core owns estimator calculations. Native
+//! entries receive typed array/group descriptors or flat caller-owned buffers;
+//! NumPy is deliberately not a Rust dependency.
 
 use pyo3::prelude::*;
 
 mod common;
+mod descriptor;
 mod discrete_cross_entropy;
 mod discrete_entropy;
 mod discrete_mi_cmi;
 mod discrete_te_cte;
+mod output;
 mod raw_buffer;
+mod stats;
 
-const BINDING_API_VERSION: u32 = 1;
+const BINDING_API_VERSION: u32 = 2;
 const CORE_VERSION: &str = "0.7.0";
 
 #[pymodule]
@@ -35,5 +38,6 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     discrete_cross_entropy::register(module)?;
     discrete_mi_cmi::register(module)?;
     discrete_te_cte::register(module)?;
+    stats::register(module)?;
     Ok(())
 }

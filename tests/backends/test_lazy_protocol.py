@@ -23,13 +23,15 @@ from infomeasure.backends.models import (
     LocalResult,
     ResultRequest,
 )
+from infomeasure.backends.descriptors import (
+    DescriptorRejection,
+    NativeArray,
+    discrete_array_descriptor,
+)
 from infomeasure.backends.validation import bayes_alpha_kind
 from infomeasure.backends.protocol import (
-    NativeArray,
     NativeOperation,
     _scale_global,
-    native_array,
-    native_arrays,
     register_operation,
 )
 from infomeasure.estimators.base import DiscreteHEstimator, Estimator
@@ -269,18 +271,20 @@ def test_python_backend_behavior_remains_exactly_reference(monkeypatch, native):
 
 
 def test_mle_entropy_unsupported_inputs_fall_back_to_python(native):
+    non_contiguous_2d = array(
+        [[0, 1, 2], [3, 4, 5], [3, 4, 5], [0, 1, 2]], dtype=int64
+    )[:, ::2]
     cases = [
         array(["b", "a", "b", "c"], dtype=object),
         array(["b", "a", "b", "c"]),
         array([1.0, 2.0, 1.0, 3.0]),
         array([1.0, float("nan"), 2.0, float("nan"), 1.0]),
         array([1 + 1j, 2 + 0j, 1 + 1j]),
-        DATA[::2],
+        non_contiguous_2d,
         (
             array([1, 2, 1, 2], dtype=int64),
-            array([4, 4, 5, 5], dtype=int64),
+            non_contiguous_2d,
         ),
-        array([[0, 3], [4, 4], [4, 4], [0, 3]], dtype=int64),
     ]
     for data in cases:
         with im.backend("python"):
@@ -303,6 +307,9 @@ def test_mle_entropy_unsupported_inputs_fall_back_to_python(native):
 
 
 def test_mle_cross_entropy_unsupported_inputs_fall_back_to_python(native):
+    non_contiguous_2d = array([[1, 2, 3, 4], [2, 1, 2, 1], [1, 2, 1, 2]], dtype=int64)[
+        :, ::2
+    ]
     cases = [
         (
             array(["a", "b", "a"], dtype=object),
@@ -310,7 +317,7 @@ def test_mle_cross_entropy_unsupported_inputs_fall_back_to_python(native):
         ),
         (array(["a", "b", "a"]), array(["b", "a", "a"])),
         (array([1.0, 2.0, 1.0]), array([2.0, 1.0, 1.0])),
-        (P_CROSS[::2], Q_CROSS[::2]),
+        (non_contiguous_2d, array([1, 2, 1], dtype=int64)),
     ]
     for p, q in cases:
         with im.backend("python"):
@@ -609,30 +616,42 @@ def _array_with_fake_dtype(kind, itemsize):
     return array([1, 2], dtype=int64).view(FakeDtypeArray)
 
 
-def test_native_array_scope_integer_contiguous_only():
-    assert isinstance(native_array(array([1, 2, 3], dtype=int64)), NativeArray)
-    assert isinstance(native_array(array([True, False, True], dtype=bool)), NativeArray)
+def test_descriptor_scope_supports_strided_1d_and_c_contiguous_2d():
+    assert isinstance(
+        discrete_array_descriptor(array([1, 2, 3], dtype=int64)), NativeArray
+    )
+    assert isinstance(
+        discrete_array_descriptor(array([True, False, True], dtype=bool)),
+        NativeArray,
+    )
+    assert isinstance(discrete_array_descriptor(DATA[::2]), NativeArray)
+    assert isinstance(discrete_array_descriptor(DATA[::-1]), NativeArray)
+    assert isinstance(
+        discrete_array_descriptor(array([[1, 2], [3, 4]], dtype=int64)),
+        NativeArray,
+    )
     rejected = [
         array([1.0, 2.0]),
         array([1.0, float("nan")]),
         array([1 + 1j, 2 + 0j]),
         array(["a", "b"]),
         array(["a", "b"], dtype=object),
-        DATA[::2],
-        array([[1, 2], [3, 4]], dtype=int64),
         array([], dtype=int64),
         [1, 2, 3],
     ]
-    assert all(native_array(values) is None for values in rejected)
+    assert all(
+        isinstance(discrete_array_descriptor(values), DescriptorRejection)
+        for values in rejected
+    )
 
 
 @pytest.mark.parametrize(
     "kind,itemsize",
     [("b", 2), ("i", 3), ("i", 16), ("u", 6)],
 )
-def test_native_array_rejects_unsupported_dtype_width(kind, itemsize):
+def test_descriptor_rejects_unsupported_dtype_width(kind, itemsize):
     values = _array_with_fake_dtype(kind, itemsize)
-    assert native_array(values) is None
+    assert isinstance(discrete_array_descriptor(values), DescriptorRejection)
 
 
 def test_base_zero_nonfinite_scaling_preserved():
@@ -727,7 +746,7 @@ def test_ansb_entropy_protocol_values_warnings_and_undefined_base_zero(
     class BadTupleNative(FakeLazyNative):
         CAPABILITIES = ("entropy.discrete.ansb.global",)
 
-        def discrete_entropy_ansb_global(self, address, n, dtype, k_override):
+        def discrete_entropy_ansb_global(self, data, k_override):
             return 1.0
 
     monkeypatch.setattr(common, "load_native", lambda: BadTupleNative())
@@ -1196,11 +1215,11 @@ def test_native_runtime_error_is_not_retried_and_does_not_mutate_cache(
         )
 
         @staticmethod
-        def discrete_entropy_mle_global(address, n, dtype):
+        def discrete_entropy_mle_global(descriptor):
             raise RuntimeError("native global failure")
 
         @staticmethod
-        def discrete_entropy_mle_local(address, local_address, n, dtype):
+        def discrete_entropy_mle_local(descriptor, local_address, scale):
             raise RuntimeError("native local failure")
 
     monkeypatch.setattr(common, "load_native", lambda: BrokenNative())
@@ -1216,7 +1235,7 @@ def test_native_runtime_error_is_not_retried_and_does_not_mutate_cache(
     # never retries Python.
     class LocalBrokenNative(BrokenNative):
         @staticmethod
-        def discrete_entropy_mle_global(address, n, dtype):
+        def discrete_entropy_mle_global(descriptor):
             return 0.5
 
     monkeypatch.setattr(common, "load_native", lambda: LocalBrokenNative())
@@ -1241,11 +1260,11 @@ def test_local_first_native_failure_leaves_caches_unset(monkeypatch):
             "entropy.discrete.mle.local",
         )
 
-        def discrete_entropy_mle_global(self, address, n, dtype):
+        def discrete_entropy_mle_global(self, data):
             self.global_calls += 1
             return 0.5
 
-        def discrete_entropy_mle_local(self, address, local_address, n, dtype):
+        def discrete_entropy_mle_local(self, data, local_address, scale):
             self.local_calls += 1
             raise RuntimeError("local-first native failure")
 
@@ -1443,23 +1462,23 @@ def test_multi_array_and_conditional_operation_protocol_pattern(monkeypatch):
         arrays = [estimator.source, estimator.dest]
         if estimator.cond is not None:
             arrays.append(estimator.cond)
-        descriptors = native_arrays(arrays)
-        if descriptors is None:
+        descriptors = [discrete_array_descriptor(array) for array in arrays]
+        if any(isinstance(item, DescriptorRejection) for item in descriptors):
             return NOT_APPLICABLE
         records.append(("prepare", len(descriptors)))
         return _PreparedMulti(
             descriptors[0],
             descriptors[1],
             descriptors[2] if estimator.cond is not None else None,
-            descriptors[0].length,
+            descriptors[0].rows,
         )
 
     def invoke_global(native, prepared, estimator):
-        records.append(("global", prepared.source.length, prepared.cond.length))
+        records.append(("global", prepared.source.rows, prepared.cond.rows))
         return 2.5
 
     def invoke_local(native, prepared, estimator):
-        records.append(("local", prepared.source.length, prepared.cond.length))
+        records.append(("local", prepared.source.rows, prepared.cond.rows))
         return LocalResult(zeros(prepared.n), None)
 
     register_operation(
@@ -1654,8 +1673,6 @@ def test_discrete_internal_lazy_validation_edges(caplog):
 
 
 def test_protocol_helper_edges(monkeypatch):
-    with pytest.raises(TypeError, match="requires a numpy ndarray"):
-        NativeArray.from_ndarray([1, 2])
     with pytest.raises(RuntimeError, match="one-dimensional array"):
         protocol_module._scale_local(array([[1.0, 2.0]]), None, 1.0)
 
@@ -1689,6 +1706,31 @@ def test_protocol_helper_edges(monkeypatch):
     )
     with pytest.raises(RuntimeError, match="must return a LocalResult"):
         protocol_module._invoke_local(bad_local_op, None, None, None)
+
+    scaled_op = NativeOperation(
+        estimator_type=object,
+        capability="test.scaled",
+        prepare=lambda estimator: None,
+        invoke_global=lambda native, prepared, estimator: 1.0,
+        invoke_local=lambda native, prepared, estimator, scale: LocalResult(
+            array([2.0, 4.0]), 9.0
+        ),
+        scaled_locals=True,
+    )
+    scaled_values = array([2.0, 4.0])
+    assert protocol_module._finish_local_result(
+        scaled_op, LocalResult(scaled_values, 9.0), 1.0, derive_global=False
+    ) == (None, scaled_values)
+    assert protocol_module._finish_local_result(
+        scaled_op, LocalResult(scaled_values, 9.0), 1.0, derive_global=True
+    ) == (9.0, scaled_values)
+    with pytest.raises(RuntimeError, match="must return the scaled global"):
+        protocol_module._finish_local_result(
+            scaled_op,
+            LocalResult(scaled_values, None),
+            1.0,
+            derive_global=True,
+        )
 
     no_global_op = NativeOperation(
         estimator_type=object,
@@ -1743,7 +1785,9 @@ def test_entropy_protocol_helper_edges(native):
     unsupported_bayes = im.estimator(
         array(["b", "a"]), measure="h", approach="bayes", alpha="jeffrey"
     )
-    assert entropy_adapter._prepare_bayes_entropy(unsupported_bayes) is NOT_APPLICABLE
+    rejection = entropy_adapter._prepare_bayes_entropy(unsupported_bayes)
+    assert isinstance(rejection, DescriptorRejection)
+    assert "discrete descriptor does not support" in rejection.warning
 
     for kwargs in (
         {"K": 0},
@@ -1756,7 +1800,9 @@ def test_entropy_protocol_helper_edges(native):
     unsupported_ansb = im.estimator(
         array(["a", "b", "a"]), measure="h", approach="ansb"
     )
-    assert entropy_adapter._prepare_ansb_entropy(unsupported_ansb) is NOT_APPLICABLE
+    rejection = entropy_adapter._prepare_ansb_entropy(unsupported_ansb)
+    assert isinstance(rejection, DescriptorRejection)
+    assert "discrete descriptor does not support" in rejection.warning
 
 
 def test_bayes_entropy_argument_plumbing(native):

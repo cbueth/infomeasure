@@ -1,0 +1,570 @@
+"""Structural performance and acceptance tests for native discrete paths.
+
+These tests are intentionally fast and structural.  They verify the currently
+migrated descriptor operations (discrete entropy and cross-entropy) without
+making wall-clock assertions: no Python O(n) preparation calls, no eager local
+computation, lazy/cached global-local intents, and zero-copy descriptors.
+Legacy MI/CMI/TE/CTE paths are deliberately not asserted here; the benchmark
+harness covers them once their migrated capabilities exist.
+"""
+
+from __future__ import annotations
+
+from io import UnsupportedOperation
+import warnings
+
+import numpy as np
+import pytest
+from numpy.testing import assert_allclose
+
+import infomeasure as im
+from infomeasure.backends import common
+from infomeasure.backends import discrete_entropy as entropy_adapter
+from infomeasure.backends import protocol as protocol_module
+from infomeasure.backends.descriptors import (
+    DescriptorRejection,
+    NativeArray,
+    NativeGroup,
+    discrete_array_descriptor,
+    discrete_variable_descriptor,
+    dtype_code,
+)
+from infomeasure.estimators import base as estimator_base
+from infomeasure.estimators import entropy as entropy_module
+from infomeasure.estimators.utils import ordinal as ordinal_utils
+
+
+DATA = np.array([1, 1, 2, 3, 3, 4, 5], dtype=np.int64)
+P_CROSS = np.array([1, 1, 2, 2, 3, 3, 3, 4], dtype=np.int64)
+Q_CROSS = np.array([2, 3, 3, 5, 6], dtype=np.int64)
+CONSTANT_DATA = np.zeros(12, dtype=np.int64)
+
+SUPPORTED_DTYPE_CASES = (
+    (np.int8, (0, 1, 2, -1, 1, 0, 2)),
+    (np.int16, (0, 1, 2, -1, 1, 0, 2)),
+    (np.int32, (0, 1, 2, -1, 1, 0, 2)),
+    (np.int64, (0, 1, 2, 1, 0, 2, 2)),
+    (np.uint8, (0, 1, 2, 1, 0, 2, 2)),
+    (np.uint16, (0, 1, 2, 1, 0, 2, 2)),
+    (np.uint32, (0, 1, 2, 1, 0, 2, 2)),
+    (np.uint64, (0, 1, 2, 1, 0, 2, 2)),
+    (np.bool_, (True, True, False, True, False, True)),
+)
+LOCAL_ENTROPY_CASES = (
+    ("discrete", {}),
+    ("miller_madow", {}),
+    ("shrink", {}),
+    ("grassberger", {}),
+    ("zhang", {}),
+)
+GLOBAL_ENTROPY_CASES = (
+    ("bonachela", {}),
+    ("chao_shen", {}),
+    ("chao_wang_jost", {}),
+    ("bayes", {"alpha": "jeffrey"}),
+    ("ansb", {"undersampled": 10}),
+)
+ENTROPY_CASES = LOCAL_ENTROPY_CASES + GLOBAL_ENTROPY_CASES
+CROSS_CASES = (
+    ("discrete", {}),
+    ("miller_madow", {}),
+    ("bayes", {"alpha": "jeffrey"}),
+)
+LOCAL_INTENT_EXPECTATIONS = (
+    ("local", 0, 1),
+    ("local_first", 0, 1),
+    ("global_then_local", 1, 1),
+)
+WARNING_ENTROPY_CASES = (
+    (
+        "chao_wang_jost",
+        {},
+        CONSTANT_DATA,
+        "There are no singletons and doubletons",
+    ),
+    (
+        "ansb",
+        {"undersampled": 0.1},
+        DATA,
+        "Data is not sufficiently undersampled",
+    ),
+)
+ENTROPY_ESTIMATOR_CLASSES = (
+    entropy_module.DiscreteEntropyEstimator,
+    entropy_module.MillerMadowEntropyEstimator,
+    entropy_module.ShrinkEntropyEstimator,
+    entropy_module.GrassbergerEntropyEstimator,
+    entropy_module.ZhangEntropyEstimator,
+    entropy_module.BonachelaEntropyEstimator,
+    entropy_module.ChaoShenEntropyEstimator,
+    entropy_module.ChaoWangJostEntropyEstimator,
+    entropy_module.BayesEntropyEstimator,
+    entropy_module.AnsbEntropyEstimator,
+)
+
+
+def _python_entropy(data, approach, *, base="e", local=False, **kwargs):
+    with warnings.catch_warnings(), im.backend("python"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        estimator = im.estimator(
+            data, measure="h", approach=approach, base=base, **kwargs
+        )
+        if local:
+            return estimator.local_vals()
+        return estimator.global_val()
+
+
+def _python_cross(p, q, approach, **kwargs):
+    with warnings.catch_warnings(), im.backend("python"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        return im.cross_entropy(p, q, approach=approach, **kwargs)
+
+
+def _exercise_entropy_flow(approach, kwargs, flow, *, data=DATA, base="e"):
+    with warnings.catch_warnings(), im.backend("rust"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        estimator = im.estimator(
+            data, measure="h", approach=approach, base=base, **kwargs
+        )
+        if flow == "global":
+            return estimator, estimator.global_val(), None
+        if flow == "local":
+            local_values = estimator.local_vals()
+            return estimator, estimator.res_global, local_values
+        if flow == "local_first":
+            local_values = estimator.local_vals()
+            return estimator, estimator.global_val(), local_values
+        if flow == "global_then_local":
+            global_value = estimator.global_val()
+            local_values = estimator.local_vals()
+            return estimator, global_value, local_values
+        raise ValueError(f"Unknown flow: {flow!r}")
+
+
+def _exercise_cross(p, q, approach, kwargs):
+    with warnings.catch_warnings(), im.backend("rust"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        estimator = im.estimator(
+            p, q, measure="cross_entropy", approach=approach, **kwargs
+        )
+        return estimator, estimator.global_val()
+
+
+def _unaligned_int32():
+    raw = bytearray(64)
+    base = np.frombuffer(raw, dtype=np.uint8).ctypes.data
+    offset = next(index for index in (1, 2, 3) if (base + index) % 4 != 0)
+    data = np.frombuffer(raw, dtype=np.int32, offset=offset, count=4)
+    data[:] = [1, 2, 1, 2]
+    assert not data.flags.aligned
+    return data
+
+
+NON_CONTIGUOUS_2D = np.array([[0, 1, 2, 3], [3, 4, 5, 6]], dtype=np.int64)[:, ::2]
+STRIDED_DATA = np.array([1, 9, 2, 9, 1, 9, 3, 9], dtype=np.int32)[::2]
+JOINT_GROUP_DATA = (
+    np.array([-5, 1, -5, 7, 1, 7], dtype=np.int16),
+    np.array([2**63, 3, 2**63, 4, 3, 4], dtype=np.uint64),
+)
+MATRIX_GROUP_DATA = np.array([[1, 2], [2, 1], [1, 2], [3, 4]], dtype=np.int32)
+
+UNSUPPORTED_DESCRIPTOR_INPUTS = (
+    np.array([1.0, 2.0], dtype=np.float64),
+    np.array([1.0, np.nan, 2.0], dtype=np.float64),
+    np.array([1 + 0j, 2 + 0j], dtype=np.complex128),
+    np.array(["a", "b"]),
+    np.array(["a", "b"], dtype=object),
+    NON_CONTIGUOUS_2D,
+    np.array([], dtype=np.int64),
+    [1, 2, 3],
+    _unaligned_int32(),
+)
+
+
+class NativeCallSpy:
+    """Recording proxy around the real native extension module."""
+
+    def __init__(self, native):
+        self._native = native
+        self.calls = []
+
+    def __getattr__(self, name):
+        attribute = getattr(self._native, name)
+        if not callable(attribute):
+            return attribute
+
+        def recorded(*args, **kwargs):
+            self.calls.append(name)
+            return attribute(*args, **kwargs)
+
+        return recorded
+
+    def reset(self):
+        self.calls.clear()
+
+    def count_suffix(self, suffix):
+        return sum(1 for name in self.calls if name.endswith(suffix))
+
+
+@pytest.fixture
+def native_spy(monkeypatch, require_native):
+    spy = NativeCallSpy(require_native)
+    monkeypatch.setattr(common, "load_native", lambda: spy)
+    return spy
+
+
+@pytest.fixture
+def strict_prep_guard(monkeypatch, prep_guard):
+    """Extend the shared PrepGuard with global NumPy/estimator O(n) guards."""
+
+    def install():
+        guard = prep_guard()
+
+        def fail(name):
+            def wrapped(*args, **kwargs):
+                guard.calls.append(name)
+                raise AssertionError(f"unexpected Python preparation call: {name}")
+
+            return wrapped
+
+        monkeypatch.setattr(np, "unique", fail("np.unique"))
+        monkeypatch.setattr(np, "ascontiguousarray", fail("np.ascontiguousarray"))
+        monkeypatch.setattr(
+            ordinal_utils,
+            "reduce_joint_space",
+            fail("reduce_joint_space"),
+        )
+        monkeypatch.setattr(
+            estimator_base,
+            "reduce_joint_space",
+            fail("reduce_joint_space"),
+        )
+        monkeypatch.setattr(
+            estimator_base.Estimator,
+            "_extract_local_values",
+            fail("eager local computation"),
+        )
+        for estimator_class in ENTROPY_ESTIMATOR_CLASSES:
+            monkeypatch.setattr(
+                estimator_class,
+                "_extract_local_values",
+                fail("eager local computation"),
+            )
+        return guard
+
+    return install
+
+
+@pytest.fixture
+def forbid_local_allocation(monkeypatch):
+    def fail(*args, **kwargs):
+        raise AssertionError(
+            "unexpected local output allocation during a global-only call"
+        )
+
+    monkeypatch.setattr(entropy_adapter, "empty", fail)
+
+
+@pytest.fixture
+def forbid_python_local_scaling(monkeypatch):
+    def fail(*args, **kwargs):
+        raise AssertionError(
+            "unexpected Python mean/local scaling on native scaled locals"
+        )
+
+    monkeypatch.setattr(protocol_module, "_scale_local", fail)
+    monkeypatch.setattr(protocol_module, "mean", fail)
+
+
+@pytest.mark.parametrize("approach,kwargs", ENTROPY_CASES)
+def test_native_entropy_global_paths_avoid_prep_and_locals(
+    require_native,
+    native_spy,
+    strict_prep_guard,
+    forbid_local_allocation,
+    approach,
+    kwargs,
+):
+    expected = _python_entropy(DATA, approach, **kwargs)
+    guard = strict_prep_guard()
+    native_spy.reset()
+
+    estimator, value, _ = _exercise_entropy_flow(approach, kwargs, "global")
+
+    assert estimator.backend_used == "rust"
+    assert_allclose(value, expected)
+    assert estimator.res_local is None
+    assert native_spy.count_suffix("_global") == 1
+    assert native_spy.count_suffix("_local") == 0
+    assert guard.calls == []
+
+    repeated = estimator.global_val()
+    assert_allclose(repeated, value)
+    assert native_spy.count_suffix("_global") == 1
+    assert native_spy.count_suffix("_local") == 0
+    assert guard.calls == []
+
+
+@pytest.mark.parametrize("approach,kwargs", LOCAL_ENTROPY_CASES)
+@pytest.mark.parametrize(
+    "intent,expected_global_calls,expected_local_calls", LOCAL_INTENT_EXPECTATIONS
+)
+def test_native_local_entropy_intents_are_lazy_and_cached(
+    require_native,
+    native_spy,
+    strict_prep_guard,
+    forbid_python_local_scaling,
+    approach,
+    kwargs,
+    intent,
+    expected_global_calls,
+    expected_local_calls,
+):
+    expected_global = _python_entropy(DATA, approach, **kwargs)
+    expected_local = _python_entropy(DATA, approach, local=True, **kwargs)
+    guard = strict_prep_guard()
+    native_spy.reset()
+
+    estimator, global_value, local_values = _exercise_entropy_flow(
+        approach, kwargs, intent
+    )
+
+    assert estimator.backend_used == "rust"
+    assert_allclose(global_value, expected_global)
+    assert_allclose(local_values, expected_local)
+    assert native_spy.count_suffix("_global") == expected_global_calls
+    assert native_spy.count_suffix("_local") == expected_local_calls
+    assert guard.calls == []
+
+    cached_local = estimator.local_vals()
+    cached_global = estimator.global_val()
+
+    assert cached_local is local_values
+    assert_allclose(cached_global, global_value)
+    assert native_spy.count_suffix("_global") == expected_global_calls
+    assert native_spy.count_suffix("_local") == expected_local_calls
+    assert guard.calls == []
+
+
+@pytest.mark.parametrize("approach,kwargs", LOCAL_ENTROPY_CASES)
+@pytest.mark.parametrize("base", ["e", 2, 10, 0])
+def test_native_local_first_derives_global_without_second_native_call(
+    require_native,
+    native_spy,
+    strict_prep_guard,
+    forbid_python_local_scaling,
+    approach,
+    kwargs,
+    base,
+):
+    expected_global = _python_entropy(DATA, approach, base=base, **kwargs)
+    expected_local = _python_entropy(DATA, approach, base=base, local=True, **kwargs)
+    guard = strict_prep_guard()
+    native_spy.reset()
+
+    estimator, global_value, local_values = _exercise_entropy_flow(
+        approach, kwargs, "local_first", base=base
+    )
+
+    assert estimator.backend_used == "rust"
+    assert native_spy.count_suffix("_global") == 0
+    assert native_spy.count_suffix("_local") == 1
+    assert_allclose(local_values, expected_local)
+    assert_allclose(global_value, expected_global)
+    assert_allclose(global_value, float(np.mean(local_values)), rtol=1e-12, atol=1e-12)
+    assert guard.calls == []
+
+
+@pytest.mark.parametrize("dtype,values", SUPPORTED_DTYPE_CASES)
+def test_native_entropy_supported_dtypes_zero_copy_and_no_prep(
+    require_native,
+    native_spy,
+    strict_prep_guard,
+    dtype,
+    values,
+):
+    data = np.array(values, dtype=dtype)
+    expected = _python_entropy(data, "discrete")
+    descriptor = discrete_array_descriptor(data)
+
+    assert isinstance(descriptor, NativeArray)
+    assert descriptor.address == int(data.ctypes.data)
+    assert descriptor.rows == len(data)
+    assert descriptor.cols == 1
+    assert descriptor.dtype_code == int(dtype_code(data.dtype))
+    assert descriptor.row_stride == int(data.strides[0])
+    assert descriptor.col_stride == 0
+    assert descriptor.owner is data
+
+    guard = strict_prep_guard()
+    native_spy.reset()
+    estimator, value, _ = _exercise_entropy_flow("discrete", {}, "global", data=data)
+
+    assert estimator.backend_used == "rust"
+    assert_allclose(value, expected)
+    assert estimator.res_local is None
+    assert native_spy.count_suffix("_global") == 1
+    assert native_spy.count_suffix("_local") == 0
+    assert guard.calls == []
+
+
+@pytest.mark.parametrize("approach,kwargs,data,expected_warning", WARNING_ENTROPY_CASES)
+def test_native_warning_metadata_paths_avoid_prep(
+    require_native,
+    native_spy,
+    strict_prep_guard,
+    caplog,
+    approach,
+    kwargs,
+    data,
+    expected_warning,
+):
+    expected = _python_entropy(data, approach, **kwargs)
+    caplog.clear()
+    guard = strict_prep_guard()
+    native_spy.reset()
+
+    with caplog.at_level("WARNING"):
+        estimator, value, _ = _exercise_entropy_flow(
+            approach, kwargs, "global", data=data
+        )
+
+    assert estimator.backend_used == "rust"
+    assert_allclose(value, expected, equal_nan=True)
+    assert native_spy.count_suffix("_global") == 1
+    assert native_spy.count_suffix("_local") == 0
+    assert any(expected_warning in record.message for record in caplog.records)
+    assert guard.calls == []
+
+
+@pytest.mark.parametrize("approach,kwargs", CROSS_CASES)
+def test_native_cross_entropy_paths_avoid_prep(
+    require_native,
+    native_spy,
+    strict_prep_guard,
+    approach,
+    kwargs,
+):
+    expected = _python_cross(P_CROSS, Q_CROSS, approach, **kwargs)
+    guard = strict_prep_guard()
+    native_spy.reset()
+
+    estimator, value = _exercise_cross(P_CROSS, Q_CROSS, approach, kwargs)
+
+    assert estimator.backend_used == "rust"
+    assert_allclose(value, expected)
+    assert estimator.res_local is None
+    assert native_spy.count_suffix("_global") == 1
+    assert native_spy.count_suffix("_local") == 0
+    assert guard.calls == []
+
+
+@pytest.mark.parametrize("approach,kwargs", CROSS_CASES)
+def test_cross_entropy_local_request_does_not_call_native_locals(
+    require_native,
+    native_spy,
+    strict_prep_guard,
+    approach,
+    kwargs,
+):
+    expected = _python_cross(P_CROSS, Q_CROSS, approach, **kwargs)
+    guard = strict_prep_guard()
+    native_spy.reset()
+
+    with warnings.catch_warnings(), im.backend("rust"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        estimator = im.estimator(
+            P_CROSS,
+            Q_CROSS,
+            measure="cross_entropy",
+            approach=approach,
+            **kwargs,
+        )
+        value = estimator.global_val()
+        with pytest.raises(UnsupportedOperation):
+            estimator.local_vals()
+
+    assert_allclose(value, expected)
+    assert estimator.res_local is None
+    assert native_spy.count_suffix("_global") == 1
+    assert native_spy.count_suffix("_local") == 0
+    assert guard.calls == []
+
+
+@pytest.mark.parametrize("dtype,values", SUPPORTED_DTYPE_CASES)
+def test_native_array_descriptor_is_zero_copy(dtype, values):
+    data = np.array(values, dtype=dtype)
+    descriptor = discrete_array_descriptor(data)
+    group = discrete_variable_descriptor(data)
+    pair = discrete_variable_descriptor((data, data))
+
+    assert isinstance(descriptor, NativeArray)
+    assert descriptor.address == int(data.ctypes.data)
+    assert descriptor.rows == len(data)
+    assert descriptor.cols == 1
+    assert descriptor.dtype_code == int(dtype_code(data.dtype))
+    assert descriptor.row_stride == int(data.strides[0])
+    assert descriptor.col_stride == 0
+    assert descriptor.owner is data
+    assert isinstance(group, NativeGroup)
+    assert group.wire == (descriptor.wire,)
+    assert isinstance(pair, NativeGroup)
+    assert len(pair.wire) == 2
+    assert pair.wire[0] == descriptor.wire
+    assert pair.wire[1] == descriptor.wire
+    assert pair.arrays[0].owner is data
+    assert pair.arrays[1].owner is data
+
+
+@pytest.mark.parametrize("values", UNSUPPORTED_DESCRIPTOR_INPUTS)
+def test_native_descriptor_rejects_unsupported_inputs(values):
+    assert isinstance(discrete_array_descriptor(values), DescriptorRejection)
+    assert isinstance(discrete_variable_descriptor(values), DescriptorRejection)
+    group = discrete_variable_descriptor((DATA, values))
+    assert isinstance(group, DescriptorRejection)
+
+
+def test_strided_and_joint_descriptors_have_final_wire_semantics():
+    descriptor = discrete_array_descriptor(STRIDED_DATA)
+    assert isinstance(descriptor, NativeArray)
+    assert descriptor.rows == len(STRIDED_DATA)
+    assert descriptor.cols == 1
+    assert descriptor.row_stride == 8
+    assert descriptor.col_stride == 0
+    assert descriptor.wire[4] == 8
+    assert descriptor.wire[5] == 0
+    joint_group = discrete_variable_descriptor(JOINT_GROUP_DATA)
+    assert isinstance(joint_group, NativeGroup)
+    assert len(joint_group.wire) == 2
+    matrix_group = discrete_variable_descriptor(MATRIX_GROUP_DATA)
+    assert isinstance(matrix_group, NativeGroup)
+    assert matrix_group.rows == 4
+    assert matrix_group.column_count == 2
+    assert matrix_group.wire[0][2] == 2
+
+
+@pytest.mark.parametrize(
+    "data",
+    [STRIDED_DATA, JOINT_GROUP_DATA, MATRIX_GROUP_DATA],
+    ids=["strided", "joint", "matrix"],
+)
+def test_native_strided_and_joint_descriptor_paths_avoid_prep(
+    require_native,
+    native_spy,
+    strict_prep_guard,
+    forbid_python_local_scaling,
+    data,
+):
+    expected_global = _python_entropy(data, "discrete")
+    expected_local = _python_entropy(data, "discrete", local=True)
+    guard = strict_prep_guard()
+    native_spy.reset()
+    estimator, global_value, local_values = _exercise_entropy_flow(
+        "discrete", {}, "local_first", data=data
+    )
+    assert estimator.backend_used == "rust"
+    assert_allclose(global_value, expected_global)
+    assert_allclose(local_values, expected_local)
+    assert native_spy.count_suffix("_global") == 0
+    assert native_spy.count_suffix("_local") == 1
+    assert guard.calls == []
