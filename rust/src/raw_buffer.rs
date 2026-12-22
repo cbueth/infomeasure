@@ -51,58 +51,66 @@ use std::hash::{BuildHasher, Hasher};
 use std::slice;
 
 /// Exact largest number of distinct dense labels: codes `0..K-1` must fit in
-/// `i32`. Matches the previous Python check that rejected codes `>= 2**31 - 1`.
+/// `i32`, which allows at most `i32::MAX` distinct labels.
 const MAX_DENSE_LABELS: usize = i32::MAX as usize;
 
-/// Stable dtype codes used across the Python/Rust metadata boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
 pub(crate) enum IntDType {
-    I8 = 1,
-    I16 = 2,
-    I32 = 3,
-    I64 = 4,
-    U8 = 5,
-    U16 = 6,
-    U32 = 7,
-    U64 = 8,
+    I8,
+    I16,
+    I32,
+    I64,
+    U8,
+    U16,
+    U32,
+    U64,
 }
 
 impl IntDType {
-    pub(crate) const ALL: [Self; 8] = [
-        Self::I8,
-        Self::I16,
-        Self::I32,
-        Self::I64,
-        Self::U8,
-        Self::U16,
-        Self::U32,
-        Self::U64,
-    ];
-
-    pub(crate) const fn from_code(code: u8) -> Option<Self> {
-        match code {
-            1 => Some(Self::I8),
-            2 => Some(Self::I16),
-            3 => Some(Self::I32),
-            4 => Some(Self::I64),
-            5 => Some(Self::U8),
-            6 => Some(Self::U16),
-            7 => Some(Self::U32),
-            8 => Some(Self::U64),
-            _ => None,
+    /// Parse a NumPy ``dtype.str`` descriptor (for example ``"<i8"`` or
+    /// ``"|b1"``) into the binding's raw integer dtype.
+    ///
+    /// Boolean labels occupy one byte with values 0/1, so they share the
+    /// unsigned byte normalization path without a separate in-memory
+    /// representation. Non-native byte orders are rejected up front.
+    pub(crate) fn from_numpy_descriptor(descriptor: &str) -> Result<Self, BufferError> {
+        let bytes = descriptor.as_bytes();
+        if bytes.len() != 3 {
+            return Err(BufferError::UnsupportedDType(descriptor.to_owned()));
         }
-    }
-
-    pub(crate) const fn code(self) -> u8 {
-        self as u8
-    }
-
-    pub(crate) const fn kind(self) -> &'static str {
-        match self {
-            Self::I8 | Self::I16 | Self::I32 | Self::I64 => "i",
-            Self::U8 | Self::U16 | Self::U32 | Self::U64 => "u",
+        let byte_order = bytes[0] as char;
+        let kind = bytes[1] as char;
+        let itemsize = match bytes[2] as char {
+            '1' => 1,
+            '2' => 2,
+            '4' => 4,
+            '8' => 8,
+            _ => return Err(BufferError::UnsupportedDType(descriptor.to_owned())),
+        };
+        match byte_order {
+            '|' if itemsize == 1 => {}
+            '=' => {}
+            '<' if cfg!(target_endian = "little") => {}
+            '>' if cfg!(target_endian = "big") => {}
+            '<' | '>' => {
+                return Err(BufferError::NonNativeByteOrder(descriptor.to_owned()));
+            }
+            _ => return Err(BufferError::UnsupportedDType(descriptor.to_owned())),
         }
+        let dtype = match (kind, itemsize) {
+            ('b', 1) if byte_order == '|' => Self::U8,
+            ('b', 1) => return Err(BufferError::UnsupportedDType(descriptor.to_owned())),
+            ('i', 1) => Self::I8,
+            ('i', 2) => Self::I16,
+            ('i', 4) => Self::I32,
+            ('i', 8) => Self::I64,
+            ('u', 1) => Self::U8,
+            ('u', 2) => Self::U16,
+            ('u', 4) => Self::U32,
+            ('u', 8) => Self::U64,
+            _ => return Err(BufferError::UnsupportedDType(descriptor.to_owned())),
+        };
+        Ok(dtype)
     }
 
     pub(crate) const fn name(self) -> &'static str {
@@ -144,14 +152,6 @@ impl IntDType {
             Self::I8 | Self::I16 | Self::I32 | Self::U8 | Self::U16
         )
     }
-
-    /// Metadata for Python capability discovery: `(kind, itemsize, code, align)`.
-    pub(crate) fn metadata() -> Vec<(&'static str, usize, u8, usize)> {
-        Self::ALL
-            .iter()
-            .map(|d| (d.kind(), d.itemsize(), d.code(), d.align()))
-            .collect()
-    }
 }
 
 /// Raw pointer/length/dtype descriptor for one caller-owned integer array.
@@ -168,28 +168,6 @@ pub(crate) struct RawIntBuffer {
 impl RawIntBuffer {
     pub(crate) const fn new(ptr: usize, len: usize, dtype: IntDType) -> Self {
         Self { ptr, len, dtype }
-    }
-
-    pub(crate) fn from_dtype_code(
-        ptr: usize,
-        len: usize,
-        dtype_code: u8,
-    ) -> Result<Self, BufferError> {
-        let dtype =
-            IntDType::from_code(dtype_code).ok_or(BufferError::UnsupportedDTypeCode(dtype_code))?;
-        Ok(Self::new(ptr, len, dtype))
-    }
-
-    pub(crate) const fn ptr(self) -> usize {
-        self.ptr
-    }
-
-    pub(crate) const fn len(self) -> usize {
-        self.len
-    }
-
-    pub(crate) const fn dtype(self) -> IntDType {
-        self.dtype
     }
 
     /// Validate descriptor invariants required before forming any typed slice.
@@ -232,7 +210,8 @@ pub(crate) enum BufferError {
     LengthOverflow,
     TooManyLabels,
     EmptyBatch,
-    UnsupportedDTypeCode(u8),
+    UnsupportedDType(String),
+    NonNativeByteOrder(String),
 }
 
 impl fmt::Display for BufferError {
@@ -256,8 +235,14 @@ impl fmt::Display for BufferError {
                 "Native discrete estimators require codes fitting in int32."
             ),
             Self::EmptyBatch => write!(f, "At least one data buffer is required."),
-            Self::UnsupportedDTypeCode(code) => {
-                write!(f, "Unsupported raw integer buffer dtype code {code}.")
+            Self::UnsupportedDType(dtype) => {
+                write!(f, "Unsupported raw integer buffer dtype {dtype}.")
+            }
+            Self::NonNativeByteOrder(dtype) => {
+                write!(
+                    f,
+                    "Unsupported non-native byte order for label dtype {dtype}."
+                )
             }
         }
     }
@@ -292,10 +277,7 @@ impl CodeBuffer<'_> {
         }
     }
 
-    pub(crate) fn len(&self) -> usize {
-        self.as_slice().len()
-    }
-
+    #[cfg(test)]
     pub(crate) fn is_borrowed(&self) -> bool {
         matches!(self, Self::Borrowed(_))
     }
@@ -321,35 +303,11 @@ impl NormalizedCodes<'_> {
     pub(crate) fn as_slice(&self) -> &[i32] {
         self.codes.as_slice()
     }
-
-    pub(crate) fn len(&self) -> usize {
-        self.codes.len()
-    }
 }
 
 #[derive(Debug)]
 pub(crate) struct NormalizedBatch<'a> {
     pub(crate) items: Vec<NormalizedCodes<'a>>,
-}
-
-impl NormalizedBatch<'_> {
-    pub(crate) fn len(&self) -> usize {
-        self.items.len()
-    }
-
-    pub(crate) fn slices(&self) -> Vec<&[i32]> {
-        self.items
-            .iter()
-            .map(|item| item.codes.as_slice())
-            .collect()
-    }
-
-    pub(crate) fn into_owned_vecs(self) -> Vec<Vec<i32>> {
-        self.items
-            .into_iter()
-            .map(|item| item.codes.into_owned())
-            .collect()
-    }
 }
 
 /// Normalize one buffer. Native `int32` buffers are borrowed; narrower dtypes
@@ -369,6 +327,7 @@ pub(crate) unsafe fn normalize_one<'a>(
 ///
 /// # Safety
 /// See the module-level safety contract.
+#[cfg(test)]
 pub(crate) unsafe fn normalize_independent<'a>(
     buffers: &[RawIntBuffer],
     options: EncodeOptions,
@@ -914,7 +873,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_empty_batch_and_unknown_dtype_code() {
+    fn rejects_empty_batch_and_unknown_descriptor() {
         let error = unsafe { normalize_shared(&[], EncodeOptions::default()) }
             .expect_err("empty batch must fail");
         assert_eq!(error, BufferError::EmptyBatch);
@@ -923,8 +882,8 @@ mod tests {
             .expect_err("empty batch must fail");
         assert_eq!(error, BufferError::EmptyBatch);
 
-        let error = RawIntBuffer::from_dtype_code(8, 1, 99).expect_err("unknown code");
-        assert_eq!(error, BufferError::UnsupportedDTypeCode(99));
+        let error = IntDType::from_numpy_descriptor("<f8").expect_err("unsupported dtype");
+        assert_eq!(error, BufferError::UnsupportedDType("<f8".to_string()));
     }
 
     #[test]
@@ -991,19 +950,44 @@ mod tests {
     }
 
     #[test]
-    fn dtype_metadata_is_stable() {
+    fn numpy_dtype_descriptors_parse_and_check_endianness() {
         assert_eq!(
-            IntDType::metadata(),
-            vec![
-                ("i", 1, 1, 1),
-                ("i", 2, 2, 2),
-                ("i", 4, 3, 4),
-                ("i", 8, 4, 8),
-                ("u", 1, 5, 1),
-                ("u", 2, 6, 2),
-                ("u", 4, 7, 4),
-                ("u", 8, 8, 8),
-            ]
+            IntDType::from_numpy_descriptor("<i8").unwrap(),
+            IntDType::I64
         );
+        assert_eq!(
+            IntDType::from_numpy_descriptor("|i1").unwrap(),
+            IntDType::I8
+        );
+        assert_eq!(
+            IntDType::from_numpy_descriptor("<u4").unwrap(),
+            IntDType::U32
+        );
+        assert_eq!(
+            IntDType::from_numpy_descriptor("|b1").unwrap(),
+            IntDType::U8
+        );
+        assert_eq!(
+            IntDType::from_numpy_descriptor("=i2").unwrap(),
+            IntDType::I16
+        );
+        let foreign = if cfg!(target_endian = "little") {
+            ">i4"
+        } else {
+            "<i4"
+        };
+        assert!(matches!(
+            IntDType::from_numpy_descriptor(foreign),
+            Err(BufferError::NonNativeByteOrder(_))
+        ));
+        for invalid in ["", "<f8", "<i16", "|i2", "<b1", "<i0"] {
+            assert!(
+                matches!(
+                    IntDType::from_numpy_descriptor(invalid),
+                    Err(BufferError::UnsupportedDType(_)) | Err(BufferError::NonNativeByteOrder(_))
+                ),
+                "unexpected acceptance for {invalid:?}"
+            );
+        }
     }
 }

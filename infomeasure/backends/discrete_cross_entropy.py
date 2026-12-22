@@ -190,6 +190,21 @@ def _is_cross_entropy(estimator):
     return len(estimator.data) == 2
 
 
+def _validate_mle_cross_entropy(estimator):
+    """Return explicit unsupported reasons for MLE cross-entropy inputs."""
+    if not is_supported_base(estimator.base):
+        return "Native discrete cross-entropy requires a positive base other than 1."
+    raw = raw_discrete_inputs(estimator)
+    if raw is None:
+        return (
+            "Native discrete estimator requires observations, not counts or "
+            "probabilities."
+        )
+    if len(raw) != 2:
+        return "Native discrete cross-entropy requires two data arrays."
+    return None
+
+
 def _prepare_cross_descriptors(estimator):
     raw = raw_discrete_inputs(estimator)
     if raw is None or len(raw) != 2:
@@ -252,7 +267,8 @@ class _CrossEntropySpec:
     names: NativeNames
     prepare: Callable
     invoke_global: Callable
-    legacy_adapter: Callable
+    legacy_adapter: Callable | None
+    validate: Callable | None = None
 
 
 def register():
@@ -277,7 +293,8 @@ def register():
             mle_names,
             _prepare_cross_descriptors,
             _cross_entropy_global_invoker(mle_names.method("global")),
-            _simple_cross_adapter(mle_names),
+            None,
+            validate=_validate_mle_cross_entropy,
         ),
         _CrossEntropySpec(
             MillerMadowEntropyEstimator,
@@ -306,10 +323,13 @@ def register():
                 invoke_global=spec.invoke_global,
                 global_capability=spec.names.global_capability,
                 predicate=_is_cross_entropy,
+                validate=spec.validate,
                 local_unavailable_error=_cross_local_error,
             )
         )
     for spec in specs:
+        if spec.legacy_adapter is None:
+            continue
         register_adapter(
             spec.estimator_type, spec.legacy_adapter, predicate=_is_cross_entropy
         )

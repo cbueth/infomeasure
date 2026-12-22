@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import warnings
 
 import pytest
-from numpy import array, int64, isnan, mean, zeros
+from numpy import array, int64, isnan, mean, ndarray, zeros
 from numpy.testing import assert_allclose
 
 import infomeasure as im
@@ -40,7 +40,7 @@ from infomeasure.utils.exceptions import (
     TheoreticalInconsistencyError,
     UnsupportedBackendOperationError,
 )
-from tests.backends.fake_native import FakeLazyNative, LegacyFakeNative
+from tests.backends.fake_native import FakeLazyNative
 
 # Patch targets inside production modules that bind numpy.unique directly.
 import infomeasure.utils.data as data_module
@@ -270,7 +270,7 @@ def test_python_backend_behavior_remains_exactly_reference(monkeypatch, native):
     assert spy.factorize == 0
 
 
-def test_new_binding_unsupported_entropy_inputs_defer_to_legacy(native):
+def test_mle_entropy_unsupported_inputs_fall_back_to_python(native):
     cases = [
         array(["b", "a", "b", "c"], dtype=object),
         array(["b", "a", "b", "c"]),
@@ -287,19 +287,24 @@ def test_new_binding_unsupported_entropy_inputs_defer_to_legacy(native):
     for data in cases:
         with im.backend("python"):
             expected = im.entropy(data, approach="discrete")
-        for backend in ("auto", "rust"):
-            native.reset_calls()
-            with im.backend(backend):
-                est = im.estimator(data, measure="h", approach="discrete")
-                value = est.global_val()
-            assert value == pytest.approx(expected), (backend, data)
-            assert est.backend_used == "rust"
-            assert native.legacy_entropy_calls == 1
-            assert native.global_calls == 0
-            assert native.local_calls == 0
+        native.reset_calls()
+        with im.backend("auto"):
+            est = im.estimator(data, measure="h", approach="discrete")
+            value = est.global_val()
+        assert value == pytest.approx(expected), data
+        assert est.backend_used == "python"
+        assert native.global_calls == 0
+        assert native.local_calls == 0
+        with (
+            im.backend("rust"),
+            pytest.raises(UnsupportedBackendOperationError),
+        ):
+            im.estimator(data, measure="h", approach="discrete").global_val()
+        assert native.global_calls == 0
+        assert native.local_calls == 0
 
 
-def test_new_binding_unsupported_cross_entropy_inputs_defer_to_legacy(native):
+def test_mle_cross_entropy_unsupported_inputs_fall_back_to_python(native):
     cases = [
         (
             array(["a", "b", "a"], dtype=object),
@@ -312,15 +317,21 @@ def test_new_binding_unsupported_cross_entropy_inputs_defer_to_legacy(native):
     for p, q in cases:
         with im.backend("python"):
             expected = im.cross_entropy(p, q, approach="discrete")
-        for backend in ("auto", "rust"):
-            native.reset_calls()
-            with im.backend(backend):
-                est = im.estimator(p, q, measure="cross_entropy", approach="discrete")
-                value = est.global_val()
-            assert value == pytest.approx(expected), (backend, p, q)
-            assert est.backend_used == "rust"
-            assert native.legacy_cross_calls == 1
-            assert native.cross_global_calls == 0
+        native.reset_calls()
+        with im.backend("auto"):
+            est = im.estimator(p, q, measure="cross_entropy", approach="discrete")
+            value = est.global_val()
+        assert value == pytest.approx(expected), (p, q)
+        assert est.backend_used == "python"
+        assert native.cross_global_calls == 0
+        with (
+            im.backend("rust"),
+            pytest.raises(UnsupportedBackendOperationError),
+        ):
+            im.estimator(
+                p, q, measure="cross_entropy", approach="discrete"
+            ).global_val()
+        assert native.cross_global_calls == 0
 
 
 def test_missing_native_falls_back_in_auto_and_raises_in_rust(monkeypatch):
@@ -374,41 +385,44 @@ def test_protocol_missing_native_does_not_prepare_before_extension_check(
     assert calls["prepare"] == 0
 
 
-def test_legacy_adapter_remains_active_for_old_binding(monkeypatch):
-    legacy = LegacyFakeNative()
-    monkeypatch.setattr(common, "load_native", lambda: legacy)
+def test_flat_mle_native_api_is_not_used(monkeypatch):
+    class FlatMleNative:
+        CAPABILITIES = ("entropy.discrete.mle", "cross_entropy.discrete.mle")
+
+        @staticmethod
+        def discrete_entropy_mle(*_args, **_kwargs):
+            raise AssertionError("unexpected flat MLE entropy call")
+
+        @staticmethod
+        def discrete_cross_entropy_mle(*_args, **_kwargs):
+            raise AssertionError("unexpected flat MLE cross-entropy call")
+
+    monkeypatch.setattr(common, "load_native", lambda: FlatMleNative())
     expected_global, expected_local = _python_reference()
+    expected_cross = im.cross_entropy(P_CROSS, Q_CROSS, approach="discrete")
 
-    with im.backend("rust"):
+    with im.backend("auto"):
         est = im.estimator(DATA, measure="h", approach="discrete")
-        value = est.global_val()
-        local_values = est.local_vals()
+        assert_allclose(est.global_val(), expected_global)
+        assert_allclose(est.local_vals(), expected_local)
+        cross = im.estimator(
+            P_CROSS, Q_CROSS, measure="cross_entropy", approach="discrete"
+        )
+        assert cross.global_val() == pytest.approx(expected_cross)
+    assert est.backend_used == cross.backend_used == "python"
 
-    assert_allclose(value, expected_global)
-    assert_allclose(local_values, expected_local)
-    assert est.backend_used == "rust"
-    assert legacy.calls == 1
-    # Old adapter behavior is unchanged (legacy adapter factorizes/materializes).
-
-
-def test_legacy_cross_entropy_fallback_for_old_binding(monkeypatch):
-    legacy = LegacyFakeNative()
-    monkeypatch.setattr(common, "load_native", lambda: legacy)
-    with im.backend("python"):
-        expected = im.cross_entropy(P_CROSS, Q_CROSS, approach="discrete")
-
-    for backend in ("auto", "rust"):
-        legacy.reset_calls()
-        with im.backend(backend):
-            est = im.estimator(
-                P_CROSS, Q_CROSS, measure="cross_entropy", approach="discrete"
-            )
-            value = est.global_val()
-        assert value == pytest.approx(expected)
-        assert est.backend_used == "rust"
-        assert legacy.cross_calls == 1
-    with pytest.raises(UnsupportedOperation):
-        est.local_vals()
+    with (
+        im.backend("rust"),
+        pytest.raises(UnsupportedBackendOperationError),
+    ):
+        im.estimator(DATA, measure="h", approach="discrete").global_val()
+    with (
+        im.backend("rust"),
+        pytest.raises(UnsupportedBackendOperationError),
+    ):
+        im.estimator(
+            P_CROSS, Q_CROSS, measure="cross_entropy", approach="discrete"
+        ).global_val()
 
 
 def test_new_binding_missing_cross_capability_auto_vs_rust(monkeypatch):
@@ -434,7 +448,7 @@ def test_new_binding_missing_cross_capability_auto_vs_rust(monkeypatch):
 
     with (
         im.backend("rust"),
-        pytest.raises(UnsupportedBackendOperationError, match="does not provide"),
+        pytest.raises(UnsupportedBackendOperationError, match="does not support"),
     ):
         im.estimator(
             P_CROSS, Q_CROSS, measure="cross_entropy", approach="discrete"
@@ -582,6 +596,21 @@ def test_mi_float_nan_and_unsupported_inputs_preserve_legacy_path(native, caplog
     assert native.legacy_mi_calls == 1
 
 
+def _array_with_fake_dtype(kind, itemsize):
+    class FakeDtypeArray(ndarray):
+        @property
+        def dtype(self):
+            return SimpleNamespace(
+                kind=kind,
+                itemsize=itemsize,
+                isnative=True,
+                alignment=1,
+                str=f"|{kind}{itemsize}",
+            )
+
+    return array([1, 2], dtype=int64).view(FakeDtypeArray)
+
+
 def test_native_array_scope_integer_contiguous_only():
     assert isinstance(native_array(array([1, 2, 3], dtype=int64)), NativeArray)
     assert isinstance(native_array(array([True, False, True], dtype=bool)), NativeArray)
@@ -597,6 +626,15 @@ def test_native_array_scope_integer_contiguous_only():
         [1, 2, 3],
     ]
     assert all(native_array(values) is None for values in rejected)
+
+
+@pytest.mark.parametrize(
+    "kind,itemsize",
+    [("b", 2), ("i", 3), ("i", 16), ("u", 6)],
+)
+def test_native_array_rejects_unsupported_dtype_width(kind, itemsize):
+    values = _array_with_fake_dtype(kind, itemsize)
+    assert native_array(values) is None
 
 
 def test_base_zero_nonfinite_scaling_preserved():
@@ -1701,6 +1739,15 @@ def test_mi_cmi_protocol_helper_edges():
 
     with pytest.raises(ValueError, match="Unknown discrete MI/CMI approach"):
         mi_adapter._legacy_mi_cmi_adapter("unknown", False)
+
+
+@pytest.mark.parametrize("n_arrays", [1, 3])
+def test_mle_cross_entropy_validate_requires_two_data_arrays(n_arrays):
+    arrays = tuple(array([1, 2], dtype=int64) for _ in range(n_arrays))
+    estimator = SimpleNamespace(base="e", _native_raw_inputs=lambda: arrays)
+    assert ce_adapter._validate_mle_cross_entropy(estimator) == (
+        "Native discrete cross-entropy requires two data arrays."
+    )
 
 
 def test_cross_entropy_protocol_helper_edges():

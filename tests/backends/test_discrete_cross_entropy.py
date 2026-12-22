@@ -4,7 +4,7 @@ import warnings
 from io import UnsupportedOperation
 
 import pytest
-from numpy import array, e, float64, inf as np_inf, nan
+from numpy import array, e, float64, inf as np_inf, nan, ndarray
 from numpy.testing import assert_allclose
 
 import infomeasure as im
@@ -44,16 +44,18 @@ def _with_counts_only(estimator, side):
 def test_native_registers_cross_entropy_capabilities(require_native):
     capabilities = set(require_native.CAPABILITIES)
     assert {
-        "cross_entropy.discrete.mle",
+        "cross_entropy.discrete.mle.global",
         "cross_entropy.discrete.miller_madow",
         "cross_entropy.discrete.bayes",
     } <= capabilities
+    assert "cross_entropy.discrete.mle" not in capabilities
     for name in (
-        "discrete_cross_entropy_mle",
+        "discrete_cross_entropy_mle_global",
         "discrete_cross_entropy_miller_madow",
         "discrete_cross_entropy_bayes",
     ):
         assert callable(getattr(require_native, name))
+    assert not hasattr(require_native, "discrete_cross_entropy_mle")
 
 
 @pytest.mark.parametrize("approach,kwargs", APPROACHES)
@@ -77,7 +79,10 @@ def test_cross_entropy_matches_python(require_native, approach, kwargs, p, q):
         )
         value = native.global_val()
 
-    assert native.backend_used == "rust"
+    unsupported_mle_input = approach == "discrete" and (
+        isinstance(p, ndarray) or isinstance(p[0], str)
+    )
+    assert native.backend_used == ("python" if unsupported_mle_input else "rust")
     assert_allclose(value, expected)
 
 
@@ -512,7 +517,10 @@ def test_cross_entropy_falls_back_without_capability(monkeypatch, require_native
     p, q = [1, 1, 2], [1, 2, 2]
 
     class NoCrossCapabilities:
-        CAPABILITIES = ("entropy.discrete.mle",)
+        CAPABILITIES = (
+            "entropy.discrete.mle.global",
+            "entropy.discrete.mle.local",
+        )
 
     expected = _python_cross_entropy(p, q, "discrete")
     monkeypatch.setattr(common, "load_native", lambda: NoCrossCapabilities())
@@ -524,7 +532,7 @@ def test_cross_entropy_falls_back_without_capability(monkeypatch, require_native
 
     with (
         im.backend("rust"),
-        pytest.raises(UnsupportedBackendOperationError, match="does not provide"),
+        pytest.raises(UnsupportedBackendOperationError, match="does not support"),
     ):
         im.cross_entropy(p, q, approach="discrete")
 
@@ -547,15 +555,15 @@ def test_adapter_calls_direct_cross_entropy_with_different_lengths(
 
     class RecordingNative:
         CAPABILITIES = (
-            "cross_entropy.discrete.mle",
+            "cross_entropy.discrete.mle.global",
             "cross_entropy.discrete.miller_madow",
             "cross_entropy.discrete.bayes",
         )
 
         @staticmethod
-        def discrete_cross_entropy_mle(p_ptr, p_n, q_ptr, q_n):
+        def discrete_cross_entropy_mle_global(p_ptr, p_n, p_dtype, q_ptr, q_n, q_dtype):
             calls.append(("mle", p_n, q_n))
-            return 1.0
+            return 1.0, True
 
         @staticmethod
         def discrete_cross_entropy_miller_madow(p_ptr, p_n, q_ptr, q_n):

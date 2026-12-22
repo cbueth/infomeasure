@@ -175,7 +175,20 @@ class _PreparedAnsbEntropy(_PreparedEntropy):
 
 def _is_single_entropy(estimator):
     """Whether the estimator is a single-array (non-cross) entropy request."""
-    return raw_input_count(estimator) == 1
+    count = raw_input_count(estimator)
+    if count is not None:
+        return count == 1
+    return len(estimator.data) == 1
+
+
+def _validate_mle_entropy(estimator):
+    """Return an explicit unsupported reason for counts-only MLE inputs."""
+    if raw_discrete_inputs(estimator) is None:
+        return (
+            "Native discrete estimator requires observations, not counts or "
+            "probabilities."
+        )
+    return None
 
 
 def _prepare_entropy_buffer(estimator):
@@ -316,6 +329,9 @@ class _EntropySpec:
     invoke_global: Callable | None = None
     local_unavailable_error: Callable[[], BaseException] | None = None
     legacy_adapter: Callable | None = None
+    validate: Callable | None = None
+    # Whether this approach also registers a legacy native adapter.
+    legacy: bool = True
 
 
 def _build_entropy_specs():
@@ -343,7 +359,13 @@ def _build_entropy_specs():
         return partial(TheoreticalInconsistencyError, message)
 
     return (
-        _EntropySpec(DiscreteEntropyEstimator, "mle", with_local=True),
+        _EntropySpec(
+            DiscreteEntropyEstimator,
+            "mle",
+            with_local=True,
+            validate=_validate_mle_entropy,
+            legacy=False,
+        ),
         _EntropySpec(MillerMadowEntropyEstimator, "miller_madow", with_local=True),
         _EntropySpec(ShrinkEntropyEstimator, "shrink", with_local=True),
         _EntropySpec(GrassbergerEntropyEstimator, "grassberger", with_local=True),
@@ -386,9 +408,9 @@ def _entropy_names(approach: str):
 def register():
     """Register adapters for discrete entropy estimator classes."""
     specs = _build_entropy_specs()
-    # Protocol-v2 adapters are tried first.  If the installed binding only
-    # advertises the older capabilities they defer to the legacy adapters
-    # registered below, preserving existing behavior exactly.
+    # Protocol-v2 adapters are tried first. MLE has no fallback native
+    # adapter below, so unsupported inputs fall back directly to Python under
+    # `auto`.
     for spec in specs:
         names = _entropy_names(spec.approach)
         invoke_global = spec.invoke_global or _global_invoker(names.method("global"))
@@ -405,10 +427,13 @@ def register():
                 global_capability=names.global_capability,
                 local_capability=names.local_capability if spec.with_local else None,
                 predicate=_is_single_entropy,
+                validate=spec.validate,
                 local_unavailable_error=spec.local_unavailable_error,
             )
         )
     for spec in specs:
+        if not spec.legacy:
+            continue
         names = _entropy_names(spec.approach)
         legacy_adapter = spec.legacy_adapter
         if legacy_adapter is None:

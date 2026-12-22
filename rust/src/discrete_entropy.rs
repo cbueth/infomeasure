@@ -4,13 +4,15 @@
 use infomeasure::estimators::approaches::discrete::bayes::AlphaParam;
 use infomeasure::estimators::entropy::Entropy;
 use infomeasure::estimators::traits::GlobalValue;
+use ndarray::Array1;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-use crate::common::{read_data, write_locals};
+use crate::common::{normalize_raw_buffer, read_data, write_locals};
 
 pub(crate) const CAPABILITIES: &[&str] = &[
-    "entropy.discrete.mle",
+    "entropy.discrete.mle.global",
+    "entropy.discrete.mle.local",
     "entropy.discrete.miller_madow",
     "entropy.discrete.shrink",
     "entropy.discrete.grassberger",
@@ -22,15 +24,38 @@ pub(crate) const CAPABILITIES: &[&str] = &[
     "entropy.discrete.bayes",
 ];
 
-/// Calculate discrete maximum-likelihood entropy and its local values.
+/// Calculate global discrete maximum-likelihood entropy from one raw label
+/// buffer.
 ///
-/// Returned values are in natural-log units; the Python adapter applies the
-/// requested logarithmic base.
+/// The buffer descriptor is validated and normalized in Rust. The core
+/// borrowed-slice global-only constructor avoids an observation copy; dense
+/// normalized codes use the known-alphabet fast path.
 #[pyfunction]
-fn discrete_entropy_mle(data_ptr: usize, local_ptr: usize, n: usize) -> PyResult<f64> {
-    let estimator = Entropy::new_discrete(read_data(data_ptr, n)?);
-    write_locals(&estimator, local_ptr, n)?;
+fn discrete_entropy_mle_global(data_ptr: usize, n: usize, dtype: &str) -> PyResult<f64> {
+    let normalized = normalize_raw_buffer(data_ptr, n, dtype)?;
+    let codes = normalized.codes.as_slice();
+    let estimator = match normalized.alphabet {
+        Some(alphabet) => Entropy::new_discrete_from_slice_with_alphabet(codes, alphabet),
+        None => Entropy::new_discrete_from_slice(codes),
+    };
     Ok(estimator.global_value())
+}
+
+/// Calculate local discrete maximum-likelihood entropy into the caller-owned
+/// output buffer. Returns ``None`` so the Python protocol derives the global
+/// value from the same local values (matching the local-first contract).
+#[pyfunction]
+fn discrete_entropy_mle_local(
+    data_ptr: usize,
+    local_ptr: usize,
+    n: usize,
+    dtype: &str,
+) -> PyResult<()> {
+    let normalized = normalize_raw_buffer(data_ptr, n, dtype)?;
+    let codes = normalized.codes.into_owned();
+    let estimator = Entropy::new_discrete(Array1::from_vec(codes));
+    write_locals(&estimator, local_ptr, n)?;
+    Ok(())
 }
 
 #[pyfunction]
@@ -106,18 +131,17 @@ fn discrete_entropy_ansb(
     k_override: Option<usize>,
     undersampled_threshold: f64,
 ) -> PyResult<f64> {
-    Ok(
-        Entropy::new_ansb_with_threshold(
-            read_data(data_ptr, n)?,
-            k_override,
-            undersampled_threshold,
-        )
-        .global_value(),
+    Ok(Entropy::new_ansb_with_threshold(
+        read_data(data_ptr, n)?,
+        k_override,
+        undersampled_threshold,
     )
+    .global_value())
 }
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_function(wrap_pyfunction!(discrete_entropy_mle, module)?)?;
+    module.add_function(wrap_pyfunction!(discrete_entropy_mle_global, module)?)?;
+    module.add_function(wrap_pyfunction!(discrete_entropy_mle_local, module)?)?;
     module.add_function(wrap_pyfunction!(discrete_entropy_miller_madow, module)?)?;
     module.add_function(wrap_pyfunction!(discrete_entropy_shrink, module)?)?;
     module.add_function(wrap_pyfunction!(discrete_entropy_grassberger, module)?)?;
