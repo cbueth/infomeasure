@@ -963,12 +963,13 @@ def test_capability_fallback_forces_python_nested_backend(
 
     class NestedEntropyNative:
         CAPABILITIES = (
-            "entropy.discrete.shrink",
-            "entropy.discrete.bayes",
-            "entropy.discrete.chao_wang_jost",
-            "entropy.discrete.bonachela",
-            "entropy.discrete.chao_shen",
-            "entropy.discrete.ansb",
+            "entropy.discrete.shrink.global",
+            "entropy.discrete.shrink.local",
+            "entropy.discrete.bayes.global",
+            "entropy.discrete.chao_wang_jost.global",
+            "entropy.discrete.bonachela.global",
+            "entropy.discrete.chao_shen.global",
+            "entropy.discrete.ansb.global",
         )
 
         def __getattr__(self, name):

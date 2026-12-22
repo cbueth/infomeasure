@@ -1,16 +1,35 @@
 """Integration tests for native discrete cross-entropy adapters."""
 
+import sys
 import warnings
 from io import UnsupportedOperation
 
 import pytest
-from numpy import array, e, float64, inf as np_inf, nan, ndarray
+from numpy import (
+    array,
+    bool_,
+    dtype as np_dtype,
+    e,
+    float64,
+    frombuffer,
+    inf as np_inf,
+    int8,
+    int32,
+    int64,
+    nan,
+    ndarray,
+    uint8,
+    uint16,
+    uint32,
+    uint64,
+)
 from numpy.testing import assert_allclose
 
 import infomeasure as im
 from infomeasure.backends import common
 from infomeasure.utils.data import DiscreteData
 from infomeasure.utils.exceptions import UnsupportedBackendOperationError
+from tests.backends.fake_native import FakeLazyNative
 
 APPROACHES = [
     ("discrete", {}),
@@ -41,21 +60,44 @@ def _with_counts_only(estimator, side):
     return estimator
 
 
+def _unaligned_int32():
+    raw = bytearray(64)
+    base = frombuffer(raw, dtype=uint8).ctypes.data
+    offset = next(i for i in (1, 2, 3) if (base + i) % 4 != 0)
+    data = frombuffer(raw, dtype=int32, offset=offset, count=4)
+    data[:] = [1, 2, 1, 2]
+    assert not data.flags.aligned
+    return data
+
+
+def _invalid_metadata_native(approach):
+    class BadTupleNative(FakeLazyNative):
+        CAPABILITIES = (f"cross_entropy.discrete.{approach}.global",)
+
+        def _bad(self, *args):
+            return 1.0
+
+    setattr(
+        BadTupleNative,
+        f"discrete_cross_entropy_{approach}_global",
+        BadTupleNative._bad,
+    )
+    return BadTupleNative
+
+
 def test_native_registers_cross_entropy_capabilities(require_native):
     capabilities = set(require_native.CAPABILITIES)
     assert {
         "cross_entropy.discrete.mle.global",
-        "cross_entropy.discrete.miller_madow",
-        "cross_entropy.discrete.bayes",
+        "cross_entropy.discrete.miller_madow.global",
+        "cross_entropy.discrete.bayes.global",
     } <= capabilities
-    assert "cross_entropy.discrete.mle" not in capabilities
-    for name in (
-        "discrete_cross_entropy_mle_global",
-        "discrete_cross_entropy_miller_madow",
-        "discrete_cross_entropy_bayes",
-    ):
-        assert callable(getattr(require_native, name))
-    assert not hasattr(require_native, "discrete_cross_entropy_mle")
+    for approach in ("mle", "miller_madow", "bayes"):
+        assert f"cross_entropy.discrete.{approach}" not in capabilities
+        assert not hasattr(require_native, f"discrete_cross_entropy_{approach}")
+        assert callable(
+            getattr(require_native, f"discrete_cross_entropy_{approach}_global")
+        )
 
 
 @pytest.mark.parametrize("approach,kwargs", APPROACHES)
@@ -79,10 +121,9 @@ def test_cross_entropy_matches_python(require_native, approach, kwargs, p, q):
         )
         value = native.global_val()
 
-    unsupported_mle_input = approach == "discrete" and (
-        isinstance(p, ndarray) or isinstance(p[0], str)
-    )
-    assert native.backend_used == ("python" if unsupported_mle_input else "rust")
+    unsupported_descriptor = isinstance(p, ndarray) and p.dtype.kind == "f"
+    unsupported_descriptor = unsupported_descriptor or isinstance(p[0], str)
+    assert native.backend_used == ("python" if unsupported_descriptor else "rust")
     assert_allclose(value, expected)
 
 
@@ -556,8 +597,8 @@ def test_adapter_calls_direct_cross_entropy_with_different_lengths(
     class RecordingNative:
         CAPABILITIES = (
             "cross_entropy.discrete.mle.global",
-            "cross_entropy.discrete.miller_madow",
-            "cross_entropy.discrete.bayes",
+            "cross_entropy.discrete.miller_madow.global",
+            "cross_entropy.discrete.bayes.global",
         )
 
         @staticmethod
@@ -566,16 +607,26 @@ def test_adapter_calls_direct_cross_entropy_with_different_lengths(
             return 1.0, True
 
         @staticmethod
-        def discrete_cross_entropy_miller_madow(p_ptr, p_n, q_ptr, q_n):
+        def discrete_cross_entropy_miller_madow_global(
+            p_ptr, p_n, p_dtype, q_ptr, q_n, q_dtype
+        ):
             calls.append(("miller_madow", p_n, q_n))
-            return 1.0
+            return 1.0, True
 
         @staticmethod
-        def discrete_cross_entropy_bayes(
-            p_ptr, p_n, q_ptr, q_n, alpha_kind, alpha_value, k_override
+        def discrete_cross_entropy_bayes_global(
+            p_ptr,
+            p_n,
+            p_dtype,
+            q_ptr,
+            q_n,
+            q_dtype,
+            alpha_kind,
+            alpha_value,
+            k_override,
         ):
             calls.append(("bayes", p_n, q_n, alpha_kind, alpha_value, k_override))
-            return 1.0
+            return 1.0, True
 
     monkeypatch.setattr(common, "load_native", lambda: RecordingNative())
     with im.backend("rust"):
@@ -606,3 +657,247 @@ def test_adapter_calls_direct_cross_entropy_with_different_lengths(
         ("bayes", 3, 5, "laplace", 0.0, 4),
     ]
     assert mle.backend_used == mm.backend_used == bayes.backend_used == "rust"
+
+
+def test_native_cross_entropy_direct_descriptor_abi(require_native):
+    p = array([1, 1, 2, 3], dtype=int64)
+    q = array([1, 2, 2, 4], dtype=int64)
+    p_dtype = p.dtype.str
+    q_dtype = q.dtype.str
+    cases = (
+        ("mle", "discrete", {}, ()),
+        ("miller_madow", "miller_madow", {}, ()),
+        ("bayes", "bayes", {"alpha": "laplace", "K": 4}, ("laplace", 0.0, 4)),
+    )
+    for method_name, approach, kwargs, extra in cases:
+        function = getattr(
+            require_native, f"discrete_cross_entropy_{method_name}_global"
+        )
+        args = (
+            int(p.ctypes.data),
+            len(p),
+            p_dtype,
+            int(q.ctypes.data),
+            len(q),
+            q_dtype,
+            *extra,
+        )
+        value, common_support = function(*args)
+        assert common_support is True
+        assert isinstance(value, float)
+        assert_allclose(value, _python_cross_entropy(p, q, approach, **kwargs))
+
+    disjoint_p = array([1, 2], dtype=int64)
+    disjoint_q = array([3, 4], dtype=int64)
+    for method_name, _, _, extra in cases:
+        function = getattr(
+            require_native, f"discrete_cross_entropy_{method_name}_global"
+        )
+        value, common_support = function(
+            int(disjoint_p.ctypes.data),
+            len(disjoint_p),
+            disjoint_p.dtype.str,
+            int(disjoint_q.ctypes.data),
+            len(disjoint_q),
+            disjoint_q.dtype.str,
+            *extra,
+        )
+        assert value == 0.0
+        assert common_support is False
+
+    with pytest.raises(ValueError, match="Unsupported raw integer buffer dtype"):
+        require_native.discrete_cross_entropy_miller_madow_global(
+            int(p.ctypes.data), len(p), p_dtype, int(q.ctypes.data), len(q), "<f8"
+        )
+    with pytest.raises(ValueError, match="must not be empty"):
+        require_native.discrete_cross_entropy_bayes_global(
+            int(p.ctypes.data),
+            0,
+            p_dtype,
+            int(q.ctypes.data),
+            len(q),
+            q_dtype,
+            "jeffrey",
+            0.0,
+            None,
+        )
+    with pytest.raises(ValueError, match="must not be null"):
+        require_native.discrete_cross_entropy_miller_madow_global(
+            0, 1, p_dtype, int(q.ctypes.data), len(q), q_dtype
+        )
+
+
+@pytest.mark.parametrize("approach,kwargs", APPROACHES)
+@pytest.mark.parametrize(
+    "p,q",
+    [
+        (
+            array([1, 1, 2, 3], dtype=int64),
+            array([1, 2, 2, 4], dtype=int64),
+        ),
+        (
+            array([1, 1, 2, 3], dtype=int8),
+            array([1, 2, 2, 4], dtype=uint64),
+        ),
+        (
+            array([1, 1, 2, 3], dtype=uint8),
+            array([1, 2, 2, 4], dtype=uint16),
+        ),
+        (
+            array([True, False, True, True], dtype=bool_),
+            array([1, 2, 2, 4], dtype=int64),
+        ),
+        (
+            array([1, 1, 2, 3], dtype=int32),
+            array([1, 2, 2, 4], dtype=uint32),
+        ),
+    ],
+)
+def test_native_cross_entropy_supported_dtypes_prep_is_o1(
+    require_native, prep_guard, approach, kwargs, p, q
+):
+    expected = _python_cross_entropy(p, q, approach, **kwargs)
+    prep_guard()
+
+    with im.backend("auto"):
+        estimator = im.estimator(
+            p, q, measure="cross_entropy", approach=approach, **kwargs
+        )
+        value = estimator.global_val()
+
+    assert estimator.backend_used == "rust"
+    assert_allclose(value, expected)
+
+
+CROSS_LAYOUT_CASES = (
+    (
+        array(SAMPLE_P, dtype=int64)[::2],
+        array(SAMPLE_Q, dtype=int64)[::2],
+    ),
+    (_unaligned_int32(), array([1, 2, 2, 1], dtype=int64)),
+    (
+        array(
+            [1, 2, 1, 2],
+            dtype=np_dtype(">i4" if sys.byteorder == "little" else "<i4"),
+        ),
+        array([1, 2, 2, 1], dtype=int64),
+    ),
+    (
+        array(["a", "b", "a"], dtype=object),
+        array(["b", "a", "a"], dtype=object),
+    ),
+)
+
+
+@pytest.mark.parametrize("approach,kwargs", APPROACHES)
+@pytest.mark.parametrize("p,q", CROSS_LAYOUT_CASES)
+def test_native_cross_entropy_unsupported_layouts_fall_back(
+    require_native, approach, kwargs, p, q
+):
+    with im.backend("python"):
+        expected = im.cross_entropy(p, q, approach=approach, **kwargs)
+    with im.backend("auto"):
+        estimator = im.estimator(
+            p, q, measure="cross_entropy", approach=approach, **kwargs
+        )
+        value = estimator.global_val()
+    assert_allclose(value, expected)
+    assert estimator.backend_used == "python"
+    with (
+        im.backend("rust"),
+        pytest.raises(UnsupportedBackendOperationError),
+    ):
+        im.estimator(
+            p, q, measure="cross_entropy", approach=approach, **kwargs
+        ).global_val()
+
+
+@pytest.mark.parametrize(
+    "alpha,match",
+    [
+        ("bogus", "Concentration parameter must be a float or one of the following"),
+        ("MIN-MAX", "Concentration parameter 'MIN-MAX' not recognized."),
+    ],
+)
+@pytest.mark.parametrize("backend", ["auto", "rust"])
+def test_counts_only_invalid_bayes_alpha_preserves_value_error(alpha, match, backend):
+    estimator = _with_counts_only(
+        im.estimator(
+            SAMPLE_P,
+            SAMPLE_Q,
+            measure="cross_entropy",
+            approach="bayes",
+            alpha=alpha,
+        ),
+        side=0,
+    )
+    with pytest.raises(ValueError) as python_error:
+        with im.backend("python"):
+            estimator.global_val()
+    message = str(python_error.value)
+    assert match in message
+
+    estimator = _with_counts_only(
+        im.estimator(
+            SAMPLE_P,
+            SAMPLE_Q,
+            measure="cross_entropy",
+            approach="bayes",
+            alpha=alpha,
+        ),
+        side=0,
+    )
+    with im.backend(backend), pytest.raises(ValueError) as native_error:
+        estimator.global_val()
+    assert str(native_error.value) == message
+
+
+def test_cross_entropy_runtime_error_does_not_fallback(monkeypatch):
+    class BrokenNative(FakeLazyNative):
+        CAPABILITIES = ("cross_entropy.discrete.miller_madow.global",)
+
+        def discrete_cross_entropy_miller_madow_global(
+            self, p_address, p_n, p_dtype, q_address, q_n, q_dtype
+        ):
+            raise RuntimeError("native cross failure")
+
+    native = BrokenNative()
+    monkeypatch.setattr(common, "load_native", lambda: native)
+    with im.backend("auto"):
+        estimator = im.estimator(
+            SAMPLE_P,
+            SAMPLE_Q,
+            measure="cross_entropy",
+            approach="miller_madow",
+        )
+        with pytest.raises(RuntimeError, match="native cross failure"):
+            estimator.global_val()
+    assert estimator.backend_used is None
+    assert estimator.res_global is None
+    assert estimator.res_local is None
+
+
+@pytest.mark.parametrize(
+    "approach,kwargs",
+    [
+        ("miller_madow", {}),
+        ("bayes", {"alpha": "jeffrey"}),
+    ],
+)
+def test_cross_entropy_invalid_metadata_tuple_is_surfaced(
+    monkeypatch, approach, kwargs
+):
+    monkeypatch.setattr(
+        common, "load_native", lambda: _invalid_metadata_native(approach)
+    )
+    with (
+        im.backend("rust"),
+        pytest.raises(RuntimeError, match="must return"),
+    ):
+        im.estimator(
+            SAMPLE_P,
+            SAMPLE_Q,
+            measure="cross_entropy",
+            approach=approach,
+            **kwargs,
+        ).global_val()

@@ -111,8 +111,6 @@ class PrepSpy:
             return original_factorize(*args, **kwargs)
 
         monkeypatch.setattr(common, "factorize_discrete", counted_factorize)
-        monkeypatch.setattr(entropy_adapter, "factorize_discrete", counted_factorize)
-        monkeypatch.setattr(ce_adapter, "factorize_discrete", counted_factorize)
         monkeypatch.setattr(mi_adapter, "factorize_discrete", counted_factorize)
 
         original_unique = data_module.unique
@@ -1042,6 +1040,119 @@ def test_other_entropy_and_cross_approaches_use_protocol(monkeypatch, native):
         assert cross_mm.backend_used == "rust"
         assert native.cross_mm_global_calls == 1
         assert native.cross_global_calls == 0
+    spy.assert_clean()
+
+
+LOCAL_ENTROPY_PROTOCOL_CASES = (
+    ("miller_madow", {}, "mm_global_calls", "mm_local_calls"),
+    ("shrink", {}, "shrink_global_calls", "shrink_local_calls"),
+    ("grassberger", {}, "grassberger_global_calls", "grassberger_local_calls"),
+    ("zhang", {}, "zhang_global_calls", "zhang_local_calls"),
+)
+
+
+def _local_entropy_protocol_reference(approach, kwargs):
+    with im.backend("python"):
+        ref = im.estimator(DATA, measure="h", approach=approach, **kwargs)
+        return ref.global_val(), ref.local_vals()
+
+
+@pytest.mark.parametrize(
+    "approach,kwargs,global_counter,local_counter", LOCAL_ENTROPY_PROTOCOL_CASES
+)
+def test_local_entropy_approaches_protocol_global_then_local(
+    monkeypatch,
+    native,
+    approach,
+    kwargs,
+    global_counter,
+    local_counter,
+):
+    expected_global, expected_local = _local_entropy_protocol_reference(
+        approach, kwargs
+    )
+    spy = PrepSpy(monkeypatch)
+    with im.backend("auto"):
+        est = im.estimator(DATA, measure="h", approach=approach, **kwargs)
+        assert est.global_val() == pytest.approx(expected_global)
+        assert est.res_local is None
+        assert_allclose(est.local_vals(), expected_local)
+
+    assert est.backend_used == "rust"
+    assert getattr(native, global_counter) == 1
+    assert getattr(native, local_counter) == 1
+    spy.assert_clean()
+
+
+@pytest.mark.parametrize(
+    "approach,kwargs,global_counter,local_counter", LOCAL_ENTROPY_PROTOCOL_CASES
+)
+def test_local_entropy_approaches_protocol_local_first(
+    monkeypatch,
+    native,
+    approach,
+    kwargs,
+    global_counter,
+    local_counter,
+):
+    expected_global, expected_local = _local_entropy_protocol_reference(
+        approach, kwargs
+    )
+    spy = PrepSpy(monkeypatch)
+    with im.backend("auto"):
+        est = im.estimator(DATA, measure="h", approach=approach, **kwargs)
+        assert_allclose(est.local_vals(), expected_local)
+        assert est.global_val() == pytest.approx(expected_global)
+
+    assert est.backend_used == "rust"
+    assert getattr(native, global_counter) == 0
+    assert getattr(native, local_counter) == 1
+    spy.assert_clean()
+
+
+@pytest.mark.parametrize(
+    "approach,kwargs,counter,expected_value",
+    [
+        ("bonachela", {}, "global_calls", 1.0),
+        ("bayes", {"alpha": "jeffrey"}, "bayes_entropy_calls", 1.25),
+    ],
+)
+def test_global_only_entropy_approaches_protocol_fake_values(
+    monkeypatch, native, approach, kwargs, counter, expected_value
+):
+    spy = PrepSpy(monkeypatch)
+    with im.backend("auto"):
+        est = im.estimator(DATA, measure="h", approach=approach, **kwargs)
+        value = est.global_val()
+    assert value == pytest.approx(expected_value)
+    assert est.backend_used == "rust"
+    assert est.res_local is None
+    assert getattr(native, counter) == 1
+    spy.assert_clean()
+
+
+@pytest.mark.parametrize(
+    "approach,kwargs,counter",
+    [
+        ("chao_shen", {}, "chao_shen_global_calls"),
+        ("chao_wang_jost", {}, "cwj_global_calls"),
+        ("ansb", {"undersampled": 10}, "ansb_global_calls"),
+    ],
+)
+def test_global_only_entropy_approaches_protocol_matches_python(
+    monkeypatch, native, approach, kwargs, counter
+):
+    with im.backend("python"):
+        expected = im.entropy(DATA, approach=approach, **kwargs)
+
+    spy = PrepSpy(monkeypatch)
+    with im.backend("auto"):
+        est = im.estimator(DATA, measure="h", approach=approach, **kwargs)
+        value = est.global_val()
+    assert value == pytest.approx(expected)
+    assert est.backend_used == "rust"
+    assert est.res_local is None
+    assert getattr(native, counter) == 1
     spy.assert_clean()
 
 
