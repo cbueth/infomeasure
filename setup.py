@@ -8,21 +8,21 @@ built native wheel does not.
 import os
 
 from setuptools import setup
-from setuptools_rust import Binding, RustExtension
 
 _BUILD_RUST = os.environ.get("INFOMEASURE_BUILD_RUST") == "1"
 
-rust_extensions = []
+setup_kwargs = {}
 if _BUILD_RUST:
-    rust_extensions.append(
+    from setuptools_rust import Binding, RustExtension
+
+    setup_kwargs["rust_extensions"] = [
         RustExtension(
             "infomeasure._native",
             path="rust/Cargo.toml",
             binding=Binding.PyO3,
             py_limited_api=True,
         )
-    )
+    ]
+    setup_kwargs["options"] = {"bdist_wheel": {"py_limited_api": "cp310"}}
 
-options = {"bdist_wheel": {"py_limited_api": "cp310"}} if _BUILD_RUST else {}
-
-setup(rust_extensions=rust_extensions, options=options)
+setup(**setup_kwargs)
