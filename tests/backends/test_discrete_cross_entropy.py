@@ -26,8 +26,9 @@ from numpy import (
 from numpy.testing import assert_allclose
 
 import infomeasure as im
-from infomeasure.backends import common
+from infomeasure.backends import common, discrete_cross_entropy
 from infomeasure.backends.descriptors import (
+    DescriptorRejection,
     discrete_array_descriptor,
     typed_array_descriptor,
 )
@@ -53,6 +54,15 @@ def _python_cross_entropy(p, q, approach, **kwargs):
         value = estimator.global_val()
     assert estimator.backend_used == "python"
     return value
+
+
+def test_prepare_cross_descriptors_returns_q_rejection():
+    p = array([1, 2, 1], dtype=int32)
+    q = array([1.0, 2.0, 1.0], dtype=float64)
+    est = im.estimator(p, q, measure="cross_entropy", approach="discrete")
+    rejection = discrete_cross_entropy._prepare_cross_descriptors(est)
+    assert isinstance(rejection, DescriptorRejection)
+    assert "does not support label dtype" in rejection.reason
 
 
 def _with_counts_only(estimator, side):

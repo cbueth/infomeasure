@@ -32,6 +32,7 @@ from numpy.testing import assert_allclose
 
 import infomeasure as im
 from infomeasure.backends import common
+from infomeasure.backends import descriptors as descriptor_module
 from infomeasure.backends import native as native_module
 from infomeasure.backends import protocol as protocol_module
 from infomeasure.backends.descriptors import (
@@ -385,6 +386,67 @@ def test_prepare_variable_rejection_and_variables_helper():
     assert rejection is None
     assert len(prepared) == 2
     assert prepared[1].wire == _group_wire(DATA)
+
+
+@pytest.mark.parametrize("bad_stats", [(1, 2, 3), [1, 2, 3, 4]])
+def test_validate_space_stats_rejects_bad_shape(bad_stats):
+    with pytest.raises(
+        RuntimeError, match=r"compact space statistics \(n, k, f1, f2\)"
+    ):
+        common.validate_space_stats(bad_stats, "ANSB entropy")
+
+
+class _RawDescriptorArray:
+    def __init__(self, **attrs):
+        metadata = {
+            "ndim": 1,
+            "flags": SimpleNamespace(c_contiguous=True),
+            "size": 2,
+            "dtype": np.dtype(np.int32),
+            "ctypes": SimpleNamespace(data=8),
+            "strides": (4,),
+            "shape": (2,),
+        }
+        metadata.update(attrs)
+        self.__dict__.update(metadata)
+
+
+@pytest.mark.parametrize(
+    ("attrs", "builder", "message"),
+    [
+        (
+            {"dtype": np.dtype("datetime64[ns]")},
+            typed_array_descriptor,
+            "Unsupported native descriptor dtype",
+        ),
+        (
+            {"ctypes": SimpleNamespace(data=0)},
+            discrete_array_descriptor,
+            "pointer must not be null",
+        ),
+        (
+            {"strides": (3,)},
+            discrete_array_descriptor,
+            "not aligned",
+        ),
+        (
+            {"ndim": 2, "shape": (2, 2), "strides": (16, 4), "size": 4},
+            discrete_array_descriptor,
+            "not C-contiguous",
+        ),
+    ],
+    ids=[
+        "unsupported-typed-dtype",
+        "null-pointer",
+        "misaligned-stride",
+        "bad-2d-strides",
+    ],
+)
+def test_descriptor_rejects_invalid_raw_buffers(monkeypatch, attrs, builder, message):
+    monkeypatch.setattr(descriptor_module, "ndarray", (np.ndarray, _RawDescriptorArray))
+    descriptor = builder(_RawDescriptorArray(**attrs))
+    assert isinstance(descriptor, DescriptorRejection)
+    assert message in descriptor.reason
 
 
 def test_descriptor_distinguishes_standalone_1d_and_joint_single_column():
@@ -1195,6 +1257,21 @@ def test_native_capability_lookup_handles_unhashable_handles():
     assert native_capabilities(UnhashableNative()) == frozenset({"u.global"})
 
 
+def test_native_capability_lookup_falls_back_when_cache_assignment_fails(monkeypatch):
+    class OddCache:
+        def get(self, key):
+            return None
+
+        def __setitem__(self, key, value):
+            raise TypeError("cannot cache capability")
+
+    class Native:
+        CAPABILITIES = ("c.global",)
+
+    monkeypatch.setattr(native_module, "_CAPABILITY_CACHE", OddCache())
+    assert native_capabilities(Native()) == frozenset({"c.global"})
+
+
 def test_load_native_tracks_sys_modules_absent_installed_and_alternating(
     monkeypatch,
 ):
@@ -1217,6 +1294,19 @@ def test_load_native_tracks_sys_modules_absent_installed_and_alternating(
     assert native_capabilities(first) == frozenset({"a.global"})
     monkeypatch.setitem(sys.modules, "infomeasure._native", first)
     assert load_native() is first
+
+
+def test_load_native_reraises_unrelated_missing_module(monkeypatch):
+    monkeypatch.setitem(sys.modules, "infomeasure._native", None)
+
+    def fake_import(name):
+        assert name == "infomeasure._native"
+        raise ModuleNotFoundError("boom", name="other.module")
+
+    monkeypatch.setattr(native_module, "import_module", fake_import)
+    with pytest.raises(ModuleNotFoundError) as error:
+        load_native()
+    assert error.value.name == "other.module"
 
 
 def test_load_native_rejects_version_mismatch_without_stale_cache(monkeypatch):

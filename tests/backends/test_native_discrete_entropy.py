@@ -2,6 +2,7 @@
 
 import logging
 import math
+from types import SimpleNamespace
 import warnings
 
 import pytest
@@ -29,8 +30,14 @@ import infomeasure as im
 from infomeasure.backends import common
 from infomeasure.backends.descriptors import (
     discrete_array_descriptor,
+    discrete_variable_descriptor,
     typed_array_descriptor,
 )
+from infomeasure.backends.discrete_entropy import (
+    _PreparedAnsbEntropy,
+    _ansb_entropy_global,
+)
+from infomeasure.backends.preparation import PreparedVariable
 from infomeasure.estimators import entropy as entropy_module
 from infomeasure.utils.exceptions import UnsupportedBackendOperationError
 
@@ -821,3 +828,19 @@ def test_pure_python_entropy_does_not_call_native(monkeypatch, approach, kwargs)
         value = estimator.global_val()
     assert value == pytest.approx(expected)
     assert estimator.backend_used == "python"
+
+
+def test_ansb_global_returns_nan_when_effective_k_exceeds_n():
+    prepared_var = PreparedVariable(
+        discrete_variable_descriptor(array([1, 2, 1], dtype=int32))
+    )
+    override = _PreparedAnsbEntropy(prepared_var, 4, 10.0)
+    assert math.isnan(_ansb_entropy_global(None, override, SimpleNamespace()))
+
+    def _inferred_ansb(_wire, k_override):
+        assert k_override is None
+        return 0.0, (3, 4, 1, 1)
+
+    native = SimpleNamespace(discrete_entropy_ansb_global=_inferred_ansb)
+    inferred = _PreparedAnsbEntropy(prepared_var, None, 10.0)
+    assert math.isnan(_ansb_entropy_global(native, inferred, SimpleNamespace()))
