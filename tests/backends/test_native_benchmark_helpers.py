@@ -1,0 +1,504 @@
+"""Pure helper tests for the manual native-discrete benchmark harness."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import math
+import os
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+
+BENCHMARK_PATH = (
+    Path(__file__).resolve().parents[2] / "benchmarks" / "native_discrete.py"
+)
+
+
+@pytest.fixture(scope="module")
+def benchmark():
+    if not BENCHMARK_PATH.exists():
+        pytest.skip("benchmark harness is not present in this test layout")
+    spec = importlib.util.spec_from_file_location(
+        "infomeasure_native_discrete_benchmark", BENCHMARK_PATH
+    )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+        yield module
+    finally:
+        sys.modules.pop(spec.name, None)
+
+
+def _baseline(median_s):
+    return {
+        "status": "ok",
+        "median_s": median_s,
+        "p10_s": median_s * 0.9,
+        "p90_s": median_s * 1.1,
+    }
+
+
+def _case_result(benchmark, n, *, direct_s, native_s, python_s):
+    case = benchmark.BenchmarkCase(
+        measure="entropy",
+        approach="mle",
+        intent="global",
+        n=n,
+        dtype="int64",
+        alphabet=8,
+    )
+    baselines = {
+        "estimator_python": _baseline(python_s),
+        "estimator_native": _baseline(native_s),
+        "binding_direct": _baseline(direct_s),
+    }
+    return {
+        "case_id": case.case_id(),
+        "case": case.to_meta(),
+        "status": "ok",
+        "baselines": baselines,
+        "ratios": benchmark.build_ratios(baselines),
+    }
+
+
+def _scaling_results(benchmark, sizes, overheads):
+    results = []
+    for n, overhead in zip(sizes, overheads):
+        direct_s = n * 1e-7
+        results.append(
+            _case_result(
+                benchmark,
+                n,
+                python_s=n * 1e-6,
+                direct_s=direct_s,
+                native_s=direct_s + overhead,
+            )
+        )
+    return results
+
+
+class _RecordingDirectNative:
+    def __init__(self):
+        self.calls = []
+
+    def discrete_entropy_mle_global(self, data):
+        self.calls.append(("global", data))
+        return 1.5
+
+    def discrete_entropy_mle_local(self, data, local_ptr, scale):
+        self.calls.append(("local", data, local_ptr, scale))
+        return 2.5
+
+
+def test_summarize_timings_reports_median_and_percentiles(benchmark):
+    samples = [0.5, 1.0, 2.0, 3.0, 10.0]
+    summary = benchmark.summarize_timings(samples)
+
+    assert summary["median_s"] == pytest.approx(2.0)
+    assert summary["p10_s"] == pytest.approx(0.7)
+    assert summary["p90_s"] == pytest.approx(7.2)
+    assert summary["mean_s"] == pytest.approx(3.3)
+    assert summary["min_s"] == 0.5
+    assert summary["max_s"] == 10.0
+    assert summary["samples_s"] == samples
+    with pytest.raises(ValueError):
+        benchmark.summarize_timings([])
+
+
+def test_ratio_and_build_ratios_handle_available_and_skipped_baselines(benchmark):
+    assert benchmark.ratio(4.0, 2.0) == pytest.approx(2.0)
+    assert benchmark.ratio(None, 2.0) is None
+    assert benchmark.ratio(2.0, 0.0) is None
+    assert benchmark.ratio(float("nan"), 2.0) is None
+
+    ratios = benchmark.build_ratios(
+        {
+            "estimator_python": {"status": "ok", "median_s": 8.0},
+            "estimator_native": {"status": "ok", "median_s": 4.0},
+            "binding_direct": {"status": "skipped", "reason": "not available"},
+        }
+    )
+    assert ratios == {
+        "native_vs_python": 0.5,
+        "native_vs_direct": None,
+        "python_vs_direct": None,
+    }
+
+
+def test_entry_length_match_distinguishes_missing_and_mismatched_locals(benchmark):
+    assert benchmark.entry_length_match(None, None) is True
+    assert benchmark.entry_length_match(4, 4) is True
+    assert benchmark.entry_length_match(4, 5) is False
+    assert benchmark.entry_length_match(None, 4) is None
+    assert benchmark.entry_length_match(4, None) is None
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf")])
+def test_quick_stats_compares_raw_nonfinite_global_values(benchmark, value):
+    estimators = {
+        "estimator_python": SimpleNamespace(
+            res_global=value, res_local=None, backend_used="python"
+        ),
+        "estimator_native": SimpleNamespace(
+            res_global=value, res_local=None, backend_used="rust"
+        ),
+    }
+
+    stats = benchmark._quick_stats(estimators)
+
+    assert stats["comparison"]["global_values_match"] is True
+    assert stats["estimator_python"]["global_value"] is None
+    assert stats["estimator_native"]["global_value"] is None
+
+
+@pytest.mark.parametrize(
+    "measure",
+    [
+        "entropy",
+        "cross_entropy",
+        "mutual_information",
+        "conditional_mutual_information",
+    ],
+)
+def test_build_direct_callable_requires_global_method_at_build_time(benchmark, measure):
+    case = benchmark.BenchmarkCase(
+        measure=measure,
+        approach="mle",
+        intent="global",
+        n=8,
+        dtype="int64",
+        alphabet=4,
+    )
+    arrays = benchmark.make_arrays(case)
+
+    with pytest.raises(benchmark.DirectBaselineUnavailable):
+        benchmark.build_direct_callable(object(), case, arrays)
+
+
+def test_descriptor_group_wire_matches_final_canonical_shape(benchmark):
+    from infomeasure.backends.descriptors import dtype_code
+
+    values = benchmark.np.array([1, 2, 1, 3], dtype=benchmark.np.int64)
+    component = benchmark._descriptor_component(values)
+    assert component == (
+        int(values.ctypes.data),
+        4,
+        1,
+        int(dtype_code(values.dtype)),
+        int(values.strides[0]),
+        0,
+    )
+    assert benchmark._descriptor_group(values) == (component,)
+
+    storage = benchmark.np.array([1, 9, 2, 9, 1, 9, 3, 9], dtype=benchmark.np.int32)
+    strided = storage[::2]
+    strided_component = benchmark._descriptor_component(strided)
+    assert strided_component == (
+        int(strided.ctypes.data),
+        4,
+        1,
+        int(dtype_code(strided.dtype)),
+        int(strided.strides[0]),
+        0,
+    )
+    with pytest.raises(benchmark.DirectBaselineUnavailable):
+        benchmark._descriptor_component(
+            benchmark.np.array([1.0, 2.0], dtype=benchmark.np.float64)
+        )
+
+
+@pytest.mark.parametrize(
+    "intent,expected_result,call_names",
+    [
+        ("local_first", 2.5, ("local",)),
+        ("global_then_local", 1.5, ("global", "local")),
+    ],
+)
+def test_build_entropy_direct_uses_final_wire_scale_and_returns_values(
+    benchmark, intent, expected_result, call_names
+):
+    values = benchmark.np.array([0, 1, 0, 1], dtype=benchmark.np.int32)
+    case = benchmark.BenchmarkCase(
+        measure="entropy",
+        approach="mle",
+        intent=intent,
+        n=len(values),
+        dtype="int32",
+        alphabet=2,
+    )
+    native = _RecordingDirectNative()
+    direct = benchmark.build_direct_callable(native, case, [values])
+
+    assert direct() == pytest.approx(expected_result)
+    assert tuple(call[0] for call in native.calls) == call_names
+    group_wire = benchmark._descriptor_group(values)
+    assert all(call[1] == group_wire for call in native.calls)
+    local_call = next(call for call in native.calls if call[0] == "local")
+    assert local_call[3] == 1.0
+    assert local_call[2] != 0
+
+
+def test_loglog_slope_fits_power_law_flat_and_invalid_points(benchmark):
+    power_law = [
+        (1.0, 3.0),
+        (2.0, 12.0),
+        (4.0, 48.0),
+        (8.0, 192.0),
+    ]
+    fit = benchmark.loglog_slope(power_law)
+
+    assert fit is not None
+    assert fit["slope"] == pytest.approx(2.0)
+    assert fit["intercept"] == pytest.approx(math.log(3.0))
+    assert fit["r2"] == pytest.approx(1.0)
+    assert fit["points"] == 4
+
+    flat = benchmark.loglog_slope([(1.0, 5.0), (2.0, 5.0), (4.0, 5.0)])
+    assert flat is not None
+    assert flat["slope"] == pytest.approx(0.0, abs=1e-12)
+    assert flat["r2"] == pytest.approx(1.0)
+
+    assert benchmark.loglog_slope([(1.0, 1.0)]) is None
+    assert benchmark.loglog_slope([(1.0, 1.0), (0.0, 2.0)]) is None
+    assert benchmark.loglog_slope([(1.0, -1.0), (2.0, 2.0)]) is None
+
+
+def test_compute_scaling_fits_baselines_and_adapter_overhead(benchmark):
+    sizes = (64, 1024, 4096)
+    results = _scaling_results(benchmark, sizes, (1e-4, 1e-4, 1e-4))
+    scaling = benchmark.compute_scaling(results)
+
+    assert len(scaling) == 1
+    group = scaling[0]
+    assert group["sizes"] == list(sizes)
+    assert group["slopes"]["estimator_python"]["slope"] == pytest.approx(1.0)
+    assert group["slopes"]["binding_direct"]["slope"] == pytest.approx(1.0)
+    assert group["slopes"]["estimator_native"] is not None
+    overhead = group["adapter_overhead"]
+    assert overhead["slope"]["slope"] == pytest.approx(0.0, abs=1e-9)
+    assert overhead["median_native_minus_direct_s"] == pytest.approx(1e-4)
+    assert overhead["points"] == len(sizes)
+    assert overhead["total_points"] == len(sizes)
+    assert len(overhead["by_size"]) == len(sizes)
+    assert benchmark.compute_scaling(results[:1]) == []
+
+
+def test_compute_scaling_counts_positive_overhead_points_separately(benchmark):
+    sizes = (64, 1024, 4096)
+    results = _scaling_results(benchmark, sizes, (1e-4, 1e-4, -1e-5))
+
+    scaling = benchmark.compute_scaling(results)
+    overhead = scaling[0]["adapter_overhead"]
+
+    assert overhead["points"] == 2
+    assert overhead["total_points"] == 3
+    assert overhead["slope"]["points"] == 2
+    assert len(overhead["by_size"]) == 3
+
+
+def test_format_json_report_is_strict_and_deterministic(benchmark):
+    report = {
+        "z": 1,
+        "a": {
+            "nan": float("nan"),
+            "inf": float("inf"),
+            "neg_inf": -float("inf"),
+            "values": [1.0, float("nan")],
+        },
+    }
+    text = benchmark.format_json_report(report)
+    parsed = json.loads(text)
+
+    assert parsed == {
+        "a": {
+            "inf": None,
+            "nan": None,
+            "neg_inf": None,
+            "values": [1.0, None],
+        },
+        "z": 1,
+    }
+    assert "NaN" not in text
+    assert text == benchmark.format_json_report(report)
+
+
+def test_case_matrix_includes_required_scenarios_and_aliases(benchmark):
+    initial = benchmark.build_cases("initial")
+    smoke = benchmark.build_cases("smoke")
+    scaling = benchmark.build_cases("scaling")
+    full = benchmark.build_cases("full")
+
+    assert [case.case_id() for case in initial] == [case.case_id() for case in smoke]
+    assert [case.case_id() for case in scaling] == [case.case_id() for case in full]
+    assert len(smoke) < len(full)
+    assert {case.measure for case in smoke} == set(benchmark.MEASURES)
+    assert {case.dtype for case in smoke} >= set(benchmark.DTYPE_SCENARIOS)
+    assert {case.intent for case in smoke} == set(benchmark.INTENTS)
+    assert {case.approach for case in smoke if case.measure == "entropy"} == set(
+        benchmark.ENTROPY_APPROACHES
+    )
+    assert all(
+        {case.approach for case in full if case.measure == measure}
+        == set(benchmark.ENTROPY_APPROACHES)
+        for measure in ("entropy", *benchmark.PLANNED_MEASURES)
+    )
+    assert {case.dtype for case in full} >= set(benchmark.DTYPE_SCENARIOS)
+    assert benchmark.HIGH_CARDINALITY_ALPHABET in {case.alphabet for case in full}
+    assert all(
+        any(
+            case.measure == measure
+            and case.alphabet == benchmark.HIGH_CARDINALITY_ALPHABET
+            for case in full
+        )
+        for measure in benchmark.MEASURES
+    )
+    assert any(case.warning_case == "disjoint_support" for case in full)
+    assert any(case.arity == 4 for case in full)
+    assert any(case.te_params for case in full)
+    assert all(case.case_id().count("|n=") == 1 for case in full)
+
+
+def test_filter_cases_supports_aliases_and_size_limits(benchmark):
+    cases = benchmark.build_cases("smoke")
+    filtered = benchmark.filter_cases(
+        cases,
+        measures=["entropy"],
+        approaches=["discrete"],
+        intents=["global"],
+        dtypes=["int32"],
+        max_n=1024,
+    )
+
+    assert filtered
+    assert all(
+        case.measure == "entropy"
+        and case.approach == "mle"
+        and case.intent == "global"
+        and case.dtype == "int32"
+        and case.n <= 1024
+        for case in filtered
+    )
+
+
+def test_make_arrays_covers_bool_mixed_and_disjoint_support(benchmark):
+    bool_case = benchmark.BenchmarkCase(
+        measure="entropy",
+        approach="mle",
+        intent="global",
+        n=16,
+        dtype="bool",
+        alphabet=2,
+    )
+    mixed_case = benchmark.BenchmarkCase(
+        measure="cross_entropy",
+        approach="mle",
+        intent="global",
+        n=16,
+        dtype="mixed",
+        alphabet=4,
+    )
+    disjoint_case = benchmark.BenchmarkCase(
+        measure="cross_entropy",
+        approach="mle",
+        intent="global",
+        n=16,
+        dtype="int64",
+        alphabet=4,
+        warning_case="disjoint_support",
+    )
+
+    bool_arrays = benchmark.make_arrays(bool_case)
+    mixed_arrays = benchmark.make_arrays(mixed_case)
+    disjoint_arrays = benchmark.make_arrays(disjoint_case)
+
+    assert len(bool_arrays) == 1
+    assert bool_arrays[0].dtype == bool
+    assert bool_arrays[0].shape == (16,)
+    assert len(mixed_arrays) == 2
+    assert mixed_arrays[0].dtype == benchmark.np.int32
+    assert mixed_arrays[1].dtype == benchmark.np.int64
+    assert set(disjoint_arrays[0]).isdisjoint(set(disjoint_arrays[1]))
+
+    strided_case = benchmark.BenchmarkCase(
+        measure="entropy",
+        approach="mle",
+        intent="global",
+        n=16,
+        dtype="strided",
+        alphabet=4,
+    )
+    unsupported_case = benchmark.BenchmarkCase(
+        measure="entropy",
+        approach="mle",
+        intent="global",
+        n=16,
+        dtype="unsupported",
+        alphabet=4,
+    )
+    strided_arrays = benchmark.make_arrays(strided_case)
+    unsupported_arrays = benchmark.make_arrays(unsupported_case)
+    assert strided_arrays[0].shape == (16,)
+    assert not strided_arrays[0].flags.c_contiguous
+    assert strided_arrays[0].strides[0] == 2 * strided_arrays[0].dtype.itemsize
+    assert unsupported_arrays[0].dtype == benchmark.np.float64
+
+
+@pytest.mark.parametrize("option", ["--measure", "--approach", "--intent", "--dtype"])
+def test_cli_rejects_unknown_filter_values(benchmark, option):
+    with pytest.raises(SystemExit) as error:
+        benchmark.main(
+            ["--suite", "smoke", "--list-cases", option, "definitely-not-known"]
+        )
+
+    assert error.value.code == 2
+
+
+def test_cli_accepts_filter_aliases(benchmark, capsys):
+    status = benchmark.main(
+        [
+            "--suite",
+            "smoke",
+            "--list-cases",
+            "--measure",
+            "h",
+            "--approach",
+            "discrete",
+            "--intent",
+            "global",
+            "--dtype",
+            "int32",
+        ]
+    )
+    output = capsys.readouterr().out
+
+    assert status == 0
+    assert output.strip()
+    assert all(
+        "entropy|mle|global|dtype=int32" in line for line in output.strip().splitlines()
+    )
+
+
+@pytest.mark.skipif(
+    os.environ.get("INFOMEASURE_RUN_TIMING_TESTS") != "1",
+    reason=("optional timing smoke; set INFOMEASURE_RUN_TIMING_TESTS=1 to enable"),
+)
+def test_time_callable_timing_smoke(benchmark):
+    summary = benchmark.time_callable(
+        lambda: None,
+        warmup=0,
+        repeats=2,
+        min_repeat_seconds=0.00001,
+        max_batch=1,
+    )
+
+    assert summary["repeats"] == 2
+    assert summary["batch"] == 1
+    assert summary["median_s"] >= 0.0
+    assert summary["p10_s"] <= summary["median_s"]
+    assert summary["median_s"] <= summary["p90_s"]
+    assert len(summary["samples_s"]) == 2
