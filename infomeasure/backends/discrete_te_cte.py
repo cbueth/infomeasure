@@ -1,19 +1,30 @@
 """Adapters for native discrete transfer and conditional transfer entropy."""
 
-from math import isfinite
-from numbers import Real
+from dataclasses import dataclass
+from functools import partial
 
-from numpy import empty, float64, integer, isnan, issubdtype
+from numpy import empty, float64, integer, issubdtype
 
-from ..estimators.utils.ordinal import reduce_joint_space
 from ..utils.config import logger
 from .common import (
-    convert_result,
-    factorize_discrete,
-    native_for,
-    unsupported,
+    validate_space_stats,
+    warn_ansb_space,
+    warn_cwj_group,
 )
-from .registry import register_adapter
+from .descriptors import DescriptorRejection
+from .models import NOT_APPLICABLE, LocalResult
+from .native import method_resolver
+from .preparation import PreparedVariable, prepare_variable
+from .protocol import (
+    NativeOperation,
+    native_names,
+    register_operation,
+    validate_native_tuple,
+)
+from .validation import (
+    is_supported_base,
+    validate_bayes_parameters,
+)
 
 _TE_POSITIVE = "src_hist_len, dest_hist_len, and step_size must be positive integers."
 _CTE_POSITIVE = (
@@ -36,10 +47,9 @@ _CTE_STEP_WARNING = (
     "If all ``src_hist_len``, ``dest_hist_len``, and ``cond_hist_len`` are 1, "
     "having ``step_size`` > 1 does not impact the TE calculation."
 )
-_ANSB_NO_COINCIDENCES = "No coincidences in data - ANSB estimator is undefined"
-_CWJ_WARNING = (
-    "There are no singletons and doubletons in the data, "
-    "the corrections becomes negible."
+_RESAMPLE_UNSUPPORTED = (
+    "Native discrete transfer entropy cannot orchestrate "
+    "source permutation or resampling."
 )
 _I64_MAX = (1 << 63) - 1
 _INTEGER_RANGE = (
@@ -50,265 +60,414 @@ _BASE_UNSUPPORTED = (
     "Native discrete transfer entropy supports only positive logarithmic bases "
     "other than 1."
 )
+_LOCAL_APPROACHES = frozenset({"mle", "miller_madow", "shrink", "grassberger", "zhang"})
+_SPACE_COUNT = 4
 
 
-def _positive_integers(values, message):
+@dataclass(frozen=True, slots=True)
+class _PreparedTransfer:
+    source: PreparedVariable
+    dest: PreparedVariable
+    cond: PreparedVariable | None
+    n: int
+    src_hist_len: int
+    dest_hist_len: int
+    cond_hist_len: int
+    step_size: int
+    local_length: int
+
+    @property
+    def source_wire(self):
+        return self.source.wire
+
+    @property
+    def dest_wire(self):
+        return self.dest.wire
+
+    @property
+    def cond_wire(self):
+        return None if self.cond is None else self.cond.wire
+
+
+@dataclass(frozen=True, slots=True)
+class _PreparedBayesTransfer(_PreparedTransfer):
+    alpha_kind: str
+    alpha_value: float
+    k_override: int | None
+
+
+def _array_rows(values) -> int:
+    if isinstance(values, tuple):
+        return _array_rows(values[0]) if values else 0
+    if values is None:
+        return 0
+    try:
+        return int(values.shape[0])
+    except AttributeError:
+        return len(values)
+
+
+def _raw_cond(estimator):
+    getter = getattr(estimator, "_native_cond_input", None)
+    if getter is not None:
+        return getter()
+    return getattr(estimator, "cond", None)
+
+
+def _positive_integers(values, message: str) -> tuple[int, ...]:
     if not all(issubdtype(type(value), integer) and value > 0 for value in values):
         raise ValueError(message)
     return tuple(int(value) for value in values)
 
 
-def _base_supported(base):
-    if isinstance(base, str):
-        return base == "e"
-    if isinstance(base, bool) or not isinstance(base, Real):
-        return False
-    try:
-        numeric = float(base)
-    except (OverflowError, TypeError, ValueError):
-        return False
-    if not isfinite(numeric):
-        return False
-    return base > 0 and base != 1
-
-
-def _contains_nan(values):
-    try:
-        return bool(isnan(values).any())
-    except TypeError:
-        try:
-            return any(item != item for item in values.ravel())
-        except (AttributeError, TypeError):
-            return False
-
-
-def _bayes_alpha_kind(alpha):
-    if isinstance(alpha, (int, float)):
-        return "value", float(alpha)
-    if not isinstance(alpha, str) or alpha.lower() not in (
-        "jeffrey",
-        "laplace",
-        "sch-grass",
-        "min-max",
-    ):
-        raise ValueError(
-            "Concentration parameter must be a float or one of the following"
-            "strings: \n'jeffrey', 'laplace', 'sch-grass', 'min-max'\n"
-            f"Received: {alpha}"
-        )
-    if alpha.lower() in ("jeffrey", "laplace", "sch-grass"):
-        return alpha.lower(), 0.0
-    if alpha == "min-max":
-        return "min-max", 0.0
-    raise ValueError(
-        f"Concentration parameter '{alpha}' not recognized. "
-        "Must be a float or one of the following strings: \n"
-        "'jeffrey', 'laplace', 'sch-grass', 'min-max'\n"
-        f"Received: {alpha}"
-    )
-
-
-def _prepare(estimator, selected_backend, kind):
+def _history_parameters(estimator, kind: str) -> tuple[int, ...]:
     if kind == "te":
-        params = _positive_integers(
+        src_hist, dest_hist, step = _positive_integers(
             (estimator.src_hist_len, estimator.dest_hist_len, estimator.step_size),
             _TE_POSITIVE,
         )
-    else:
-        params = _positive_integers(
-            (
-                estimator.src_hist_len,
-                estimator.dest_hist_len,
-                estimator.cond_hist_len,
-                estimator.step_size,
-            ),
-            _CTE_POSITIVE,
-        )
-    if any(value > _I64_MAX for value in params):
-        return unsupported(selected_backend, _INTEGER_RANGE)
+        return src_hist, dest_hist, 1, step
+    src_hist, dest_hist, cond_hist, step = _positive_integers(
+        (
+            estimator.src_hist_len,
+            estimator.dest_hist_len,
+            estimator.cond_hist_len,
+            estimator.step_size,
+        ),
+        _CTE_POSITIVE,
+    )
+    return src_hist, dest_hist, cond_hist, step
 
-    if len(estimator.source) == 0:
-        raise ValueError(_TE_HISTORY if kind == "te" else _CTE_HISTORY)
 
-    labelled = [("source", estimator.source), ("destination", estimator.dest)]
-    if kind == "cte":
-        labelled.append(("condition", estimator.cond))
-    nan_fields = [name for name, values in labelled if _contains_nan(values)]
-    if nan_fields:
-        fields = ", ".join(nan_fields)
-        if selected_backend == "rust":
-            logger.warning(
-                f"NaN labels in {fields} are unsupported natively for discrete "
-                "transfer entropy; the explicit Rust backend cannot calculate them. "
-                "Remove or encode NaN labels to enable the Rust backend."
-            )
-        else:
-            logger.warning(
-                f"NaN labels in {fields} are unsupported natively for discrete "
-                "transfer entropy; using the Python fallback instead. "
-                "Remove or encode NaN labels to enable the Rust backend."
-            )
-        return unsupported(
-            selected_backend,
-            f"Native discrete transfer entropy does not support NaN labels in {fields}.",
-        )
+def _history_message(kind: str) -> str:
+    return _TE_HISTORY if kind == "te" else _CTE_HISTORY
 
-    if getattr(estimator, "permute_src", False) or getattr(
-        estimator, "resample_src", False
+
+def _step_warning(kind: str) -> str:
+    return _TE_STEP_WARNING if kind == "te" else _CTE_STEP_WARNING
+
+
+def _resampling_requested(estimator) -> bool:
+    return bool(
+        getattr(estimator, "permute_src", False)
+        or getattr(estimator, "resample_src", False)
+    )
+
+
+def _warn_step_size(
+    src_hist: int,
+    dest_hist: int,
+    cond_hist: int,
+    step: int,
+    kind: str,
+) -> None:
+    if (
+        step > 1
+        and src_hist == 1
+        and dest_hist == 1
+        and (kind == "te" or cond_hist == 1)
     ):
-        return unsupported(
-            selected_backend,
-            "Native discrete transfer entropy cannot orchestrate "
-            "source permutation or resampling.",
+        logger.warning(_step_warning(kind))
+
+
+def _validate_transfer(estimator, *, kind: str) -> str | None:
+    if not is_supported_base(estimator.base):
+        return _BASE_UNSUPPORTED
+    src_hist, dest_hist, cond_hist, step = _history_parameters(estimator, kind)
+    if any(value > _I64_MAX for value in (src_hist, dest_hist, cond_hist, step)):
+        return _INTEGER_RANGE
+    n = _array_rows(getattr(estimator, "source", None))
+    if n == 0:
+        _warn_step_size(src_hist, dest_hist, cond_hist, step, kind)
+        raise ValueError(_history_message(kind))
+    if _resampling_requested(estimator):
+        return _RESAMPLE_UNSUPPORTED
+    max_delay = max(src_hist, dest_hist, cond_hist) * step
+    if max_delay >= n:
+        # Match the Python reference/Python fallback warning before the window
+        # error. Emit only on this failing path; successful native calls warn
+        # once during descriptor preparation.
+        _warn_step_size(src_hist, dest_hist, cond_hist, step, kind)
+        raise ValueError(_history_message(kind))
+    return None
+
+
+def _transfer_measure(kind: str) -> str:
+    return "transfer entropy" if kind == "te" else "conditional transfer entropy"
+
+
+def _transfer_bayes_parameters(estimator, kind: str):
+    measure = _transfer_measure(kind)
+    arrays = [getattr(estimator, "source", None), getattr(estimator, "dest", None)]
+    if kind == "cte":
+        arrays.append(_raw_cond(estimator))
+    n_bound = max((_array_rows(values) for values in arrays), default=0)
+    numeric_reason = (
+        f"Native Bayes {measure} requires finite non-negative numeric alpha."
+    )
+    overflow_reason = f"Native Bayes {measure} alpha would overflow in f64."
+    try:
+        return validate_bayes_parameters(
+            estimator.alpha,
+            getattr(estimator, "K", None),
+            measure=measure,
+            n_bound=n_bound,
+            numeric_as_float=True,
+            numeric_reason=numeric_reason,
+            overflow_reason=overflow_reason,
+            count_first=False,
+        )
+    except OverflowError:
+        return None, f"Native Bayes {measure} cannot represent this alpha in f64."
+
+
+def _validate_bayes_transfer(estimator, *, kind: str) -> str | None:
+    reason = _validate_transfer(estimator, kind=kind)
+    if reason is not None:
+        return reason
+    params, reason = _transfer_bayes_parameters(estimator, kind)
+    if params is None:
+        return reason
+    return None
+
+
+def _prepare_transfer(estimator, *, kind: str):
+    """O(1) descriptor preparation; ``NOT_APPLICABLE`` defers to Python."""
+    if not is_supported_base(estimator.base):
+        return NOT_APPLICABLE
+    src_hist, dest_hist, cond_hist, step = _history_parameters(estimator, kind)
+    if any(value > _I64_MAX for value in (src_hist, dest_hist, cond_hist, step)):
+        return NOT_APPLICABLE
+    source = getattr(estimator, "source", None)
+    dest = getattr(estimator, "dest", None)
+    n = _array_rows(source)
+    if _resampling_requested(estimator):
+        return NOT_APPLICABLE
+    max_delay = max(src_hist, dest_hist, cond_hist) * step
+
+    prepared_source = prepare_variable(source)
+    if isinstance(prepared_source, DescriptorRejection):
+        return prepared_source
+    prepared_dest = prepare_variable(dest)
+    if isinstance(prepared_dest, DescriptorRejection):
+        return prepared_dest
+    if prepared_source.rows != n or prepared_dest.rows != n:
+        return DescriptorRejection(
+            "Native discrete transfer entropy requires equally sized arrays."
         )
 
-    source = factorize_discrete(estimator.source, selected_backend)
-    if source is None:
-        return None
-    destination = factorize_discrete(estimator.dest, selected_backend)
-    if destination is None:
-        return None
-    if kind == "te":
-        src_hist, dest_hist, step = params
-        return source, destination, len(source), (src_hist, dest_hist, step)
+    cond = None
+    if kind == "cte":
+        raw_cond = _raw_cond(estimator)
+        if raw_cond is None:
+            return NOT_APPLICABLE
+        prepared_cond = prepare_variable(raw_cond)
+        if isinstance(prepared_cond, DescriptorRejection):
+            return prepared_cond
+        if prepared_cond.rows != n:
+            return DescriptorRejection(
+                "Native discrete conditional transfer entropy requires equally "
+                "sized arrays."
+            )
+        cond = prepared_cond
 
-    src_hist, dest_hist, cond_hist, step = params
-    condition = estimator.cond
-    if condition.ndim > 1:
-        condition = reduce_joint_space(condition)
-    condition = factorize_discrete(condition, selected_backend)
-    if condition is None:
-        return None
+    _warn_step_size(src_hist, dest_hist, cond_hist, step, kind)
+
+    local_length = (n - max_delay + step - 1) // step
+    return _PreparedTransfer(
+        source=prepared_source,
+        dest=prepared_dest,
+        cond=cond,
+        n=n,
+        src_hist_len=src_hist,
+        dest_hist_len=dest_hist,
+        cond_hist_len=cond_hist,
+        step_size=step,
+        local_length=local_length,
+    )
+
+
+def _prepare_bayes_transfer(estimator, *, kind: str):
+    prepared = _prepare_transfer(estimator, kind=kind)
+    if not isinstance(prepared, _PreparedTransfer):
+        return prepared
+    params, _ = _transfer_bayes_parameters(estimator, kind)
+    if params is None:
+        return NOT_APPLICABLE
+    alpha_kind, alpha_value, k_override = params
+    return _PreparedBayesTransfer(
+        source=prepared.source,
+        dest=prepared.dest,
+        cond=prepared.cond,
+        n=prepared.n,
+        src_hist_len=prepared.src_hist_len,
+        dest_hist_len=prepared.dest_hist_len,
+        cond_hist_len=prepared.cond_hist_len,
+        step_size=prepared.step_size,
+        local_length=prepared.local_length,
+        alpha_kind=alpha_kind,
+        alpha_value=alpha_value,
+        k_override=k_override,
+    )
+
+
+def _call_args(prepared: _PreparedTransfer, kind: str) -> tuple:
+    if kind == "te":
+        return (
+            prepared.source_wire,
+            prepared.dest_wire,
+            prepared.src_hist_len,
+            prepared.dest_hist_len,
+            prepared.step_size,
+        )
     return (
-        source,
-        destination,
-        condition,
-        len(source),
-        (src_hist, dest_hist, cond_hist, step),
+        prepared.source_wire,
+        prepared.dest_wire,
+        prepared.cond_wire,
+        prepared.src_hist_len,
+        prepared.dest_hist_len,
+        prepared.cond_hist_len,
+        prepared.step_size,
     )
 
 
-def _extra_arguments(estimator, suffix):
-    if suffix == "bayes":
-        alpha_kind, alpha_value = _bayes_alpha_kind(estimator.alpha)
-        k_override = None if estimator.K is None else int(estimator.K)
-        return (alpha_kind, alpha_value, k_override)
-    return ()
+def _transfer_global_invoker(method: str, kind: str):
+    resolve = method_resolver(method)
+
+    def invoke(native, prepared, estimator):
+        return resolve(native)(*_call_args(prepared, kind))
+
+    return invoke
 
 
-def _log_ansb_warnings(stats, threshold):
-    for index in range(0, len(stats), 2):
-        n, k = stats[index], stats[index + 1]
-        ratio = n / k if k > 0 else float("inf")
-        if ratio > threshold:
-            logger.warning(
-                f"Data is not sufficiently undersampled (N/K = {ratio:.3f} > "
-                f"{threshold}), so calculation may diverge..."
-            )
-        if n - k == 0:
-            logger.warning(_ANSB_NO_COINCIDENCES)
+def _transfer_local_invoker(method: str, kind: str):
+    resolve = method_resolver(method)
 
-
-def _unpack_native_result(suffix, result, estimator):
-    if suffix == "ansb":
-        global_nats, stats = result
-        _log_ansb_warnings(stats, estimator.undersampled)
-        return global_nats
-    if suffix == "chao_wang_jost":
-        global_nats, warnings = result
-        for warn in warnings:
-            if warn:
-                logger.warning(_CWJ_WARNING)
-        return global_nats
-    return result
-
-
-def _run(estimator, selected_backend, kind, suffix, has_local):
-    if not _base_supported(estimator.base):
-        return unsupported(selected_backend, _BASE_UNSUPPORTED)
-    prepared = _prepare(estimator, selected_backend, kind)
-    if prepared is None:
-        return None
-    native = native_for(selected_backend, f"{kind}.discrete.{suffix}")
-    if native is None:
-        return None
-    extra = _extra_arguments(estimator, suffix)
-
-    if kind == "te":
-        source, destination, n, (src_hist, dest_hist, step) = prepared
-        if step > 1 and src_hist == 1 and dest_hist == 1:
-            logger.warning(_TE_STEP_WARNING)
-        method = getattr(native, f"discrete_te_{suffix}")
-        if has_local:
-            local_buffer = empty(n, dtype=float64)
-            global_nats, local_len = method(
-                source.ctypes.data,
-                destination.ctypes.data,
-                local_buffer.ctypes.data,
-                n,
-                src_hist,
-                dest_hist,
-                step,
-                *extra,
-            )
-            return convert_result(global_nats, local_buffer[:local_len], estimator.base)
-        result = method(
-            source.ctypes.data,
-            destination.ctypes.data,
-            n,
-            src_hist,
-            dest_hist,
-            step,
-            *extra,
+    def invoke(native, prepared, estimator, scale):
+        local_scaled = empty(prepared.local_length, dtype=float64)
+        global_scaled = resolve(native)(
+            *_call_args(prepared, kind),
+            int(local_scaled.ctypes.data),
+            scale,
         )
-        global_nats = _unpack_native_result(suffix, result, estimator)
-        return convert_result(global_nats, None, estimator.base)
+        return LocalResult(local_scaled, global_scaled)
 
-    (
-        source,
-        destination,
-        condition,
-        n,
-        (src_hist, dest_hist, cond_hist, step),
-    ) = prepared
-    if step > 1 and src_hist == 1 and dest_hist == 1 and cond_hist == 1:
-        logger.warning(_CTE_STEP_WARNING)
-    method = getattr(native, f"discrete_cte_{suffix}")
-    if has_local:
-        local_buffer = empty(n, dtype=float64)
-        global_nats, local_len = method(
-            source.ctypes.data,
-            destination.ctypes.data,
-            condition.ctypes.data,
-            local_buffer.ctypes.data,
-            n,
-            src_hist,
-            dest_hist,
-            cond_hist,
-            step,
-            *extra,
+    return invoke
+
+
+def _transfer_bayes_global(kind: str):
+    method = "te_discrete_bayes_global" if kind == "te" else "cte_discrete_bayes_global"
+    resolve = method_resolver(method)
+
+    def invoke(native, prepared, estimator):
+        return resolve(native)(
+            *_call_args(prepared, kind),
+            prepared.alpha_kind,
+            prepared.alpha_value,
+            prepared.k_override,
         )
-        return convert_result(global_nats, local_buffer[:local_len], estimator.base)
-    result = method(
-        source.ctypes.data,
-        destination.ctypes.data,
-        condition.ctypes.data,
-        n,
-        src_hist,
-        dest_hist,
-        cond_hist,
-        step,
-        *extra,
+
+    return invoke
+
+
+def _validate_space_statistics(stats, entry_point: str):
+    if not isinstance(stats, (tuple, list)) or len(stats) != _SPACE_COUNT:
+        raise RuntimeError(
+            f"Native {entry_point} entry point must return compact statistics "
+            f"for all {_SPACE_COUNT} transfer-entropy spaces as "
+            "(n, k, f1, f2) tuples."
+        )
+    return tuple(validate_space_stats(entry, entry_point) for entry in stats)
+
+
+def _transfer_ansb_global(kind: str):
+    method = "te_discrete_ansb_global" if kind == "te" else "cte_discrete_ansb_global"
+    resolve = method_resolver(method)
+    entry_point = (
+        "ANSB transfer entropy" if kind == "te" else "ANSB conditional transfer entropy"
     )
-    global_nats = _unpack_native_result(suffix, result, estimator)
-    return convert_result(global_nats, None, estimator.base)
+
+    def invoke(native, prepared, estimator):
+        result = resolve(native)(*_call_args(prepared, kind))
+        global_nats, stats = validate_native_tuple(
+            result, 2, entry_point, ("global_nats", "space_statistics")
+        )
+        space_stats = _validate_space_statistics(stats, entry_point)
+        threshold = estimator.undersampled
+        undefined = False
+        for n, k, _f1, _f2 in space_stats:
+            if warn_ansb_space(n, k, threshold) or n <= k:
+                undefined = True
+        if undefined:
+            return float("nan")
+        return global_nats
+
+    return invoke
 
 
-def _adapter(kind, suffix, has_local):
-    def run(estimator, selected_backend):
-        return _run(estimator, selected_backend, kind, suffix, has_local)
+def _transfer_chao_wang_jost_global(kind: str):
+    method = (
+        "te_discrete_chao_wang_jost_global"
+        if kind == "te"
+        else "cte_discrete_chao_wang_jost_global"
+    )
+    resolve = method_resolver(method)
+    entry_point = (
+        "Chao-Wang-Jost transfer entropy"
+        if kind == "te"
+        else "Chao-Wang-Jost conditional transfer entropy"
+    )
 
-    return run
+    def invoke(native, prepared, estimator):
+        result = resolve(native)(*_call_args(prepared, kind))
+        global_nats, stats = validate_native_tuple(
+            result, 2, entry_point, ("global_nats", "space_statistics")
+        )
+        space_stats = _validate_space_statistics(stats, entry_point)
+        for _n, _k, f1, f2 in space_stats:
+            warn_cwj_group(f1, f2)
+        return global_nats
+
+    return invoke
+
+
+def _transfer_names(approach: str, kind: str):
+    family = "te.discrete" if kind == "te" else "cte.discrete"
+    return native_names(family, approach)
+
+
+def _register_transfer_operation(approach: str, estimator_type, kind: str):
+    names = _transfer_names(approach, kind)
+    with_local = approach in _LOCAL_APPROACHES
+    if approach == "bayes":
+        prepare = partial(_prepare_bayes_transfer, kind=kind)
+        validate = partial(_validate_bayes_transfer, kind=kind)
+        invoke_global = _transfer_bayes_global(kind)
+    else:
+        prepare = partial(_prepare_transfer, kind=kind)
+        validate = partial(_validate_transfer, kind=kind)
+        if approach == "ansb":
+            invoke_global = _transfer_ansb_global(kind)
+        elif approach == "chao_wang_jost":
+            invoke_global = _transfer_chao_wang_jost_global(kind)
+        else:
+            invoke_global = _transfer_global_invoker(names.method("global"), kind)
+    invoke_local = (
+        _transfer_local_invoker(names.method("local"), kind) if with_local else None
+    )
+    register_operation(
+        NativeOperation(
+            estimator_type=estimator_type,
+            capability=names.root,
+            prepare=prepare,
+            invoke_global=invoke_global,
+            invoke_local=invoke_local,
+            global_capability=names.global_capability,
+            local_capability=names.local_capability if with_local else None,
+            validate=validate,
+            scaled_locals=with_local,
+        )
+    )
 
 
 def register():
@@ -336,31 +495,31 @@ def register():
         ZhangTEEstimator,
     )
 
-    te_operations = {
-        DiscreteTEEstimator: ("mle", True),
-        MillerMadowTEEstimator: ("miller_madow", True),
-        ShrinkTEEstimator: ("shrink", True),
-        GrassbergerTEEstimator: ("grassberger", True),
-        ZhangTEEstimator: ("zhang", True),
-        ChaoShenTEEstimator: ("chao_shen", False),
-        BonachelaTEEstimator: ("bonachela", False),
-        ChaoWangJostTEEstimator: ("chao_wang_jost", False),
-        AnsbTEEstimator: ("ansb", False),
-        BayesTEEstimator: ("bayes", False),
+    te_classes = {
+        "mle": DiscreteTEEstimator,
+        "miller_madow": MillerMadowTEEstimator,
+        "shrink": ShrinkTEEstimator,
+        "grassberger": GrassbergerTEEstimator,
+        "zhang": ZhangTEEstimator,
+        "chao_shen": ChaoShenTEEstimator,
+        "bonachela": BonachelaTEEstimator,
+        "chao_wang_jost": ChaoWangJostTEEstimator,
+        "ansb": AnsbTEEstimator,
+        "bayes": BayesTEEstimator,
     }
-    cte_operations = {
-        DiscreteCTEEstimator: ("mle", True),
-        MillerMadowCTEEstimator: ("miller_madow", True),
-        ShrinkCTEEstimator: ("shrink", True),
-        GrassbergerCTEEstimator: ("grassberger", True),
-        ZhangCTEEstimator: ("zhang", True),
-        ChaoShenCTEEstimator: ("chao_shen", False),
-        BonachelaCTEEstimator: ("bonachela", False),
-        ChaoWangJostCTEEstimator: ("chao_wang_jost", False),
-        AnsbCTEEstimator: ("ansb", False),
-        BayesCTEEstimator: ("bayes", False),
+    cte_classes = {
+        "mle": DiscreteCTEEstimator,
+        "miller_madow": MillerMadowCTEEstimator,
+        "shrink": ShrinkCTEEstimator,
+        "grassberger": GrassbergerCTEEstimator,
+        "zhang": ZhangCTEEstimator,
+        "chao_shen": ChaoShenCTEEstimator,
+        "bonachela": BonachelaCTEEstimator,
+        "chao_wang_jost": ChaoWangJostCTEEstimator,
+        "ansb": AnsbCTEEstimator,
+        "bayes": BayesCTEEstimator,
     }
-    for estimator_type, (suffix, has_local) in te_operations.items():
-        register_adapter(estimator_type, _adapter("te", suffix, has_local))
-    for estimator_type, (suffix, has_local) in cte_operations.items():
-        register_adapter(estimator_type, _adapter("cte", suffix, has_local))
+    for approach, estimator_type in te_classes.items():
+        _register_transfer_operation(approach, estimator_type, "te")
+    for approach, estimator_type in cte_classes.items():
+        _register_transfer_operation(approach, estimator_type, "cte")

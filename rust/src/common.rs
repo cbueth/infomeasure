@@ -1,12 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Carlson Büth <code@cbueth.de>
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use std::slice;
-
 use infomeasure::estimators::approaches::discrete::DiscreteCounts;
 use infomeasure::estimators::approaches::discrete::bayes::AlphaParam;
 use infomeasure::estimators::traits::LocalValues;
-use ndarray::Array1;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
@@ -189,15 +186,6 @@ where
     })
 }
 
-pub(crate) fn require_buffer(ptr: usize, what: &str) -> PyResult<()> {
-    if ptr == 0 {
-        return Err(PyValueError::new_err(format!(
-            "The {what} buffer pointer must not be null."
-        )));
-    }
-    Ok(())
-}
-
 fn output_error(error: OutputError) -> PyErr {
     match error {
         OutputError::NullPointer
@@ -230,18 +218,4 @@ pub(crate) fn mean_local_values<E: LocalValues>(estimator: &E) -> PyResult<f64> 
         .as_slice()
         .ok_or_else(|| PyRuntimeError::new_err("The core returned non-contiguous local values."))?;
     Ok(mean_or_nan(local_slice))
-}
-
-// --- Flat pointer/length helpers for the remaining TE/CTE binding entries ---
-
-pub(crate) fn read_data(data_ptr: usize, n: usize) -> PyResult<Array1<i32>> {
-    if n == 0 {
-        return Err(PyValueError::new_err("The data array must not be empty."));
-    }
-    require_buffer(data_ptr, "data")?;
-
-    // The Python adapter keeps the array alive and non-resizable for the
-    // duration of this call.
-    let input = unsafe { slice::from_raw_parts(data_ptr as *const i32, n) };
-    Ok(Array1::from_iter(input.iter().copied()))
 }

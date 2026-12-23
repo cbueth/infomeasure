@@ -3,47 +3,71 @@
 
 //! Native discrete transfer and conditional transfer entropy operations.
 //!
-//! The core owns the time-delay embedding, history construction and step
-//! slicing. The Python adapter only factorises the prepared public inputs and
-//! converts the natural-log result into the requested base.
-
-use std::collections::HashMap;
+//! Every entry receives typed variable-group descriptors. The shared
+//! binding-side normalization layer maps source, destination and condition
+//! variables independently to code columns (borrowing contiguous `int32`
+//! buffers and compacting/encoding everything else in Rust), so Python
+//! preparation stays O(1).
+//!
+//! The core owns history/step embedding and the entropy-summation
+//! calculation. Python keeps `prop_time`/offset view slicing, validation,
+//! warnings, caching and statistical/resampling ownership. ANSB/CWJ metadata
+//! is returned as compact `(n, k, f1, f2)` statistics for the four legacy
+//! entropy spaces so Python can emit warnings without Rust warning logic.
 
 use infomeasure::estimators::approaches::discrete::ansb::AnsbEntropy;
 use infomeasure::estimators::approaches::discrete::bayes::{AlphaParam, BayesEntropy};
 use infomeasure::estimators::approaches::discrete::{
     DiscreteConditionalTransferEntropy, DiscreteTransferEntropy,
 };
-use infomeasure::estimators::traits::{GlobalValue, LocalValues};
+use infomeasure::estimators::traits::GlobalValue;
 use infomeasure::estimators::transfer_entropy::TransferEntropy;
 use infomeasure::estimators::utils::te_slicing::{cte_slices, te_slices};
-use ndarray::ArrayView1;
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use ndarray::{Array1, ArrayView1};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-use crate::common::{read_data, require_buffer};
+use crate::common::{
+    buffer_error, mean_local_values, parse_alpha, parse_variable_group, write_scaled_locals,
+};
+use crate::descriptor::RawGroup;
+use crate::raw_buffer::{EncodeOptions, NormalizedCodes, normalize_groups_independent};
+use crate::stats::{SpaceStats, space_stats_views};
+
+type SpaceStatsTuple = (usize, usize, usize, usize);
+type GlobalWithSpaceStats = (f64, Vec<SpaceStatsTuple>);
 
 pub(crate) const CAPABILITIES: &[&str] = &[
-    "te.discrete.mle",
-    "te.discrete.miller_madow",
-    "te.discrete.shrink",
-    "te.discrete.grassberger",
-    "te.discrete.zhang",
-    "te.discrete.chao_shen",
-    "te.discrete.bonachela",
-    "te.discrete.chao_wang_jost",
-    "te.discrete.ansb",
-    "te.discrete.bayes",
-    "cte.discrete.mle",
-    "cte.discrete.miller_madow",
-    "cte.discrete.shrink",
-    "cte.discrete.grassberger",
-    "cte.discrete.zhang",
-    "cte.discrete.chao_shen",
-    "cte.discrete.bonachela",
-    "cte.discrete.chao_wang_jost",
-    "cte.discrete.ansb",
-    "cte.discrete.bayes",
+    "te.discrete.mle.global",
+    "te.discrete.mle.local",
+    "te.discrete.miller_madow.global",
+    "te.discrete.miller_madow.local",
+    "te.discrete.shrink.global",
+    "te.discrete.shrink.local",
+    "te.discrete.grassberger.global",
+    "te.discrete.grassberger.local",
+    "te.discrete.zhang.global",
+    "te.discrete.zhang.local",
+    "te.discrete.chao_shen.global",
+    "te.discrete.bonachela.global",
+    "te.discrete.chao_wang_jost.global",
+    "te.discrete.ansb.global",
+    "te.discrete.bayes.global",
+    "cte.discrete.mle.global",
+    "cte.discrete.mle.local",
+    "cte.discrete.miller_madow.global",
+    "cte.discrete.miller_madow.local",
+    "cte.discrete.shrink.global",
+    "cte.discrete.shrink.local",
+    "cte.discrete.grassberger.global",
+    "cte.discrete.grassberger.local",
+    "cte.discrete.zhang.global",
+    "cte.discrete.zhang.local",
+    "cte.discrete.chao_shen.global",
+    "cte.discrete.bonachela.global",
+    "cte.discrete.chao_wang_jost.global",
+    "cte.discrete.ansb.global",
+    "cte.discrete.bayes.global",
 ];
 
 const TE_POSITIVE_MESSAGE: &str =
@@ -102,81 +126,95 @@ fn validate_cte_window(
     Ok((src_hist, dest_hist, cond_hist, step))
 }
 
-/// Write however many local values the core produced into the caller's buffer.
-///
-/// The Python caller reserves room for at most one value per input observation;
-/// the core decides the actual embedding length.
-fn write_local_prefix<E: LocalValues>(
-    estimator: &E,
-    local_ptr: usize,
-    capacity: usize,
-) -> PyResult<(usize, f64)> {
-    require_buffer(local_ptr, "local")?;
-    let output = unsafe { std::slice::from_raw_parts_mut(local_ptr as *mut f64, capacity) };
-    let local_values = estimator.local_values();
-    let local_slice = local_values
-        .as_slice()
-        .ok_or_else(|| PyRuntimeError::new_err("The core returned non-contiguous local values."))?;
-    if local_slice.len() > capacity {
-        return Err(PyRuntimeError::new_err(
-            "The core returned more local values than the output buffer can hold.",
+fn te_local_len(n: usize, src_hist: usize, dest_hist: usize, step: usize) -> usize {
+    let max_delay = src_hist.max(dest_hist) * step;
+    (n - max_delay).div_ceil(step)
+}
+
+fn cte_local_len(
+    n: usize,
+    src_hist: usize,
+    dest_hist: usize,
+    cond_hist: usize,
+    step: usize,
+) -> usize {
+    let max_delay = src_hist.max(dest_hist).max(cond_hist) * step;
+    (n - max_delay).div_ceil(step)
+}
+
+fn normalize_inputs(groups: &[RawGroup]) -> PyResult<(Vec<NormalizedCodes<'static>>, usize)> {
+    let rows = groups[0].rows;
+    if groups.iter().any(|group| group.rows != rows) {
+        return Err(PyValueError::new_err(
+            "All data arrays must have the same number of rows.",
         ));
     }
-    output[..local_slice.len()].copy_from_slice(local_slice);
-    let mean = if local_slice.is_empty() {
-        f64::NAN
-    } else {
-        local_slice.iter().sum::<f64>() / local_slice.len() as f64
-    };
-    Ok((local_slice.len(), mean))
+    let normalized = unsafe { normalize_groups_independent(groups, EncodeOptions::default()) }
+        .map_err(buffer_error)?;
+    Ok((normalized, rows))
 }
 
-fn alpha_param(alpha_kind: &str, alpha_value: f64) -> PyResult<AlphaParam> {
-    match alpha_kind {
-        "value" => Ok(AlphaParam::Value(alpha_value)),
-        "jeffrey" => Ok(AlphaParam::Jeffrey),
-        "laplace" => Ok(AlphaParam::Laplace),
-        "sch-grass" => Ok(AlphaParam::SchGrass),
-        "min-max" => Ok(AlphaParam::MinMax),
-        _ => Err(PyValueError::new_err(format!(
-            "Unknown Bayes alpha kind {alpha_kind:?}."
-        ))),
-    }
+fn prepare_te_normalized(
+    source: &Bound<'_, PyAny>,
+    destination: &Bound<'_, PyAny>,
+) -> PyResult<(Vec<NormalizedCodes<'static>>, usize)> {
+    let groups = [
+        parse_variable_group(source)?,
+        parse_variable_group(destination)?,
+    ];
+    normalize_inputs(&groups)
 }
 
-/// Observation counts of one Python entropy space, used purely to reproduce
-/// Python's per-space ANSB/CWJ logger warnings without re-slicing in Python.
-struct SpaceStats {
-    n: usize,
-    k: usize,
-    has_singleton_or_doubleton: bool,
+fn prepare_cte_normalized(
+    source: &Bound<'_, PyAny>,
+    destination: &Bound<'_, PyAny>,
+    condition: &Bound<'_, PyAny>,
+) -> PyResult<(Vec<NormalizedCodes<'static>>, usize)> {
+    let groups = [
+        parse_variable_group(source)?,
+        parse_variable_group(destination)?,
+        parse_variable_group(condition)?,
+    ];
+    normalize_inputs(&groups)
 }
 
-fn space_stats(columns: &[ArrayView1<'_, i32>]) -> SpaceStats {
-    let n = columns.first().map_or(0, |column| column.len());
-    if n == 0 {
-        return SpaceStats {
-            n: 0,
-            k: 0,
-            has_singleton_or_doubleton: false,
-        };
-    }
-    let mut counts: HashMap<Vec<i32>, usize> = HashMap::new();
-    for row in 0..n {
-        let key: Vec<i32> = columns.iter().map(|column| column[row]).collect();
-        *counts.entry(key).or_insert(0) += 1;
-    }
-    let has_singleton_or_doubleton = counts.values().any(|&count| count == 1 || count == 2);
-    SpaceStats {
-        n,
-        k: counts.len(),
-        has_singleton_or_doubleton,
-    }
+fn into_owned_codes(normalized: Vec<NormalizedCodes<'static>>) -> Vec<Array1<i32>> {
+    normalized
+        .into_iter()
+        .map(|item| Array1::from(item.codes.into_owned()))
+        .collect()
 }
 
+fn prepare_te_owned(
+    source: &Bound<'_, PyAny>,
+    destination: &Bound<'_, PyAny>,
+) -> PyResult<(Vec<Array1<i32>>, usize)> {
+    let (normalized, rows) = prepare_te_normalized(source, destination)?;
+    Ok((into_owned_codes(normalized), rows))
+}
+
+fn prepare_cte_owned(
+    source: &Bound<'_, PyAny>,
+    destination: &Bound<'_, PyAny>,
+    condition: &Bound<'_, PyAny>,
+) -> PyResult<(Vec<Array1<i32>>, usize)> {
+    let (normalized, rows) = prepare_cte_normalized(source, destination, condition)?;
+    Ok((into_owned_codes(normalized), rows))
+}
+
+fn stats_tuples(stats: &[SpaceStats]) -> Vec<SpaceStatsTuple> {
+    stats.iter().map(|space| space.tuple()).collect()
+}
+
+/// Compact statistics for the four legacy TE entropy spaces, in Python's
+/// legacy warning order:
+/// 1. `(dest history, dest future)`
+/// 2. `(src history, dest history)`
+/// 3. `(src history, dest history, dest future)`
+/// 4. `dest history`
 fn te_space_stats(
-    source: &ndarray::Array1<i32>,
-    destination: &ndarray::Array1<i32>,
+    source: &Array1<i32>,
+    destination: &Array1<i32>,
     src_hist: usize,
     dest_hist: usize,
     step: usize,
@@ -196,17 +234,23 @@ fn te_space_stats(
     joint.push(future_column);
 
     vec![
-        space_stats(&marginal_2),
-        space_stats(&marginal_1),
-        space_stats(&joint),
-        space_stats(&dest_columns),
+        space_stats_views(&marginal_2),
+        space_stats_views(&marginal_1),
+        space_stats_views(&joint),
+        space_stats_views(&dest_columns),
     ]
 }
 
+/// Compact statistics for the four legacy CTE entropy spaces, in Python's
+/// legacy warning order:
+/// 1. `(dest history, dest future, condition history)`
+/// 2. `(src history, dest history, condition history)`
+/// 3. `(src history, dest history, dest future, condition history)`
+/// 4. `(dest history, condition history)`
 fn cte_space_stats(
-    source: &ndarray::Array1<i32>,
-    destination: &ndarray::Array1<i32>,
-    condition: &ndarray::Array1<i32>,
+    source: &Array1<i32>,
+    destination: &Array1<i32>,
+    condition: &Array1<i32>,
     src_hist: usize,
     dest_hist: usize,
     cond_hist: usize,
@@ -240,231 +284,507 @@ fn cte_space_stats(
     dest_past_cond.extend(cond_columns.iter().copied());
 
     vec![
-        space_stats(&marginal_2),
-        space_stats(&marginal_1),
-        space_stats(&joint),
-        space_stats(&dest_past_cond),
+        space_stats_views(&marginal_2),
+        space_stats_views(&marginal_1),
+        space_stats_views(&joint),
+        space_stats_views(&dest_past_cond),
     ]
 }
 
-fn flat_ansb_stats(stats: &[SpaceStats]) -> Vec<usize> {
-    stats.iter().flat_map(|space| [space.n, space.k]).collect()
-}
-
-macro_rules! te_local {
-    ($name:ident, $builder:path, $from_local:expr) => {
-        #[pyfunction]
-        #[allow(clippy::too_many_arguments)]
-        fn $name(
-            source_ptr: usize,
-            dest_ptr: usize,
-            local_ptr: usize,
-            n: usize,
-            src_hist_len: i64,
-            dest_hist_len: i64,
-            step_size: i64,
-        ) -> PyResult<(f64, usize)> {
-            let (src_hist, dest_hist, step) =
-                validate_te_window(n, src_hist_len, dest_hist_len, step_size)?;
-            let source = read_data(source_ptr, n)?;
-            let destination = read_data(dest_ptr, n)?;
-            let estimator = $builder(&source, &destination, src_hist, dest_hist, step);
-            let (local_len, local_mean) = write_local_prefix(&estimator, local_ptr, n)?;
-            let global = if $from_local {
-                local_mean
-            } else {
-                estimator.global_value()
-            };
-            Ok((global, local_len))
-        }
-    };
-}
-
-macro_rules! te_global {
-    ($name:ident, $builder:path) => {
-        #[pyfunction]
-        fn $name(
-            source_ptr: usize,
-            dest_ptr: usize,
-            n: usize,
-            src_hist_len: i64,
-            dest_hist_len: i64,
-            step_size: i64,
-        ) -> PyResult<f64> {
-            let (src_hist, dest_hist, step) =
-                validate_te_window(n, src_hist_len, dest_hist_len, step_size)?;
-            let source = read_data(source_ptr, n)?;
-            let destination = read_data(dest_ptr, n)?;
-            let estimator = $builder(&source, &destination, src_hist, dest_hist, step);
-            Ok(estimator.global_value())
-        }
-    };
-}
-
-macro_rules! cte_local {
-    ($name:ident, $builder:path, $from_local:expr) => {
-        #[pyfunction]
-        #[allow(clippy::too_many_arguments)]
-        fn $name(
-            source_ptr: usize,
-            dest_ptr: usize,
-            cond_ptr: usize,
-            local_ptr: usize,
-            n: usize,
-            src_hist_len: i64,
-            dest_hist_len: i64,
-            cond_hist_len: i64,
-            step_size: i64,
-        ) -> PyResult<(f64, usize)> {
-            let (src_hist, dest_hist, cond_hist, step) =
-                validate_cte_window(n, src_hist_len, dest_hist_len, cond_hist_len, step_size)?;
-            let source = read_data(source_ptr, n)?;
-            let destination = read_data(dest_ptr, n)?;
-            let condition = read_data(cond_ptr, n)?;
-            let estimator = $builder(
-                &source,
-                &destination,
-                &condition,
-                src_hist,
-                dest_hist,
-                cond_hist,
-                step,
-            );
-            let (local_len, local_mean) = write_local_prefix(&estimator, local_ptr, n)?;
-            let global = if $from_local {
-                local_mean
-            } else {
-                estimator.global_value()
-            };
-            Ok((global, local_len))
-        }
-    };
-}
-
-macro_rules! cte_global {
-    ($name:ident, $builder:path) => {
-        #[pyfunction]
-        #[allow(clippy::too_many_arguments)]
-        fn $name(
-            source_ptr: usize,
-            dest_ptr: usize,
-            cond_ptr: usize,
-            n: usize,
-            src_hist_len: i64,
-            dest_hist_len: i64,
-            cond_hist_len: i64,
-            step_size: i64,
-        ) -> PyResult<f64> {
-            let (src_hist, dest_hist, cond_hist, step) =
-                validate_cte_window(n, src_hist_len, dest_hist_len, cond_hist_len, step_size)?;
-            let source = read_data(source_ptr, n)?;
-            let destination = read_data(dest_ptr, n)?;
-            let condition = read_data(cond_ptr, n)?;
-            let estimator = $builder(
-                &source,
-                &destination,
-                &condition,
-                src_hist,
-                dest_hist,
-                cond_hist,
-                step,
-            );
-            Ok(estimator.global_value())
-        }
-    };
-}
-
-te_local!(discrete_te_mle, TransferEntropy::new_discrete_mle, false);
-te_local!(
-    discrete_te_miller_madow,
-    TransferEntropy::new_discrete_miller_madow,
-    false
-);
-te_local!(
-    discrete_te_shrink,
-    TransferEntropy::new_discrete_shrink,
-    true
-);
-te_local!(
-    discrete_te_grassberger,
-    TransferEntropy::new_discrete_grassberger,
-    true
-);
-te_local!(discrete_te_zhang, TransferEntropy::new_discrete_zhang, true);
-
-te_global!(
-    discrete_te_chao_shen,
-    TransferEntropy::new_discrete_chao_shen
-);
-te_global!(
-    discrete_te_bonachela,
-    TransferEntropy::new_discrete_bonachela
-);
+// --- Maximum-likelihood TE/CTE (borrowed dense builders) --------------------
 
 #[pyfunction]
-fn discrete_te_chao_wang_jost(
-    source_ptr: usize,
-    dest_ptr: usize,
-    n: usize,
+fn te_discrete_mle_global(
+    source: &Bound<'_, PyAny>,
+    destination: &Bound<'_, PyAny>,
     src_hist_len: i64,
     dest_hist_len: i64,
     step_size: i64,
-) -> PyResult<(f64, Vec<bool>)> {
+) -> PyResult<f64> {
+    let (normalized, rows) = prepare_te_normalized(source, destination)?;
     let (src_hist, dest_hist, step) =
-        validate_te_window(n, src_hist_len, dest_hist_len, step_size)?;
-    let source = read_data(source_ptr, n)?;
-    let destination = read_data(dest_ptr, n)?;
-    let warnings: Vec<bool> = te_space_stats(&source, &destination, src_hist, dest_hist, step)
-        .iter()
-        .map(|space| !space.has_singleton_or_doubleton)
-        .collect();
-    let estimator = TransferEntropy::new_discrete_chao_wang_jost(
-        &source,
-        &destination,
+        validate_te_window(rows, src_hist_len, dest_hist_len, step_size)?;
+    let source_slice = normalized[0].as_slice();
+    let destination_slice = normalized[1].as_slice();
+    Ok(
+        TransferEntropy::te_discrete_mle(
+            source_slice,
+            destination_slice,
+            src_hist,
+            dest_hist,
+            step,
+        )
+        .global_only()
+        .global_value(),
+    )
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn te_discrete_mle_local(
+    source: &Bound<'_, PyAny>,
+    destination: &Bound<'_, PyAny>,
+    src_hist_len: i64,
+    dest_hist_len: i64,
+    step_size: i64,
+    local_ptr: usize,
+    scale: f64,
+) -> PyResult<f64> {
+    let (normalized, rows) = prepare_te_normalized(source, destination)?;
+    let (src_hist, dest_hist, step) =
+        validate_te_window(rows, src_hist_len, dest_hist_len, step_size)?;
+    let source_slice = normalized[0].as_slice();
+    let destination_slice = normalized[1].as_slice();
+    let estimator = TransferEntropy::te_discrete_mle(
+        source_slice,
+        destination_slice,
         src_hist,
         dest_hist,
         step,
-    );
-    Ok((estimator.global_value(), warnings))
+    )
+    .build();
+    let capacity = te_local_len(rows, src_hist, dest_hist, step);
+    let (_, global) = write_scaled_locals(&estimator, local_ptr, capacity, scale, Some(capacity))?;
+    Ok(global)
 }
 
 #[pyfunction]
-fn discrete_te_ansb(
-    source_ptr: usize,
-    dest_ptr: usize,
-    n: usize,
+#[allow(clippy::too_many_arguments)]
+fn cte_discrete_mle_global(
+    source: &Bound<'_, PyAny>,
+    destination: &Bound<'_, PyAny>,
+    condition: &Bound<'_, PyAny>,
+    src_hist_len: i64,
+    dest_hist_len: i64,
+    cond_hist_len: i64,
+    step_size: i64,
+) -> PyResult<f64> {
+    let (normalized, rows) = prepare_cte_normalized(source, destination, condition)?;
+    let (src_hist, dest_hist, cond_hist, step) =
+        validate_cte_window(rows, src_hist_len, dest_hist_len, cond_hist_len, step_size)?;
+    let source_slice = normalized[0].as_slice();
+    let destination_slice = normalized[1].as_slice();
+    let condition_slice = normalized[2].as_slice();
+    Ok(TransferEntropy::cte_discrete_mle(
+        source_slice,
+        destination_slice,
+        condition_slice,
+        src_hist,
+        dest_hist,
+        cond_hist,
+        step,
+    )
+    .global_only()
+    .global_value())
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn cte_discrete_mle_local(
+    source: &Bound<'_, PyAny>,
+    destination: &Bound<'_, PyAny>,
+    condition: &Bound<'_, PyAny>,
+    src_hist_len: i64,
+    dest_hist_len: i64,
+    cond_hist_len: i64,
+    step_size: i64,
+    local_ptr: usize,
+    scale: f64,
+) -> PyResult<f64> {
+    let (normalized, rows) = prepare_cte_normalized(source, destination, condition)?;
+    let (src_hist, dest_hist, cond_hist, step) =
+        validate_cte_window(rows, src_hist_len, dest_hist_len, cond_hist_len, step_size)?;
+    let source_slice = normalized[0].as_slice();
+    let destination_slice = normalized[1].as_slice();
+    let condition_slice = normalized[2].as_slice();
+    let estimator = TransferEntropy::cte_discrete_mle(
+        source_slice,
+        destination_slice,
+        condition_slice,
+        src_hist,
+        dest_hist,
+        cond_hist,
+        step,
+    )
+    .build();
+    let capacity = cte_local_len(rows, src_hist, dest_hist, cond_hist, step);
+    let (_, global) = write_scaled_locals(&estimator, local_ptr, capacity, scale, Some(capacity))?;
+    Ok(global)
+}
+
+// --- Non-MLE TE/CTE constructors -------------------------------------------
+
+macro_rules! te_non_mle_local {
+    ($global:ident, $local:ident, $builder:ident) => {
+        #[pyfunction]
+        fn $global(
+            source: &Bound<'_, PyAny>,
+            destination: &Bound<'_, PyAny>,
+            src_hist_len: i64,
+            dest_hist_len: i64,
+            step_size: i64,
+        ) -> PyResult<f64> {
+            let (owned, rows) = prepare_te_owned(source, destination)?;
+            let (src_hist, dest_hist, step) =
+                validate_te_window(rows, src_hist_len, dest_hist_len, step_size)?;
+            Ok(
+                TransferEntropy::$builder(&owned[0], &owned[1], src_hist, dest_hist, step)
+                    .global_value(),
+            )
+        }
+
+        #[pyfunction]
+        #[allow(clippy::too_many_arguments)]
+        fn $local(
+            source: &Bound<'_, PyAny>,
+            destination: &Bound<'_, PyAny>,
+            src_hist_len: i64,
+            dest_hist_len: i64,
+            step_size: i64,
+            local_ptr: usize,
+            scale: f64,
+        ) -> PyResult<f64> {
+            let (owned, rows) = prepare_te_owned(source, destination)?;
+            let (src_hist, dest_hist, step) =
+                validate_te_window(rows, src_hist_len, dest_hist_len, step_size)?;
+            let estimator =
+                TransferEntropy::$builder(&owned[0], &owned[1], src_hist, dest_hist, step);
+            let capacity = te_local_len(rows, src_hist, dest_hist, step);
+            let (_, global) =
+                write_scaled_locals(&estimator, local_ptr, capacity, scale, Some(capacity))?;
+            Ok(global)
+        }
+    };
+}
+
+macro_rules! te_non_mle_global {
+    ($global:ident, $builder:ident) => {
+        #[pyfunction]
+        fn $global(
+            source: &Bound<'_, PyAny>,
+            destination: &Bound<'_, PyAny>,
+            src_hist_len: i64,
+            dest_hist_len: i64,
+            step_size: i64,
+        ) -> PyResult<f64> {
+            let (owned, rows) = prepare_te_owned(source, destination)?;
+            let (src_hist, dest_hist, step) =
+                validate_te_window(rows, src_hist_len, dest_hist_len, step_size)?;
+            Ok(
+                TransferEntropy::$builder(&owned[0], &owned[1], src_hist, dest_hist, step)
+                    .global_value(),
+            )
+        }
+    };
+}
+
+macro_rules! cte_non_mle_local {
+    ($global:ident, $local:ident, $builder:ident) => {
+        #[pyfunction]
+        #[allow(clippy::too_many_arguments)]
+        fn $global(
+            source: &Bound<'_, PyAny>,
+            destination: &Bound<'_, PyAny>,
+            condition: &Bound<'_, PyAny>,
+            src_hist_len: i64,
+            dest_hist_len: i64,
+            cond_hist_len: i64,
+            step_size: i64,
+        ) -> PyResult<f64> {
+            let (owned, rows) = prepare_cte_owned(source, destination, condition)?;
+            let (src_hist, dest_hist, cond_hist, step) =
+                validate_cte_window(rows, src_hist_len, dest_hist_len, cond_hist_len, step_size)?;
+            Ok(TransferEntropy::$builder(
+                &owned[0], &owned[1], &owned[2], src_hist, dest_hist, cond_hist, step,
+            )
+            .global_value())
+        }
+
+        #[pyfunction]
+        #[allow(clippy::too_many_arguments)]
+        fn $local(
+            source: &Bound<'_, PyAny>,
+            destination: &Bound<'_, PyAny>,
+            condition: &Bound<'_, PyAny>,
+            src_hist_len: i64,
+            dest_hist_len: i64,
+            cond_hist_len: i64,
+            step_size: i64,
+            local_ptr: usize,
+            scale: f64,
+        ) -> PyResult<f64> {
+            let (owned, rows) = prepare_cte_owned(source, destination, condition)?;
+            let (src_hist, dest_hist, cond_hist, step) =
+                validate_cte_window(rows, src_hist_len, dest_hist_len, cond_hist_len, step_size)?;
+            let estimator = TransferEntropy::$builder(
+                &owned[0], &owned[1], &owned[2], src_hist, dest_hist, cond_hist, step,
+            );
+            let capacity = cte_local_len(rows, src_hist, dest_hist, cond_hist, step);
+            let (_, global) =
+                write_scaled_locals(&estimator, local_ptr, capacity, scale, Some(capacity))?;
+            Ok(global)
+        }
+    };
+}
+
+macro_rules! cte_non_mle_global {
+    ($global:ident, $builder:ident) => {
+        #[pyfunction]
+        #[allow(clippy::too_many_arguments)]
+        fn $global(
+            source: &Bound<'_, PyAny>,
+            destination: &Bound<'_, PyAny>,
+            condition: &Bound<'_, PyAny>,
+            src_hist_len: i64,
+            dest_hist_len: i64,
+            cond_hist_len: i64,
+            step_size: i64,
+        ) -> PyResult<f64> {
+            let (owned, rows) = prepare_cte_owned(source, destination, condition)?;
+            let (src_hist, dest_hist, cond_hist, step) =
+                validate_cte_window(rows, src_hist_len, dest_hist_len, cond_hist_len, step_size)?;
+            Ok(TransferEntropy::$builder(
+                &owned[0], &owned[1], &owned[2], src_hist, dest_hist, cond_hist, step,
+            )
+            .global_value())
+        }
+    };
+}
+
+te_non_mle_local!(
+    te_discrete_miller_madow_global,
+    te_discrete_miller_madow_local,
+    new_discrete_miller_madow
+);
+te_non_mle_local!(
+    te_discrete_grassberger_global,
+    te_discrete_grassberger_local,
+    new_discrete_grassberger
+);
+te_non_mle_local!(
+    te_discrete_zhang_global,
+    te_discrete_zhang_local,
+    new_discrete_zhang
+);
+te_non_mle_global!(te_discrete_chao_shen_global, new_discrete_chao_shen);
+te_non_mle_global!(te_discrete_bonachela_global, new_discrete_bonachela);
+
+cte_non_mle_local!(
+    cte_discrete_miller_madow_global,
+    cte_discrete_miller_madow_local,
+    new_cte_discrete_miller_madow
+);
+cte_non_mle_local!(
+    cte_discrete_grassberger_global,
+    cte_discrete_grassberger_local,
+    new_cte_discrete_grassberger
+);
+cte_non_mle_local!(
+    cte_discrete_zhang_global,
+    cte_discrete_zhang_local,
+    new_cte_discrete_zhang
+);
+cte_non_mle_global!(cte_discrete_chao_shen_global, new_cte_discrete_chao_shen);
+cte_non_mle_global!(cte_discrete_bonachela_global, new_cte_discrete_bonachela);
+
+// --- Shrink global parity (mean of core local entropy combination) ----------
+
+#[pyfunction]
+fn te_discrete_shrink_global(
+    source: &Bound<'_, PyAny>,
+    destination: &Bound<'_, PyAny>,
     src_hist_len: i64,
     dest_hist_len: i64,
     step_size: i64,
-) -> PyResult<(f64, Vec<usize>)> {
+) -> PyResult<f64> {
+    let (owned, rows) = prepare_te_owned(source, destination)?;
     let (src_hist, dest_hist, step) =
-        validate_te_window(n, src_hist_len, dest_hist_len, step_size)?;
-    let source = read_data(source_ptr, n)?;
-    let destination = read_data(dest_ptr, n)?;
-    let stats = te_space_stats(&source, &destination, src_hist, dest_hist, step);
-    let spans = flat_ansb_stats(&stats);
+        validate_te_window(rows, src_hist_len, dest_hist_len, step_size)?;
+    let estimator =
+        TransferEntropy::new_discrete_shrink(&owned[0], &owned[1], src_hist, dest_hist, step);
+    mean_local_values(&estimator)
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn te_discrete_shrink_local(
+    source: &Bound<'_, PyAny>,
+    destination: &Bound<'_, PyAny>,
+    src_hist_len: i64,
+    dest_hist_len: i64,
+    step_size: i64,
+    local_ptr: usize,
+    scale: f64,
+) -> PyResult<f64> {
+    let (owned, rows) = prepare_te_owned(source, destination)?;
+    let (src_hist, dest_hist, step) =
+        validate_te_window(rows, src_hist_len, dest_hist_len, step_size)?;
+    let estimator =
+        TransferEntropy::new_discrete_shrink(&owned[0], &owned[1], src_hist, dest_hist, step);
+    let capacity = te_local_len(rows, src_hist, dest_hist, step);
+    let (_, global) = write_scaled_locals(&estimator, local_ptr, capacity, scale, Some(capacity))?;
+    Ok(global)
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn cte_discrete_shrink_global(
+    source: &Bound<'_, PyAny>,
+    destination: &Bound<'_, PyAny>,
+    condition: &Bound<'_, PyAny>,
+    src_hist_len: i64,
+    dest_hist_len: i64,
+    cond_hist_len: i64,
+    step_size: i64,
+) -> PyResult<f64> {
+    let (owned, rows) = prepare_cte_owned(source, destination, condition)?;
+    let (src_hist, dest_hist, cond_hist, step) =
+        validate_cte_window(rows, src_hist_len, dest_hist_len, cond_hist_len, step_size)?;
+    let estimator = TransferEntropy::new_cte_discrete_shrink(
+        &owned[0], &owned[1], &owned[2], src_hist, dest_hist, cond_hist, step,
+    );
+    mean_local_values(&estimator)
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn cte_discrete_shrink_local(
+    source: &Bound<'_, PyAny>,
+    destination: &Bound<'_, PyAny>,
+    condition: &Bound<'_, PyAny>,
+    src_hist_len: i64,
+    dest_hist_len: i64,
+    cond_hist_len: i64,
+    step_size: i64,
+    local_ptr: usize,
+    scale: f64,
+) -> PyResult<f64> {
+    let (owned, rows) = prepare_cte_owned(source, destination, condition)?;
+    let (src_hist, dest_hist, cond_hist, step) =
+        validate_cte_window(rows, src_hist_len, dest_hist_len, cond_hist_len, step_size)?;
+    let estimator = TransferEntropy::new_cte_discrete_shrink(
+        &owned[0], &owned[1], &owned[2], src_hist, dest_hist, cond_hist, step,
+    );
+    let capacity = cte_local_len(rows, src_hist, dest_hist, cond_hist, step);
+    let (_, global) = write_scaled_locals(&estimator, local_ptr, capacity, scale, Some(capacity))?;
+    Ok(global)
+}
+
+// --- ANSB / Chao-Wang-Jost with warning metadata ----------------------------
+
+#[pyfunction]
+fn te_discrete_ansb_global(
+    source: &Bound<'_, PyAny>,
+    destination: &Bound<'_, PyAny>,
+    src_hist_len: i64,
+    dest_hist_len: i64,
+    step_size: i64,
+) -> PyResult<GlobalWithSpaceStats> {
+    let (owned, rows) = prepare_te_owned(source, destination)?;
+    let (src_hist, dest_hist, step) =
+        validate_te_window(rows, src_hist_len, dest_hist_len, step_size)?;
+    let stats = te_space_stats(&owned[0], &owned[1], src_hist, dest_hist, step);
+    let tuples = stats_tuples(&stats);
     if stats.iter().any(|space| space.n <= space.k) {
         // Python returns NaN for any space without coincidences. Skip the core
-        // call so its process-wide stderr warning stays suppressed; the Python
-        // adapter owns the warning text and no-coincidence handling.
-        return Ok((f64::NAN, spans));
+        // call so its process-wide stderr warning latch stays untouched.
+        return Ok((f64::NAN, tuples));
     }
-    let estimator = DiscreteTransferEntropy::new(
-        &source,
-        &destination,
-        src_hist,
-        dest_hist,
-        step,
-        move |data| AnsbEntropy::new(data, None, f64::INFINITY),
-    );
-    Ok((estimator.global_value(), spans))
+    let estimator =
+        DiscreteTransferEntropy::new(&owned[0], &owned[1], src_hist, dest_hist, step, |data| {
+            AnsbEntropy::new(data, None, f64::INFINITY)
+        });
+    Ok((estimator.global_value(), tuples))
 }
 
 #[pyfunction]
-fn discrete_te_bayes(
-    source_ptr: usize,
-    dest_ptr: usize,
-    n: usize,
+#[allow(clippy::too_many_arguments)]
+fn cte_discrete_ansb_global(
+    source: &Bound<'_, PyAny>,
+    destination: &Bound<'_, PyAny>,
+    condition: &Bound<'_, PyAny>,
+    src_hist_len: i64,
+    dest_hist_len: i64,
+    cond_hist_len: i64,
+    step_size: i64,
+) -> PyResult<GlobalWithSpaceStats> {
+    let (owned, rows) = prepare_cte_owned(source, destination, condition)?;
+    let (src_hist, dest_hist, cond_hist, step) =
+        validate_cte_window(rows, src_hist_len, dest_hist_len, cond_hist_len, step_size)?;
+    let stats = cte_space_stats(
+        &owned[0], &owned[1], &owned[2], src_hist, dest_hist, cond_hist, step,
+    );
+    let tuples = stats_tuples(&stats);
+    if stats.iter().any(|space| space.n <= space.k) {
+        return Ok((f64::NAN, tuples));
+    }
+    let estimator = DiscreteConditionalTransferEntropy::new(
+        &owned[0],
+        &owned[1],
+        &owned[2],
+        src_hist,
+        dest_hist,
+        cond_hist,
+        step,
+        |data| AnsbEntropy::new(data, None, f64::INFINITY),
+    );
+    Ok((estimator.global_value(), tuples))
+}
+
+#[pyfunction]
+fn te_discrete_chao_wang_jost_global(
+    source: &Bound<'_, PyAny>,
+    destination: &Bound<'_, PyAny>,
+    src_hist_len: i64,
+    dest_hist_len: i64,
+    step_size: i64,
+) -> PyResult<GlobalWithSpaceStats> {
+    let (owned, rows) = prepare_te_owned(source, destination)?;
+    let (src_hist, dest_hist, step) =
+        validate_te_window(rows, src_hist_len, dest_hist_len, step_size)?;
+    let stats = te_space_stats(&owned[0], &owned[1], src_hist, dest_hist, step);
+    let tuples = stats_tuples(&stats);
+    let estimator = TransferEntropy::new_discrete_chao_wang_jost(
+        &owned[0], &owned[1], src_hist, dest_hist, step,
+    );
+    Ok((estimator.global_value(), tuples))
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn cte_discrete_chao_wang_jost_global(
+    source: &Bound<'_, PyAny>,
+    destination: &Bound<'_, PyAny>,
+    condition: &Bound<'_, PyAny>,
+    src_hist_len: i64,
+    dest_hist_len: i64,
+    cond_hist_len: i64,
+    step_size: i64,
+) -> PyResult<GlobalWithSpaceStats> {
+    let (owned, rows) = prepare_cte_owned(source, destination, condition)?;
+    let (src_hist, dest_hist, cond_hist, step) =
+        validate_cte_window(rows, src_hist_len, dest_hist_len, cond_hist_len, step_size)?;
+    let stats = cte_space_stats(
+        &owned[0], &owned[1], &owned[2], src_hist, dest_hist, cond_hist, step,
+    );
+    let tuples = stats_tuples(&stats);
+    let estimator = TransferEntropy::new_cte_discrete_chao_wang_jost(
+        &owned[0], &owned[1], &owned[2], src_hist, dest_hist, cond_hist, step,
+    );
+    Ok((estimator.global_value(), tuples))
+}
+
+// --- Bayes TE/CTE (parameterized generic constructors) ----------------------
+
+fn parse_bayes_alpha(alpha_kind: &str, alpha_value: f64) -> PyResult<AlphaParam> {
+    parse_alpha(alpha_kind, alpha_value)
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn te_discrete_bayes_global(
+    source: &Bound<'_, PyAny>,
+    destination: &Bound<'_, PyAny>,
     src_hist_len: i64,
     dest_hist_len: i64,
     step_size: i64,
@@ -472,14 +792,13 @@ fn discrete_te_bayes(
     alpha_value: f64,
     k_override: Option<usize>,
 ) -> PyResult<f64> {
+    let alpha = parse_bayes_alpha(alpha_kind, alpha_value)?;
+    let (owned, rows) = prepare_te_owned(source, destination)?;
     let (src_hist, dest_hist, step) =
-        validate_te_window(n, src_hist_len, dest_hist_len, step_size)?;
-    let alpha = alpha_param(alpha_kind, alpha_value)?;
-    let source = read_data(source_ptr, n)?;
-    let destination = read_data(dest_ptr, n)?;
+        validate_te_window(rows, src_hist_len, dest_hist_len, step_size)?;
     let estimator = DiscreteTransferEntropy::new(
-        &source,
-        &destination,
+        &owned[0],
+        &owned[1],
         src_hist,
         dest_hist,
         step,
@@ -488,132 +807,12 @@ fn discrete_te_bayes(
     Ok(estimator.global_value())
 }
 
-cte_local!(
-    discrete_cte_mle,
-    TransferEntropy::new_cte_discrete_mle,
-    false
-);
-cte_local!(
-    discrete_cte_miller_madow,
-    TransferEntropy::new_cte_discrete_miller_madow,
-    false
-);
-cte_local!(
-    discrete_cte_shrink,
-    TransferEntropy::new_cte_discrete_shrink,
-    true
-);
-cte_local!(
-    discrete_cte_grassberger,
-    TransferEntropy::new_cte_discrete_grassberger,
-    true
-);
-cte_local!(
-    discrete_cte_zhang,
-    TransferEntropy::new_cte_discrete_zhang,
-    true
-);
-
-cte_global!(
-    discrete_cte_chao_shen,
-    TransferEntropy::new_cte_discrete_chao_shen
-);
-cte_global!(
-    discrete_cte_bonachela,
-    TransferEntropy::new_cte_discrete_bonachela
-);
-
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-fn discrete_cte_chao_wang_jost(
-    source_ptr: usize,
-    dest_ptr: usize,
-    cond_ptr: usize,
-    n: usize,
-    src_hist_len: i64,
-    dest_hist_len: i64,
-    cond_hist_len: i64,
-    step_size: i64,
-) -> PyResult<(f64, Vec<bool>)> {
-    let (src_hist, dest_hist, cond_hist, step) =
-        validate_cte_window(n, src_hist_len, dest_hist_len, cond_hist_len, step_size)?;
-    let source = read_data(source_ptr, n)?;
-    let destination = read_data(dest_ptr, n)?;
-    let condition = read_data(cond_ptr, n)?;
-    let warnings: Vec<bool> = cte_space_stats(
-        &source,
-        &destination,
-        &condition,
-        src_hist,
-        dest_hist,
-        cond_hist,
-        step,
-    )
-    .iter()
-    .map(|space| !space.has_singleton_or_doubleton)
-    .collect();
-    let estimator = TransferEntropy::new_cte_discrete_chao_wang_jost(
-        &source,
-        &destination,
-        &condition,
-        src_hist,
-        dest_hist,
-        cond_hist,
-        step,
-    );
-    Ok((estimator.global_value(), warnings))
-}
-
-#[pyfunction]
-#[allow(clippy::too_many_arguments)]
-fn discrete_cte_ansb(
-    source_ptr: usize,
-    dest_ptr: usize,
-    cond_ptr: usize,
-    n: usize,
-    src_hist_len: i64,
-    dest_hist_len: i64,
-    cond_hist_len: i64,
-    step_size: i64,
-) -> PyResult<(f64, Vec<usize>)> {
-    let (src_hist, dest_hist, cond_hist, step) =
-        validate_cte_window(n, src_hist_len, dest_hist_len, cond_hist_len, step_size)?;
-    let source = read_data(source_ptr, n)?;
-    let destination = read_data(dest_ptr, n)?;
-    let condition = read_data(cond_ptr, n)?;
-    let stats = cte_space_stats(
-        &source,
-        &destination,
-        &condition,
-        src_hist,
-        dest_hist,
-        cond_hist,
-        step,
-    );
-    let spans = flat_ansb_stats(&stats);
-    if stats.iter().any(|space| space.n <= space.k) {
-        return Ok((f64::NAN, spans));
-    }
-    let estimator = DiscreteConditionalTransferEntropy::new(
-        &source,
-        &destination,
-        &condition,
-        src_hist,
-        dest_hist,
-        cond_hist,
-        step,
-        move |data| AnsbEntropy::new(data, None, f64::INFINITY),
-    );
-    Ok((estimator.global_value(), spans))
-}
-
-#[pyfunction]
-#[allow(clippy::too_many_arguments)]
-fn discrete_cte_bayes(
-    source_ptr: usize,
-    dest_ptr: usize,
-    cond_ptr: usize,
-    n: usize,
+fn cte_discrete_bayes_global(
+    source: &Bound<'_, PyAny>,
+    destination: &Bound<'_, PyAny>,
+    condition: &Bound<'_, PyAny>,
     src_hist_len: i64,
     dest_hist_len: i64,
     cond_hist_len: i64,
@@ -622,16 +821,14 @@ fn discrete_cte_bayes(
     alpha_value: f64,
     k_override: Option<usize>,
 ) -> PyResult<f64> {
+    let alpha = parse_bayes_alpha(alpha_kind, alpha_value)?;
+    let (owned, rows) = prepare_cte_owned(source, destination, condition)?;
     let (src_hist, dest_hist, cond_hist, step) =
-        validate_cte_window(n, src_hist_len, dest_hist_len, cond_hist_len, step_size)?;
-    let alpha = alpha_param(alpha_kind, alpha_value)?;
-    let source = read_data(source_ptr, n)?;
-    let destination = read_data(dest_ptr, n)?;
-    let condition = read_data(cond_ptr, n)?;
+        validate_cte_window(rows, src_hist_len, dest_hist_len, cond_hist_len, step_size)?;
     let estimator = DiscreteConditionalTransferEntropy::new(
-        &source,
-        &destination,
-        &condition,
+        &owned[0],
+        &owned[1],
+        &owned[2],
         src_hist,
         dest_hist,
         cond_hist,
@@ -642,25 +839,53 @@ fn discrete_cte_bayes(
 }
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_function(wrap_pyfunction!(discrete_te_mle, module)?)?;
-    module.add_function(wrap_pyfunction!(discrete_te_miller_madow, module)?)?;
-    module.add_function(wrap_pyfunction!(discrete_te_shrink, module)?)?;
-    module.add_function(wrap_pyfunction!(discrete_te_grassberger, module)?)?;
-    module.add_function(wrap_pyfunction!(discrete_te_zhang, module)?)?;
-    module.add_function(wrap_pyfunction!(discrete_te_chao_shen, module)?)?;
-    module.add_function(wrap_pyfunction!(discrete_te_bonachela, module)?)?;
-    module.add_function(wrap_pyfunction!(discrete_te_chao_wang_jost, module)?)?;
-    module.add_function(wrap_pyfunction!(discrete_te_ansb, module)?)?;
-    module.add_function(wrap_pyfunction!(discrete_te_bayes, module)?)?;
-    module.add_function(wrap_pyfunction!(discrete_cte_mle, module)?)?;
-    module.add_function(wrap_pyfunction!(discrete_cte_miller_madow, module)?)?;
-    module.add_function(wrap_pyfunction!(discrete_cte_shrink, module)?)?;
-    module.add_function(wrap_pyfunction!(discrete_cte_grassberger, module)?)?;
-    module.add_function(wrap_pyfunction!(discrete_cte_zhang, module)?)?;
-    module.add_function(wrap_pyfunction!(discrete_cte_chao_shen, module)?)?;
-    module.add_function(wrap_pyfunction!(discrete_cte_bonachela, module)?)?;
-    module.add_function(wrap_pyfunction!(discrete_cte_chao_wang_jost, module)?)?;
-    module.add_function(wrap_pyfunction!(discrete_cte_ansb, module)?)?;
-    module.add_function(wrap_pyfunction!(discrete_cte_bayes, module)?)?;
+    module.add_function(wrap_pyfunction!(te_discrete_mle_global, module)?)?;
+    module.add_function(wrap_pyfunction!(te_discrete_mle_local, module)?)?;
+    module.add_function(wrap_pyfunction!(te_discrete_miller_madow_global, module)?)?;
+    module.add_function(wrap_pyfunction!(te_discrete_miller_madow_local, module)?)?;
+    module.add_function(wrap_pyfunction!(te_discrete_shrink_global, module)?)?;
+    module.add_function(wrap_pyfunction!(te_discrete_shrink_local, module)?)?;
+    module.add_function(wrap_pyfunction!(te_discrete_grassberger_global, module)?)?;
+    module.add_function(wrap_pyfunction!(te_discrete_grassberger_local, module)?)?;
+    module.add_function(wrap_pyfunction!(te_discrete_zhang_global, module)?)?;
+    module.add_function(wrap_pyfunction!(te_discrete_zhang_local, module)?)?;
+    module.add_function(wrap_pyfunction!(te_discrete_chao_shen_global, module)?)?;
+    module.add_function(wrap_pyfunction!(te_discrete_bonachela_global, module)?)?;
+    module.add_function(wrap_pyfunction!(te_discrete_chao_wang_jost_global, module)?)?;
+    module.add_function(wrap_pyfunction!(te_discrete_ansb_global, module)?)?;
+    module.add_function(wrap_pyfunction!(te_discrete_bayes_global, module)?)?;
+    module.add_function(wrap_pyfunction!(cte_discrete_mle_global, module)?)?;
+    module.add_function(wrap_pyfunction!(cte_discrete_mle_local, module)?)?;
+    module.add_function(wrap_pyfunction!(cte_discrete_miller_madow_global, module)?)?;
+    module.add_function(wrap_pyfunction!(cte_discrete_miller_madow_local, module)?)?;
+    module.add_function(wrap_pyfunction!(cte_discrete_shrink_global, module)?)?;
+    module.add_function(wrap_pyfunction!(cte_discrete_shrink_local, module)?)?;
+    module.add_function(wrap_pyfunction!(cte_discrete_grassberger_global, module)?)?;
+    module.add_function(wrap_pyfunction!(cte_discrete_grassberger_local, module)?)?;
+    module.add_function(wrap_pyfunction!(cte_discrete_zhang_global, module)?)?;
+    module.add_function(wrap_pyfunction!(cte_discrete_zhang_local, module)?)?;
+    module.add_function(wrap_pyfunction!(cte_discrete_chao_shen_global, module)?)?;
+    module.add_function(wrap_pyfunction!(cte_discrete_bonachela_global, module)?)?;
+    module.add_function(wrap_pyfunction!(
+        cte_discrete_chao_wang_jost_global,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(cte_discrete_ansb_global, module)?)?;
+    module.add_function(wrap_pyfunction!(cte_discrete_bayes_global, module)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_lengths_match_ceil_of_effective_rows() {
+        assert_eq!(te_local_len(72, 1, 1, 1), 71);
+        assert_eq!(te_local_len(72, 2, 1, 1), 70);
+        assert_eq!(te_local_len(72, 2, 3, 2), 33);
+        assert_eq!(te_local_len(72, 3, 1, 3), 21);
+        assert_eq!(cte_local_len(72, 2, 2, 2, 2), 34);
+        assert_eq!(cte_local_len(72, 3, 2, 1, 3), 21);
+    }
 }

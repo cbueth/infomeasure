@@ -301,15 +301,16 @@ class Estimator(Generic[EstimatorType], ABC):
             and abs((np_mean(self.res_local) - self.res_global) / self.res_global)
             > 1e-5
         ):
+            data = getattr(self, "data", None)
             message = (
                 f"Mean of local values {np_mean(self.res_local)} "
                 f"does not match the global value {self.res_global} "
                 f"for {self.__class__.__name__}. "
                 f"Diff: {np_mean(self.res_local) - self.res_global:.2e}. "
                 + (
-                    f"As you are using {len(self.data)} random variables, "
+                    f"As you are using {len(data)} random variables, "
                     f"this is likely a numerical error."
-                    if (isinstance(self.data, tuple) and len(self.data) > 5)
+                    if (isinstance(data, tuple) and len(data) > 5)
                     else ""
                 )
             )
@@ -1166,10 +1167,11 @@ class ConditionalTransferEntropyEstimator(
         """Initialize the estimator with the data."""
         if cond is None:
             raise ValueError("Conditional data must be provided for CTE estimation.")
-        if len(source) != len(dest) or len(source) != len(cond):
+        cond_length, cond = self._prepare_condition(cond)
+        if len(source) != len(dest) or len(source) != cond_length:
             raise ValueError(
                 "Data arrays must be of the same length, "
-                f"not {len(source)}, {len(dest)}, and {len(cond)}."
+                f"not {len(source)}, {len(dest)}, and {cond_length}."
             )
         if not issubdtype(type(prop_time), integer):
             raise ValueError(f"Propagation time must be an integer, not {prop_time}.")
@@ -1180,7 +1182,7 @@ class ConditionalTransferEntropyEstimator(
             )
         self.source = asarray(source)
         self.dest = asarray(dest)
-        self.cond = asarray(cond)
+        self._set_cond(cond)
         # Slicing parameters
         self.src_hist_len = src_hist_len
         self.dest_hist_len = dest_hist_len
@@ -1188,6 +1190,19 @@ class ConditionalTransferEntropyEstimator(
         self.step_size = step_size
         # Initialize Estimator ABC with the base
         super().__init__(base=base, **kwargs)
+
+    def _prepare_condition(self, cond):
+        return len(cond), cond
+
+    def _set_cond(self, cond):
+        self.cond = asarray(cond)
+
+    def _native_cond_input(self):
+        return self.cond
+
+    def _conditional_float_dtype(self):
+        cond = self.cond
+        return cond.dtype if cond.dtype.kind == "f" else None
 
     def _generic_cte_from_entropy(
         self,

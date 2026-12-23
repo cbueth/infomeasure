@@ -2,7 +2,7 @@
 
 from abc import ABC
 
-from numpy import ndarray
+from numpy import asarray, ndarray
 
 from ..base import (
     ConditionalTransferEntropyEstimator,
@@ -96,8 +96,9 @@ class BaseDiscreteTEEstimator(DiscreteTEMixin, ABC):
                 **kwargs,
             )
         else:
-            if isinstance(cond, (tuple, ndarray)):
-                cond = reduce_joint_space(cond)
+            # Keep the raw conditioning input for O(1) native descriptors and
+            # defer reduce_joint_space until public ``cond`` access or the
+            # Python calculation needs the reduced joint codes.
             super().__init__(
                 source,
                 dest,
@@ -112,6 +113,70 @@ class BaseDiscreteTEEstimator(DiscreteTEMixin, ABC):
                 **kwargs,
             )
         self._check_data_te()
+
+    def _prepare_condition(self, cond):
+        self._cond_joint_supported = isinstance(cond, (tuple, ndarray))
+        if isinstance(cond, tuple):
+            if not cond:
+                raise ValueError("Data array must be a numpy array or tuple of arrays.")
+            arrays = tuple(
+                item if isinstance(item, ndarray) else asarray(item) for item in cond
+            )
+            if any(item.ndim not in (1, 2) for item in arrays):
+                raise ValueError("Data array must be 1D or 2D.")
+            rows = arrays[0].shape[0]
+            if any(item.shape[0] != rows for item in arrays[1:]):
+                raise ValueError(
+                    "All elements of a joint random variable must have the same length."
+                )
+            return rows, arrays
+        if isinstance(cond, ndarray):
+            if cond.ndim == 1:
+                return len(cond), cond
+            if cond.ndim == 2:
+                return cond.shape[0], cond
+            raise ValueError("Data array must be 1D or 2D.")
+        return len(cond), asarray(cond)
+
+    def _set_cond(self, cond):
+        self._cond_raw = cond
+        self._cond_cache = None
+
+    @property
+    def cond(self):
+        try:
+            raw = self._cond_raw
+        except AttributeError as error:
+            raise AttributeError("Conditional data is not available.") from error
+        if self._cond_cache is None:
+            if self._cond_joint_supported and (
+                isinstance(raw, tuple) or (isinstance(raw, ndarray) and raw.ndim > 1)
+            ):
+                self._cond_cache = reduce_joint_space(raw)
+            elif isinstance(raw, ndarray):
+                self._cond_cache = raw
+            else:
+                self._cond_cache = asarray(raw)
+        return self._cond_cache
+
+    @cond.setter
+    def cond(self, value):
+        self._cond_raw = value
+        self._cond_cache = None
+
+    def _native_cond_input(self):
+        return self._cond_raw
+
+    def _conditional_float_dtype(self):
+        raw = getattr(self, "_cond_raw", None)
+        if raw is None or isinstance(raw, tuple):
+            return None
+        if isinstance(raw, ndarray):
+            if raw.ndim != 1 and getattr(self, "_cond_joint_supported", True):
+                return None
+            return raw.dtype if raw.dtype.kind == "f" else None
+        converted = asarray(raw)
+        return converted.dtype if converted.dtype.kind == "f" else None
 
 
 class DiscreteTEEstimator(BaseDiscreteTEEstimator, TransferEntropyEstimator):
