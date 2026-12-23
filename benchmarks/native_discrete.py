@@ -38,14 +38,14 @@ Baselines
     Low-level native entry-point calls using precomputed typed descriptors and,
     for local outputs, one preallocated float64 output buffer.  This is the
     lower-bound baseline that exposes Python adapter/estimator overhead.
-    Direct baselines are implemented for the migrated entropy, cross-entropy,
+    Direct baselines are implemented for the supported entropy, cross-entropy,
     MI, CMI, TE and CTE descriptor entry points.
 
 Matrix
 ------
 The harness covers discrete entropy, cross-entropy, MI, CMI, TE and CTE cases
-for all migrated non-NSB approaches.  Cases are skipped gracefully when their
-migrated ``.global``/``.local`` capabilities are absent from the installed
+for each supported approach.  Cases are skipped gracefully when their
+required ``.global``/``.local`` capabilities are absent from the installed
 native extension.
 Dtype scenarios include int32/int64, negative labels, sparse/wide labels,
 bool, strided views, unsupported fallback labels, and mixed-dtype multi-input
@@ -306,7 +306,7 @@ class BenchmarkCase:
 
 
 def required_capabilities(case: BenchmarkCase) -> tuple[str, ...]:
-    """Return the migrated native capabilities required for a case."""
+    """Return the native capabilities required for a case."""
     base = f"{MEASURE_FAMILIES[case.measure]}.{case.approach}"
     if case.intent == "global":
         return (f"{base}.global",)
