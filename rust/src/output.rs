@@ -117,7 +117,7 @@ pub(crate) unsafe fn write_scaled_local_slice(
 /// arrays; results are not guaranteed bit-identical to NumPy's pairwise mean
 /// and may differ by a few ulp. Non-finite inputs fall back to plain
 /// left-to-right summation so NaN/infinity propagation matches NumPy.
-fn mean_or_nan(values: &[f64]) -> f64 {
+pub(crate) fn mean_or_nan(values: &[f64]) -> f64 {
     if values.is_empty() {
         return f64::NAN;
     }

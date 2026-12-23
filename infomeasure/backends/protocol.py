@@ -31,7 +31,7 @@ those locals in Python. The native global preserves Python's
 allowed to differ from NumPy's pairwise mean by a few ulp.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Callable
 
 from numpy import mean, ndarray
@@ -62,63 +62,6 @@ __all__ = [
     "register_operation",
     "validate_native_tuple",
 ]
-
-
-@dataclass(frozen=True)
-class NativeArray:
-    """Flat pointer/length/dtype descriptor used by the MI/CMI adapter.
-
-    The shared discrete foundation uses the typed descriptors in
-    :mod:`infomeasure.backends.descriptors`.
-    """
-
-    address: int
-    length: int
-    dtype: str
-    itemsize: int
-    shape: tuple[int, ...]
-    strides: tuple[int, ...]
-    owner: Any = field(default=None, repr=False, compare=False)
-
-
-def _legacy_native_array(array):
-    if not isinstance(array, ndarray):
-        return None
-    if array.ndim != 1 or len(array) == 0:
-        return None
-    if not array.flags.c_contiguous:
-        return None
-    dtype = array.dtype
-    if dtype.kind not in "biu" or not dtype.isnative:
-        return None
-    if dtype.kind == "b":
-        if dtype.itemsize != 1:
-            return None
-    elif dtype.itemsize not in (1, 2, 4, 8):
-        return None
-    address = int(array.ctypes.data)
-    if address == 0 or address % dtype.alignment:
-        return None
-    return NativeArray(
-        address=address,
-        length=int(array.shape[0]),
-        dtype=array.dtype.str,
-        itemsize=int(array.dtype.itemsize),
-        shape=tuple(array.shape),
-        strides=tuple(array.strides),
-        owner=array,
-    )
-
-
-def native_arrays(arrays):
-    """Flat descriptors for MI/CMI adapter arrays."""
-    descriptors = []
-    for array in arrays:
-        descriptor = _legacy_native_array(array)
-        if descriptor is None:
-            return None
-        descriptors.append(descriptor)
-    return tuple(descriptors)
 
 
 @dataclass(frozen=True)

@@ -435,10 +435,12 @@ class DiscreteMIMixin:
                 "Make sure it is properly symbolized or discretized "
                 "for the mutual information estimation."
             )
-        if hasattr(self, "cond") and self.cond.dtype.kind == "f":
+        getter = getattr(self, "_conditional_float_dtype", None)
+        float_dtype = getter() if getter is not None else None
+        if float_dtype is not None:
             logger.warning(
                 "The conditional data looks like a float array ("
-                f"{self.cond.dtype}). "
+                f"{float_dtype}). "
                 "Make sure it is properly symbolized or discretized "
                 "for the conditional mutual information estimation."
             )

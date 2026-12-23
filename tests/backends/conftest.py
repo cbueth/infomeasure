@@ -35,7 +35,6 @@ class PrepGuard:
             return wrapped
 
         from infomeasure.backends import common
-        from infomeasure.backends import discrete_mi_cmi as mi_adapter
         from infomeasure.estimators.entropy import discrete as entropy_discrete
         from infomeasure.estimators.utils import ordinal as ordinal_module
         from infomeasure.utils.data import DiscreteData, LazyDiscreteData
@@ -52,9 +51,6 @@ class PrepGuard:
         )
         monkeypatch.setattr(common, "factorize_discrete", fail("factorize_discrete"))
         monkeypatch.setattr(
-            mi_adapter, "factorize_discrete", fail("factorize_discrete")
-        )
-        monkeypatch.setattr(
             common, "ascontiguousarray", fail("numpy.ascontiguousarray")
         )
         monkeypatch.setattr(np, "ascontiguousarray", fail("numpy.ascontiguousarray"))
@@ -63,7 +59,6 @@ class PrepGuard:
         )
         monkeypatch.setattr(data_module, "unique", fail("numpy.unique"))
         monkeypatch.setattr(common, "unique", fail("numpy.unique"))
-        monkeypatch.setattr(mi_adapter, "unique", fail("numpy.unique"))
         monkeypatch.setattr(entropy_discrete, "unique", fail("numpy.unique"))
         monkeypatch.setattr(np, "unique", fail("numpy.unique"))
         monkeypatch.setattr(np, "isnan", fail("numpy.isnan"))

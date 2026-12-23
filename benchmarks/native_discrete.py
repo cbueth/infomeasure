@@ -38,14 +38,14 @@ Baselines
     Low-level native entry-point calls using precomputed typed descriptors and,
     for local outputs, one preallocated float64 output buffer.  This is the
     lower-bound baseline that exposes Python adapter/estimator overhead.
-    Direct baselines are implemented for the migrated entropy and
-    cross-entropy entry points; planned MI/CMI/TE/CTE direct calls are skipped
-    until their descriptor capabilities exist.
+    Direct baselines are implemented for the migrated entropy, cross-entropy,
+    MI and CMI entry points; planned TE/CTE direct calls are skipped until their
+    descriptor capabilities exist.
 
 Matrix
 ------
-The harness covers currently supported discrete entropy and cross-entropy
-cases plus planned MI/CMI/TE/CTE cases.  Planned cases are skipped gracefully
+The harness covers currently supported discrete entropy, cross-entropy, MI
+and CMI cases plus planned TE/CTE cases.  Planned cases are skipped gracefully
 when their migrated ``.global``/``.local`` capabilities are absent from the
 installed native extension.
 Dtype scenarios include int32/int64, negative labels, sparse/wide labels,
@@ -104,12 +104,15 @@ ENTROPY_APPROACHES = LOCAL_APPROACHES + (
 )
 CROSS_APPROACHES = ("mle", "miller_madow", "bayes")
 PLANNED_MEASURES = (
-    "mutual_information",
-    "conditional_mutual_information",
     "transfer_entropy",
     "conditional_transfer_entropy",
 )
-MEASURES = ("entropy", "cross_entropy") + PLANNED_MEASURES
+MEASURES = (
+    "entropy",
+    "cross_entropy",
+    "mutual_information",
+    "conditional_mutual_information",
+) + PLANNED_MEASURES
 MEASURE_FAMILIES = {
     "entropy": "entropy.discrete",
     "cross_entropy": "cross_entropy.discrete",
@@ -121,6 +124,8 @@ MEASURE_FAMILIES = {
 MEASURE_APPROACHES = {
     "entropy": ENTROPY_APPROACHES,
     "cross_entropy": CROSS_APPROACHES,
+    "mutual_information": ENTROPY_APPROACHES,
+    "conditional_mutual_information": ENTROPY_APPROACHES,
     **{measure: ENTROPY_APPROACHES for measure in PLANNED_MEASURES},
 }
 APPROACH_KWARGS = {
@@ -419,39 +424,55 @@ def _smoke_cases() -> list[BenchmarkCase]:
             alphabet=2 if dtype == "bool" else 8,
         )
 
-    # Planned cases: skip cleanly until their descriptor capabilities exist.
-    for intent in INTENTS:
+    # Active MI/CMI cases (including all approaches and local intents).
+    for measure in ("mutual_information", "conditional_mutual_information"):
+        for approach in ENTROPY_APPROACHES:
+            kwargs = APPROACH_KWARGS[approach]
+            add(
+                measure=measure,
+                approach=approach,
+                intent="global",
+                n=256,
+                alphabet=4,
+                kwargs=kwargs,
+            )
+            if approach in LOCAL_APPROACHES:
+                for intent in LOCAL_INTENTS:
+                    add(
+                        measure=measure,
+                        approach=approach,
+                        intent=intent,
+                        n=256,
+                        alphabet=4,
+                        kwargs=kwargs,
+                    )
+    for dtype in MULTI_INPUT_DTYPES:
         add(
             measure="mutual_information",
             approach="mle",
-            intent=intent,
-            n=256,
-            alphabet=4,
+            intent="global",
+            n=1024,
+            dtype=dtype,
+            alphabet=2 if dtype == "bool" else 8,
         )
         add(
             measure="conditional_mutual_information",
             approach="mle",
-            intent=intent,
-            n=256,
-            alphabet=4,
-        )
-    for approach in ("miller_madow", "bayes", "ansb"):
-        add(
-            measure="mutual_information",
-            approach=approach,
             intent="global",
-            n=256,
-            alphabet=4,
-            kwargs=APPROACH_KWARGS[approach],
+            n=1024,
+            dtype=dtype,
+            alphabet=2 if dtype == "bool" else 8,
         )
     add(
-        measure="conditional_mutual_information",
-        approach="bayes",
+        measure="mutual_information",
+        approach="mle",
         intent="global",
         n=256,
         alphabet=4,
-        kwargs=APPROACH_KWARGS["bayes"],
+        arity=4,
     )
+
+    # Planned TE/CTE cases: skip cleanly until descriptor capabilities exist.
     add(
         measure="transfer_entropy",
         approach="mle",
@@ -500,6 +521,24 @@ def _smoke_cases() -> list[BenchmarkCase]:
         alphabet=4,
         warning_case="disjoint_support",
     )
+    for measure in ("mutual_information", "conditional_mutual_information"):
+        add(
+            measure=measure,
+            approach="chao_wang_jost",
+            intent="global",
+            n=64,
+            alphabet=1,
+            warning_case="cwj_no_singletons_doubletons",
+        )
+        add(
+            measure=measure,
+            approach="ansb",
+            intent="global",
+            n=64,
+            alphabet=4,
+            kwargs={"undersampled": 0.1},
+            warning_case="ansb_undersampled",
+        )
     return cases
 
 
@@ -1056,12 +1095,10 @@ def _build_mi_cmi_direct(
             raise DirectBaselineUnavailable("CMI direct baseline requires 2+cond")
         series_args = tuple(_descriptor_group(array) for array in arrays[:2])
         cond_args = _descriptor_group(arrays[2])
-        n = len(arrays[0])
-        call_args: tuple[Any, ...] = (series_args, cond_args, n)
+        call_args: tuple[Any, ...] = (series_args, cond_args)
     else:
         series_args = tuple(_descriptor_group(array) for array in arrays)
-        n = len(arrays[0])
-        call_args = (series_args, n)
+        call_args = (series_args,)
 
     global_args = call_args
     if approach == "bayes":
@@ -1077,7 +1114,7 @@ def _build_mi_cmi_direct(
         return invoke_global
     if local_method is None:
         raise DirectBaselineUnavailable(f"native method {local_name} is absent")
-    local_buffer = np.empty(n, dtype=np.float64)
+    local_buffer = np.empty(len(arrays[0]), dtype=np.float64)
     local_args = call_args + (int(local_buffer.ctypes.data), 1.0)
     derive = case.intent in ("local", "local_first")
     local_invoke = _local_writer(

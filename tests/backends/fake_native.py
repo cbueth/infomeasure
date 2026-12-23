@@ -26,25 +26,6 @@ _CTYPES = {
     int(DTypeCode.FLOAT32): ctypes.c_float,
     int(DTypeCode.FLOAT64): ctypes.c_double,
 }
-_LEGACY_CTYPES = {
-    ("b", 1): ctypes.c_uint8,
-    ("i", 1): ctypes.c_int8,
-    ("i", 2): ctypes.c_int16,
-    ("i", 4): ctypes.c_int32,
-    ("i", 8): ctypes.c_int64,
-    ("u", 1): ctypes.c_uint8,
-    ("u", 2): ctypes.c_uint16,
-    ("u", 4): ctypes.c_uint32,
-    ("u", 8): ctypes.c_uint64,
-    ("f", 4): ctypes.c_float,
-    ("f", 8): ctypes.c_double,
-}
-
-
-def _legacy_ctype(dtype_string):
-    kind = dtype_string[1]
-    itemsize = int(dtype_string[2:])
-    return _LEGACY_CTYPES[(kind, itemsize)]
 
 
 def _counts(values):
@@ -283,6 +264,87 @@ def _chao_shen_entropy_nats(values):
     return total
 
 
+def _entropy_global_for_approach(values, approach):
+    counts = _counts(values)
+    if approach == "miller_madow":
+        correction = (len(counts) - 1) / (2 * len(values))
+        return _entropy_nats(values) + correction
+    if approach == "shrink":
+        return _shrink_entropy_nats(values)
+    if approach == "grassberger":
+        return _grassberger_entropy_nats(values)
+    if approach == "zhang":
+        return _zhang_entropy_nats(values)
+    if approach == "chao_shen":
+        return _chao_shen_entropy_nats(values)
+    if approach == "chao_wang_jost":
+        return _cwj_entropy_nats(values)[0]
+    raise ValueError(f"Unknown fake entropy approach: {approach!r}")
+
+
+def _entropy_local_for_approach(values, approach):
+    if approach == "miller_madow":
+        counts = _counts(values)
+        correction = (len(counts) - 1) / (2 * len(values))
+        return [value + correction for value in _local_entropy_nats(values)]
+    if approach == "shrink":
+        return _shrink_local_nats(values)
+    if approach == "grassberger":
+        return _grassberger_local_nats(values)
+    if approach == "zhang":
+        return _zhang_local_nats(values)
+    raise ValueError(f"Unknown fake local entropy approach: {approach!r}")
+
+
+def _mi_generic_global_nats(series, approach):
+    joint = [
+        tuple(values[index] for values in series) for index in range(len(series[0]))
+    ]
+    return sum(
+        _entropy_global_for_approach(values, approach) for values in series
+    ) - _entropy_global_for_approach(joint, approach)
+
+
+def _mi_generic_local_nats(series, approach):
+    n = len(series[0])
+    marginal = [_entropy_local_for_approach(values, approach) for values in series]
+    joint_labels = [tuple(values[index] for values in series) for index in range(n)]
+    joint = _entropy_local_for_approach(joint_labels, approach)
+    return [
+        sum(values[index] for values in marginal) - joint[index] for index in range(n)
+    ]
+
+
+def _cmi_generic_global_nats(series, cond, approach):
+    def joint_labels(columns):
+        return [
+            tuple(column[index] for column in columns)
+            for index in range(len(columns[0]))
+        ]
+
+    x, y = series
+    return (
+        _entropy_global_for_approach(joint_labels([x, cond]), approach)
+        + _entropy_global_for_approach(joint_labels([y, cond]), approach)
+        - _entropy_global_for_approach(joint_labels([x, y, cond]), approach)
+        - _entropy_global_for_approach(cond, approach)
+    )
+
+
+def _cmi_generic_local_nats(series, cond, approach):
+    n = len(cond)
+    x, y = series
+
+    def joint_labels(columns):
+        return [tuple(column[index] for column in columns) for index in range(n)]
+
+    xz = _entropy_local_for_approach(joint_labels([x, cond]), approach)
+    yz = _entropy_local_for_approach(joint_labels([y, cond]), approach)
+    xyz = _entropy_local_for_approach(joint_labels([x, y, cond]), approach)
+    z = _entropy_local_for_approach(cond, approach)
+    return [xz[index] + yz[index] - xyz[index] - z[index] for index in range(n)]
+
+
 def _space_counts(series, cond=None):
     n = len(series[0])
     if cond is None:
@@ -330,23 +392,6 @@ class _FakeNativeBase:
             return [group]
         return list(group)
 
-    def _descriptor_values(self, descriptor):
-        if len(descriptor) == 3:
-            address, length, dtype = descriptor
-            ctype = _legacy_ctype(dtype)
-            itemsize = ctypes.sizeof(ctype)
-            return [
-                ctype.from_address(address + index * itemsize).value
-                for index in range(length)
-            ]
-        address, rows, cols, dtype_code, row_stride, col_stride = descriptor
-        ctype = _CTYPES[dtype_code & ~FOREIGN_ENDIAN_FLAG]
-        return [
-            ctype.from_address(address + i * row_stride + j * col_stride).value
-            for i in range(rows)
-            for j in range(cols)
-        ]
-
     def _group_rows(self, group):
         descriptors = self._group_descriptors(group)
         rows = descriptors[0][1]
@@ -374,10 +419,7 @@ class _FakeNativeBase:
         return result
 
     def _series_values(self, series_args):
-        return [self._descriptor_values(descriptor) for descriptor in series_args]
-
-    def _codes(self, address, n):
-        return list((ctypes.c_int32 * n).from_address(address))
+        return [self._group_rows(group) for group in series_args]
 
     def _write_local(self, local_address, n, local_nats):
         out = (ctypes.c_double * n).from_address(local_address)
@@ -423,18 +465,34 @@ class FakeLazyNative(_FakeNativeBase):
         "cross_entropy.discrete.bayes.global",
         "mi.discrete.mle.global",
         "mi.discrete.mle.local",
-        "mi.discrete.bonachela.global",
+        "mi.discrete.miller_madow.global",
+        "mi.discrete.miller_madow.local",
+        "mi.discrete.shrink.global",
+        "mi.discrete.shrink.local",
+        "mi.discrete.grassberger.global",
+        "mi.discrete.grassberger.local",
+        "mi.discrete.zhang.global",
+        "mi.discrete.zhang.local",
         "mi.discrete.ansb.global",
+        "mi.discrete.bonachela.global",
+        "mi.discrete.chao_shen.global",
         "mi.discrete.chao_wang_jost.global",
         "mi.discrete.bayes.global",
         "cmi.discrete.mle.global",
         "cmi.discrete.mle.local",
+        "cmi.discrete.miller_madow.global",
+        "cmi.discrete.miller_madow.local",
+        "cmi.discrete.shrink.global",
+        "cmi.discrete.shrink.local",
+        "cmi.discrete.grassberger.global",
+        "cmi.discrete.grassberger.local",
+        "cmi.discrete.zhang.global",
+        "cmi.discrete.zhang.local",
         "cmi.discrete.ansb.global",
+        "cmi.discrete.bonachela.global",
+        "cmi.discrete.chao_shen.global",
         "cmi.discrete.chao_wang_jost.global",
         "cmi.discrete.bayes.global",
-        # Flat MI/CMI adapter capabilities.
-        "mi.discrete.mle",
-        "cmi.discrete.mle",
     )
 
     def __init__(self):
@@ -472,8 +530,6 @@ class FakeLazyNative(_FakeNativeBase):
         self.cmi_cwj_calls = 0
         self.cmi_bayes_calls = 0
         self.cmi_bayes_args = None
-        self.legacy_mi_calls = 0
-        self.legacy_cmi_calls = 0
         self.local_scales = []
 
     # --- Descriptor entropy API ---
@@ -596,79 +652,163 @@ class FakeLazyNative(_FakeNativeBase):
         return 0.75, True
 
     # --- Descriptor MI/CMI API ---
-    def mi_discrete_mle_global(self, series_args, n):
+    def _write_mi_local(self, series, local_address, scale, approach):
+        local = _mi_generic_local_nats(series, approach)
+        return self._write_scaled_local(local_address, local, scale)
+
+    def _write_cmi_local(self, series, cond, local_address, scale, approach):
+        local = _cmi_generic_local_nats(series, cond, approach)
+        return self._write_scaled_local(local_address, local, scale)
+
+    def mi_discrete_mle_global(self, series_args):
         self.mi_global_calls += 1
         return _mi_nats(self._series_values(series_args))
 
-    def mi_discrete_mle_local(self, series_args, n, local_address):
+    def mi_discrete_mle_local(self, series_args, local_address, scale):
         self.mi_local_calls += 1
-        local = _mi_local_nats(self._series_values(series_args))
-        self._write_local(local_address, n, local)
-        return None
+        series = self._series_values(series_args)
+        return self._write_scaled_local(local_address, _mi_local_nats(series), scale)
 
-    def mi_discrete_bonachela_global(self, series_args, n):
+    def mi_discrete_miller_madow_global(self, series_args):
+        series = self._series_values(series_args)
+        return _mi_generic_global_nats(series, "miller_madow")
+
+    def mi_discrete_miller_madow_local(self, series_args, local_address, scale):
+        series = self._series_values(series_args)
+        return self._write_mi_local(series, local_address, scale, "miller_madow")
+
+    def mi_discrete_shrink_global(self, series_args):
+        series = self._series_values(series_args)
+        local = _mi_generic_local_nats(series, "shrink")
+        return sum(local) / len(local)
+
+    def mi_discrete_shrink_local(self, series_args, local_address, scale):
+        series = self._series_values(series_args)
+        return self._write_mi_local(series, local_address, scale, "shrink")
+
+    def mi_discrete_grassberger_global(self, series_args):
+        series = self._series_values(series_args)
+        return _mi_generic_global_nats(series, "grassberger")
+
+    def mi_discrete_grassberger_local(self, series_args, local_address, scale):
+        series = self._series_values(series_args)
+        return self._write_mi_local(series, local_address, scale, "grassberger")
+
+    def mi_discrete_zhang_global(self, series_args):
+        series = self._series_values(series_args)
+        return _mi_generic_global_nats(series, "zhang")
+
+    def mi_discrete_zhang_local(self, series_args, local_address, scale):
+        series = self._series_values(series_args)
+        return self._write_mi_local(series, local_address, scale, "zhang")
+
+    def mi_discrete_bonachela_global(self, series_args):
         self.mi_global_calls += 1
         return 1.0
 
-    def mi_discrete_ansb_global(self, series_args, n):
+    def mi_discrete_chao_shen_global(self, series_args):
+        series = self._series_values(series_args)
+        return _mi_generic_global_nats(series, "chao_shen")
+
+    def mi_discrete_ansb_global(self, series_args):
         self.mi_ansb_calls += 1
         series = self._series_values(series_args)
         return 0.75, _space_unique_counts(series)
 
-    def mi_discrete_chao_wang_jost_global(self, series_args, n):
+    def mi_discrete_chao_wang_jost_global(self, series_args):
         self.mi_cwj_calls += 1
         series = self._series_values(series_args)
         return 1.5, _space_singleton_stats(series)
 
     def mi_discrete_bayes_global(
-        self, series_args, n, alpha_kind, alpha_value, k_override
+        self, series_args, alpha_kind, alpha_value, k_override
     ):
         self.mi_bayes_calls += 1
         self.mi_bayes_args = (alpha_kind, alpha_value, k_override)
         return 2.25
 
-    def cmi_discrete_mle_global(self, series_args, cond_args, n):
+    def cmi_discrete_mle_global(self, series_args, cond_args):
         self.cmi_global_calls += 1
         series = self._series_values(series_args)
-        cond = self._descriptor_values(cond_args)
+        cond = self._group_rows(cond_args)
         return _cmi_nats(series, cond)
 
-    def cmi_discrete_mle_local(self, series_args, cond_args, n, local_address):
+    def cmi_discrete_mle_local(self, series_args, cond_args, local_address, scale):
         self.cmi_local_calls += 1
         series = self._series_values(series_args)
-        cond = self._descriptor_values(cond_args)
-        self._write_local(local_address, n, _cmi_local_nats(series, cond))
-        return None
+        cond = self._group_rows(cond_args)
+        return self._write_scaled_local(
+            local_address, _cmi_local_nats(series, cond), scale
+        )
 
-    def cmi_discrete_ansb_global(self, series_args, cond_args, n):
+    def cmi_discrete_miller_madow_global(self, series_args, cond_args):
+        series = self._series_values(series_args)
+        cond = self._group_rows(cond_args)
+        return _cmi_generic_global_nats(series, cond, "miller_madow")
+
+    def cmi_discrete_miller_madow_local(
+        self, series_args, cond_args, local_address, scale
+    ):
+        series = self._series_values(series_args)
+        cond = self._group_rows(cond_args)
+        return self._write_cmi_local(series, cond, local_address, scale, "miller_madow")
+
+    def cmi_discrete_shrink_global(self, series_args, cond_args):
+        series = self._series_values(series_args)
+        cond = self._group_rows(cond_args)
+        local = _cmi_generic_local_nats(series, cond, "shrink")
+        return sum(local) / len(local)
+
+    def cmi_discrete_shrink_local(self, series_args, cond_args, local_address, scale):
+        series = self._series_values(series_args)
+        cond = self._group_rows(cond_args)
+        return self._write_cmi_local(series, cond, local_address, scale, "shrink")
+
+    def cmi_discrete_grassberger_global(self, series_args, cond_args):
+        series = self._series_values(series_args)
+        cond = self._group_rows(cond_args)
+        return _cmi_generic_global_nats(series, cond, "grassberger")
+
+    def cmi_discrete_grassberger_local(
+        self, series_args, cond_args, local_address, scale
+    ):
+        series = self._series_values(series_args)
+        cond = self._group_rows(cond_args)
+        return self._write_cmi_local(series, cond, local_address, scale, "grassberger")
+
+    def cmi_discrete_zhang_global(self, series_args, cond_args):
+        series = self._series_values(series_args)
+        cond = self._group_rows(cond_args)
+        return _cmi_generic_global_nats(series, cond, "zhang")
+
+    def cmi_discrete_zhang_local(self, series_args, cond_args, local_address, scale):
+        series = self._series_values(series_args)
+        cond = self._group_rows(cond_args)
+        return self._write_cmi_local(series, cond, local_address, scale, "zhang")
+
+    def cmi_discrete_bonachela_global(self, series_args, cond_args):
+        return 1.0
+
+    def cmi_discrete_chao_shen_global(self, series_args, cond_args):
+        series = self._series_values(series_args)
+        cond = self._group_rows(cond_args)
+        return _cmi_generic_global_nats(series, cond, "chao_shen")
+
+    def cmi_discrete_ansb_global(self, series_args, cond_args):
         self.cmi_ansb_calls += 1
         series = self._series_values(series_args)
-        cond = self._descriptor_values(cond_args)
+        cond = self._group_rows(cond_args)
         return 0.5, _space_unique_counts(series, cond)
 
-    def cmi_discrete_chao_wang_jost_global(self, series_args, cond_args, n):
+    def cmi_discrete_chao_wang_jost_global(self, series_args, cond_args):
         self.cmi_cwj_calls += 1
         series = self._series_values(series_args)
-        cond = self._descriptor_values(cond_args)
+        cond = self._group_rows(cond_args)
         return 1.75, _space_singleton_stats(series, cond)
 
     def cmi_discrete_bayes_global(
-        self, series_args, cond_args, n, alpha_kind, alpha_value, k_override
+        self, series_args, cond_args, alpha_kind, alpha_value, k_override
     ):
         self.cmi_bayes_calls += 1
         self.cmi_bayes_args = (alpha_kind, alpha_value, k_override)
         return 2.5
-
-    # --- Flat MI/CMI adapter API ---
-    def mi_discrete_mle(self, data_ptrs, n, local_ptr):
-        self.legacy_mi_calls += 1
-        series = [self._codes(ptr, n) for ptr in data_ptrs]
-        self._write_local(local_ptr, n, _mi_local_nats(series))
-        return _mi_nats(series)
-
-    def cmi_discrete_mle(self, data_ptrs, cond_ptr, n, local_ptr):
-        self.legacy_cmi_calls += 1
-        series = [self._codes(ptr, n) for ptr in data_ptrs]
-        cond = self._codes(cond_ptr, n)
-        self._write_local(local_ptr, n, _cmi_local_nats(series, cond))
-        return _cmi_nats(series, cond)

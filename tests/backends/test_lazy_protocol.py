@@ -113,7 +113,6 @@ class PrepSpy:
             return original_factorize(*args, **kwargs)
 
         monkeypatch.setattr(common, "factorize_discrete", counted_factorize)
-        monkeypatch.setattr(mi_adapter, "factorize_discrete", counted_factorize)
 
         original_unique = data_module.unique
 
@@ -510,11 +509,6 @@ def test_mi_cmi_new_protocol_global_and_local(monkeypatch, native):
         cmi_global_ref = cmi_ref.global_val()
         cmi_local_ref = cmi_ref.local_vals()
 
-    monkeypatch.setattr(
-        mi_adapter,
-        "_contains_nan",
-        lambda *args, **kwargs: pytest.fail("legacy _contains_nan called"),
-    )
     spy = PrepSpy(monkeypatch)
     with im.backend("auto"):
         mi_global = im.estimator(MI_X, MI_Y, measure="mi", approach="discrete")
@@ -566,7 +560,7 @@ def test_mi_cmi_new_protocol_global_and_local(monkeypatch, native):
     assert mi_both.res_global == first
 
 
-def test_mi_float_nan_and_unsupported_inputs_preserve_legacy_path(native, caplog):
+def test_mi_unsupported_label_dtypes_fall_back_with_descriptor_warning(native, caplog):
     x = array([1.0, float("nan"), 2.0, 1.0])
     y = array([1.0, 2.0, 2.0, 1.0])
     with im.backend("python"), caplog.at_level("WARNING"):
@@ -578,13 +572,20 @@ def test_mi_float_nan_and_unsupported_inputs_preserve_legacy_path(native, caplog
     assert_allclose(value, expected, equal_nan=True)
     assert auto.backend_used == "python"
     assert native.mi_global_calls == 0
-    assert any(
-        "NaN labels are not supported" in record.message for record in caplog.records
-    )
+    warnings_found = [
+        record.getMessage()
+        for record in caplog.records
+        if "does not support label dtype" in record.getMessage()
+    ]
+    assert len(warnings_found) == 1
+    assert "Encode categorical labels as integers" in warnings_found[0]
+    assert "NaN" not in warnings_found[0]
 
     with (
         im.backend("rust"),
-        pytest.raises(UnsupportedBackendOperationError),
+        pytest.raises(
+            UnsupportedBackendOperationError, match="does not support label dtype"
+        ),
     ):
         im.estimator(x, y, measure="mi", approach="discrete").global_val()
 
@@ -592,13 +593,24 @@ def test_mi_float_nan_and_unsupported_inputs_preserve_legacy_path(native, caplog
     object_y = array([1, 1, 2, 2], dtype=object)
     with im.backend("python"):
         object_expected = im.mutual_information(object_x, object_y, approach="discrete")
-    with im.backend("rust"):
+    caplog.clear()
+    with im.backend("auto"), caplog.at_level("WARNING"):
         object_est = im.estimator(object_x, object_y, measure="mi", approach="discrete")
         object_value = object_est.global_val()
     assert object_value == pytest.approx(object_expected)
-    assert object_est.backend_used == "rust"
+    assert object_est.backend_used == "python"
     assert native.mi_global_calls == 0
-    assert native.legacy_mi_calls == 1
+    assert any(
+        "does not support label dtype" in record.getMessage()
+        for record in caplog.records
+    )
+    with (
+        im.backend("rust"),
+        pytest.raises(
+            UnsupportedBackendOperationError, match="does not support label dtype"
+        ),
+    ):
+        im.estimator(object_x, object_y, measure="mi", approach="discrete").global_val()
 
 
 def _array_with_fake_dtype(kind, itemsize):
@@ -886,7 +898,7 @@ def test_mi_and_cmi_ansb_warning_metadata_and_undefined(monkeypatch, native, cap
     class BadTupleNative(FakeLazyNative):
         CAPABILITIES = ("mi.discrete.ansb.global",)
 
-        def mi_discrete_ansb_global(self, series_args, n):
+        def mi_discrete_ansb_global(self, series_args):
             return 1.0
 
     monkeypatch.setattr(common, "load_native", lambda: BadTupleNative())
@@ -898,11 +910,6 @@ def test_mi_and_cmi_ansb_warning_metadata_and_undefined(monkeypatch, native, cap
 
 
 def test_bayes_mi_and_cross_argument_plumbing(monkeypatch, native):
-    monkeypatch.setattr(
-        mi_adapter,
-        "_contains_nan",
-        lambda *args, **kwargs: pytest.fail("legacy _contains_nan called"),
-    )
     spy = PrepSpy(monkeypatch)
     with im.backend("rust"):
         mi_bayes = im.estimator(
@@ -1864,7 +1871,8 @@ def test_mi_cmi_protocol_helper_edges():
     empty = SimpleNamespace(data=(), base="e")
     assert mi_adapter._prepare_mi_series(empty, False) is NOT_APPLICABLE
     nonarrays = SimpleNamespace(data=([1, 2], [3, 4]), base="e")
-    assert mi_adapter._prepare_mi_series(nonarrays, False) is NOT_APPLICABLE
+    rejection = mi_adapter._prepare_mi_series(nonarrays, False)
+    assert isinstance(rejection, DescriptorRejection)
 
     bad_base = SimpleNamespace(
         data=(array([1, 2], dtype=int64), array([1, 2], dtype=int64)),
@@ -1876,7 +1884,9 @@ def test_mi_cmi_protocol_helper_edges():
         data=(array([1, 2], dtype=int64), array([1, 2, 3], dtype=int64)),
         base="e",
     )
-    assert mi_adapter._prepare_mi_series(mismatched, False) is NOT_APPLICABLE
+    rejection = mi_adapter._prepare_mi_series(mismatched, False)
+    assert isinstance(rejection, DescriptorRejection)
+    assert "equally sized arrays" in rejection.reason
 
     prepared_bad = SimpleNamespace(
         data=(array([1.0, 2.0]), array([1.0, 2.0])),
@@ -1884,7 +1894,9 @@ def test_mi_cmi_protocol_helper_edges():
         alpha="jeffrey",
         K=None,
     )
-    assert mi_adapter._prepare_bayes_mi(prepared_bad, False) is NOT_APPLICABLE
+    rejection = mi_adapter._prepare_mi_series(prepared_bad, False)
+    assert isinstance(rejection, DescriptorRejection)
+    assert "does not support label dtype" in rejection.reason
 
     params_bad = SimpleNamespace(
         data=(array([1, 2], dtype=int64), array([1, 2], dtype=int64)),
@@ -1893,9 +1905,6 @@ def test_mi_cmi_protocol_helper_edges():
         K=None,
     )
     assert mi_adapter._prepare_bayes_mi(params_bad, False) is NOT_APPLICABLE
-
-    with pytest.raises(ValueError, match="Unknown discrete MI/CMI approach"):
-        mi_adapter._legacy_mi_cmi_adapter("unknown", False)
 
 
 @pytest.mark.parametrize("n_arrays", [1, 3])
