@@ -101,12 +101,7 @@ class BaseDiscreteMIEstimator(DiscreteMIMixin, ABC):
         return len(cond), asarray(cond)
 
     def _set_cond(self, cond):
-        if isinstance(cond, tuple):
-            self._cond_raw = cond
-        elif isinstance(cond, ndarray):
-            self._cond_raw = cond
-        else:
-            self._cond_raw = asarray(cond)
+        self._cond_raw = cond
         self._cond_cache = None
 
     @property

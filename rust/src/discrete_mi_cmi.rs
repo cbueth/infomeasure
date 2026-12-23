@@ -84,11 +84,6 @@ pub(crate) const CAPABILITIES: &[&str] = &[
 ];
 
 fn normalize_groups(groups: &[RawGroup]) -> PyResult<(Vec<NormalizedCodes<'static>>, usize)> {
-    if groups.is_empty() {
-        return Err(PyValueError::new_err(
-            "At least one data buffer is required.",
-        ));
-    }
     let rows = groups[0].rows;
     if groups.iter().any(|group| group.rows != rows) {
         return Err(PyValueError::new_err(

@@ -828,9 +828,6 @@ class ConditionalMutualInformationEstimator(
     def _prepare_condition(self, cond):
         return len(cond), cond
 
-    def _condition_length(self, cond):
-        return self._prepare_condition(cond)[0]
-
     def _set_cond(self, cond):
         self.cond = asarray(cond)
 

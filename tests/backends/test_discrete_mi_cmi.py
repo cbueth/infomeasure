@@ -1935,3 +1935,349 @@ def test_cmi_mle_list_of_lists_condition_preserves_python_error(require_native):
         ),
     ):
         _native_estimator("cmi", "discrete", arrays, cond=cond, base=2).global_val()
+
+
+def test_raw_data_and_condition_helper_edges():
+    assert discrete_mi_cmi._raw_data_arrays(SimpleNamespace()) is None
+    assert discrete_mi_cmi._raw_data_arrays(SimpleNamespace(data=[1, 2])) == (1, 2)
+    raw = (array([1, 2], dtype=int64),)
+    assert (
+        discrete_mi_cmi._raw_data_arrays(
+            SimpleNamespace(_native_raw_inputs=lambda: raw)
+        )
+        is raw
+    )
+    cond = array([0, 1], dtype=int64)
+    assert discrete_mi_cmi._raw_cond(SimpleNamespace(cond=cond)) is cond
+    assert (
+        discrete_mi_cmi._raw_cond(SimpleNamespace(_native_cond_input=lambda: cond))
+        is cond
+    )
+    assert discrete_mi_cmi._array_rows(()) == 0
+    assert discrete_mi_cmi._array_rows((array([1, 2, 3]),)) == 3
+    assert discrete_mi_cmi._array_rows(array([1, 2])) == 2
+    assert discrete_mi_cmi._condition_ndim((array([1]),)) is None
+    assert discrete_mi_cmi._condition_ndim(array([[1, 2]])) == 2
+    assert discrete_mi_cmi._condition_ndim([1, 2]) is None
+
+
+def test_missing_observations_reason_helper_edges():
+    class RawNone:
+        @staticmethod
+        def _native_raw_inputs():
+            return None
+
+    expected = (
+        "Native discrete estimator requires observations, not counts or probabilities."
+    )
+    assert discrete_mi_cmi._missing_observations_reason(RawNone()) == expected
+    assert discrete_mi_cmi._missing_observations_reason(SimpleNamespace()) == expected
+
+
+def test_validate_mi_and_cmi_helper_rejections():
+    raw_pair = (array([1, 2], dtype=int64), array([1, 2], dtype=int64))
+    raw_one = (array([1, 2], dtype=int64),)
+
+    bad_base = SimpleNamespace(base=0, _native_raw_inputs=lambda: raw_pair)
+    assert discrete_mi_cmi._validate_mi(bad_base) == (
+        "Native discrete mutual information requires a positive base other than 1."
+    )
+    one_array = SimpleNamespace(base="e", _native_raw_inputs=lambda: raw_one)
+    assert discrete_mi_cmi._validate_mi(one_array) == (
+        "Native discrete mutual information requires at least two data arrays."
+    )
+    missing = SimpleNamespace(base="e", _native_raw_inputs=lambda: None)
+    assert discrete_mi_cmi._validate_mi(missing) == (
+        "Native discrete estimator requires observations, not counts or probabilities."
+    )
+    assert discrete_mi_cmi._validate_dedicated_mi(bad_base) == (
+        "Native discrete mutual information requires a positive base other than 1."
+    )
+    mixed = SimpleNamespace(
+        base="e",
+        _native_raw_inputs=lambda: (
+            array([1, 2], dtype=int64),
+            array([[1, 2], [3, 4]], dtype=int64),
+        ),
+    )
+    assert "mixed one-dimensional" in discrete_mi_cmi._validate_dedicated_mi(mixed)
+
+    assert discrete_mi_cmi._validate_cmi(bad_base) == (
+        "Native discrete conditional mutual information requires a positive base "
+        "other than 1."
+    )
+    cmi_missing = SimpleNamespace(base="e", _native_raw_inputs=lambda: None)
+    assert discrete_mi_cmi._validate_cmi(cmi_missing) == (
+        "Native discrete estimator requires observations, not counts or probabilities."
+    )
+    cmi_one = SimpleNamespace(base="e", _native_raw_inputs=lambda: raw_one)
+    assert discrete_mi_cmi._validate_cmi(cmi_one) == (
+        "Native discrete conditional mutual information requires exactly two "
+        "data arrays plus the conditioning data."
+    )
+    cmi_no_cond = SimpleNamespace(
+        base="e",
+        _native_raw_inputs=lambda: raw_pair,
+        _native_cond_input=lambda: None,
+    )
+    assert discrete_mi_cmi._validate_cmi(cmi_no_cond) == (
+        "Native discrete conditional mutual information requires conditioning data."
+    )
+    cmi_list_2d = SimpleNamespace(
+        base="e",
+        _native_raw_inputs=lambda: raw_pair,
+        _cond_joint_supported=False,
+        _native_cond_input=lambda: array([[0, 0], [1, 1]], dtype=int64),
+    )
+    assert discrete_mi_cmi._validate_cmi(cmi_list_2d) == (
+        "Native discrete conditional mutual information requires a "
+        "one-dimensional conditioning variable."
+    )
+
+
+def test_validate_miller_madow_cmi_helper_edges():
+    raw_pair = (array([1, 2], dtype=int64), array([1, 2], dtype=int64))
+    valid = SimpleNamespace(
+        base="e",
+        _native_raw_inputs=lambda: raw_pair,
+        _native_cond_input=lambda: array([0, 1], dtype=int64),
+    )
+    assert discrete_mi_cmi._validate_miller_madow_cmi(valid) is None
+    bad_base = SimpleNamespace(
+        base=0,
+        _native_raw_inputs=lambda: raw_pair,
+        _native_cond_input=lambda: array([0, 1], dtype=int64),
+    )
+    assert discrete_mi_cmi._validate_miller_madow_cmi(bad_base) == (
+        "Native discrete conditional mutual information requires a positive base "
+        "other than 1."
+    )
+    cond_2d = SimpleNamespace(
+        base="e",
+        _native_raw_inputs=lambda: raw_pair,
+        _native_cond_input=lambda: array([[0, 0], [1, 1]], dtype=int64),
+    )
+    assert discrete_mi_cmi._validate_miller_madow_cmi(cond_2d) == (
+        "Native discrete Miller-Madow conditional mutual information requires a "
+        "one-dimensional conditioning variable."
+    )
+    cond_tuple = SimpleNamespace(
+        base="e",
+        _native_raw_inputs=lambda: raw_pair,
+        _native_cond_input=lambda: (array([0, 1], dtype=int64),),
+    )
+    assert discrete_mi_cmi._validate_miller_madow_cmi(cond_tuple) == (
+        "Native discrete Miller-Madow conditional mutual information requires a "
+        "one-dimensional conditioning variable."
+    )
+
+
+def test_bayes_validation_helper_edges():
+    raw_pair = (array([1, 2], dtype=int64), array([1, 2], dtype=int64))
+    cond = array([0, 1], dtype=int64)
+
+    def make(**attrs):
+        base = {
+            "base": "e",
+            "_native_raw_inputs": lambda: raw_pair,
+            "_native_cond_input": lambda: cond,
+            "alpha": "jeffrey",
+            "K": None,
+        }
+        base.update(attrs)
+        return SimpleNamespace(**base)
+
+    params, reason = discrete_mi_cmi._bayes_parameters(make(), True)
+    assert params is not None
+    assert reason is None
+    no_cond = SimpleNamespace(
+        base="e",
+        _native_raw_inputs=lambda: raw_pair,
+        alpha="jeffrey",
+        K=None,
+        _native_cond_input=lambda: None,
+    )
+    params, reason = discrete_mi_cmi._bayes_parameters(no_cond, True)
+    assert params is not None
+    assert reason is None
+    huge_alpha = SimpleNamespace(
+        base="e",
+        _native_raw_inputs=lambda: raw_pair,
+        alpha=10**400,
+        K=None,
+    )
+    params, reason = discrete_mi_cmi._bayes_parameters(huge_alpha, False)
+    assert params is None
+    assert "cannot represent this alpha in f64" in reason
+
+    bad_base = make(base=0)
+    assert "positive base" in discrete_mi_cmi._validate_bayes_mi(bad_base)
+    assert "positive base" in discrete_mi_cmi._validate_bayes_cmi(bad_base)
+    negative_alpha = make(alpha=-1)
+    assert "finite non-negative numeric alpha" in (
+        discrete_mi_cmi._validate_bayes_mi(negative_alpha)
+    )
+    assert "finite non-negative numeric alpha" in (
+        discrete_mi_cmi._validate_bayes_cmi(negative_alpha)
+    )
+
+
+def test_prepare_mi_series_condition_and_bayes_edges():
+    raw_pair = (array([1, 2], dtype=int64), array([1, 2], dtype=int64))
+    raw_none = SimpleNamespace(base="e", _native_raw_inputs=lambda: None)
+    assert (
+        discrete_mi_cmi._prepare_mi_series(raw_none, False)
+        is discrete_mi_cmi.NOT_APPLICABLE
+    )
+    cmi_no_cond = SimpleNamespace(
+        base="e",
+        data=raw_pair,
+        _native_cond_input=lambda: None,
+    )
+    assert (
+        discrete_mi_cmi._prepare_mi_series(cmi_no_cond, True)
+        is discrete_mi_cmi.NOT_APPLICABLE
+    )
+    cmi_bad_data = SimpleNamespace(
+        base="e",
+        data=(array([1.0, 2.0]), array([1, 2], dtype=int64)),
+        cond=array([0, 1], dtype=int64),
+    )
+    rejection = discrete_mi_cmi._prepare_mi_series(cmi_bad_data, True)
+    assert isinstance(rejection, DescriptorRejection)
+    assert "does not support label dtype" in rejection.reason
+    cmi_bad_cond = SimpleNamespace(
+        base="e",
+        data=raw_pair,
+        cond=array([0.0, 1.0]),
+    )
+    rejection = discrete_mi_cmi._prepare_mi_series(cmi_bad_cond, True)
+    assert isinstance(rejection, DescriptorRejection)
+    assert "does not support label dtype" in rejection.reason
+    cmi_mismatch = SimpleNamespace(
+        base="e",
+        data=raw_pair,
+        cond=array([0, 1, 2], dtype=int64),
+    )
+    rejection = discrete_mi_cmi._prepare_mi_series(cmi_mismatch, True)
+    assert isinstance(rejection, DescriptorRejection)
+    assert "equally sized arrays" in rejection.reason
+
+    bayes_not_prepared = SimpleNamespace(
+        base="e",
+        data=(array([1, 2], dtype=int64),),
+        alpha="jeffrey",
+        K=None,
+    )
+    assert (
+        discrete_mi_cmi._prepare_bayes_mi(bayes_not_prepared, False)
+        is discrete_mi_cmi.NOT_APPLICABLE
+    )
+
+
+def test_discrete_cmi_condition_validation_errors():
+    data_x = array([0, 1, 0, 1], dtype=int64)
+    data_y = array([0, 1, 1, 0], dtype=int64)
+    cond_3d = array([[[0], [0]], [[1], [1]], [[0], [0]], [[1], [1]]], dtype=int64)
+    with pytest.raises(ValueError, match="numpy array or tuple of arrays"):
+        im.estimator(data_x, data_y, measure="cmi", approach="discrete", cond=())
+    with pytest.raises(ValueError, match="1D or 2D"):
+        im.estimator(
+            data_x,
+            data_y,
+            measure="cmi",
+            approach="discrete",
+            cond=(array([0, 1, 0, 1], dtype=int64), cond_3d),
+        )
+    with pytest.raises(ValueError, match="1D or 2D"):
+        im.estimator(data_x, data_y, measure="cmi", approach="discrete", cond=cond_3d)
+    with pytest.raises(ValueError, match="All elements of a joint random variable"):
+        im.estimator(
+            data_x,
+            data_y,
+            measure="cmi",
+            approach="discrete",
+            cond=(
+                array([0, 1, 0, 1], dtype=int64),
+                array([0, 1, 0], dtype=int64),
+            ),
+        )
+
+
+def test_discrete_cmi_condition_property_setter_and_dtype_helpers():
+    data_x = array([0, 1, 0, 1], dtype=int64)
+    data_y = array([0, 1, 1, 0], dtype=int64)
+    estimator = im.estimator(
+        data_x,
+        data_y,
+        measure="cmi",
+        approach="discrete",
+        cond=array([0, 0, 1, 1], dtype=int64),
+    )
+    estimator.cond = [1.0, 2.0, 1.0, 2.0]
+    assert_close(estimator.cond, array([1.0, 2.0, 1.0, 2.0]))
+    assert str(estimator._conditional_float_dtype()) == "float64"
+    estimator.cond = [1, 2, 1, 2]
+    assert estimator._native_cond_input() == [1, 2, 1, 2]
+    assert estimator._conditional_float_dtype() is None
+
+    mi_estimator = im.estimator(data_x, data_y, measure="mi", approach="discrete")
+    with pytest.raises(AttributeError, match="Conditional data is not available"):
+        _ = mi_estimator.cond
+    assert not hasattr(mi_estimator, "cond")
+
+
+@pytest.mark.parametrize("approach", ["discrete", "miller_madow"])
+def test_discrete_mi_float_array_warnings_pure(caplog, approach):
+    data_x = array([1.0, 2.0, 1.0, 2.0], dtype=float64)
+    data_y = array([1, 2, 1, 2], dtype=int64)
+    with caplog.at_level(logging.WARNING):
+        im.estimator(data_x, data_y, measure="mi", approach=approach)
+    assert any(
+        "The data looks like a float array" in message
+        for message in _warning_messages(caplog)
+    )
+    caplog.clear()
+    cond = array([1.0, 2.0, 1.0, 2.0, 1.0, 2.0, 1.0, 2.0], dtype=float64)
+    with caplog.at_level(logging.WARNING):
+        im.estimator(MI_X, MI_Y, measure="cmi", approach=approach, cond=cond)
+    assert any(
+        "The conditional data looks like a float array" in message
+        for message in _warning_messages(caplog)
+    )
+
+
+@pytest.mark.parametrize("group_stats", [[(1, 2, 3)], [1]])
+def test_mi_chao_wang_jost_invalid_native_metadata(monkeypatch, group_stats):
+    class BadCwjNative(FakeLazyNative):
+        CAPABILITIES = ("mi.discrete.chao_wang_jost.global",)
+
+        def mi_discrete_chao_wang_jost_global(self, series_args):
+            return 1.0, group_stats
+
+    monkeypatch.setattr(common, "load_native", lambda: BadCwjNative())
+    with (
+        im.backend("rust"),
+        pytest.raises(RuntimeError, match=r"\(f1, f2\) pairs"),
+    ):
+        im.estimator(MI_X, MI_Y, measure="mi", approach="chao_wang_jost").global_val()
+
+
+def test_direct_series_container_validation(require_native):
+    x = array(MI_X, dtype=int64)
+    y = array(MI_Y, dtype=int64)
+    group_x = _descriptor_wire(x)
+    group_y = _descriptor_wire(y)
+    expected = _reference("mi", "discrete", (x, y), base=np_e)
+    assert_close(
+        require_native.mi_discrete_mle_global([group_x, group_y]),
+        expected,
+    )
+    with pytest.raises(ValueError, match="At least one data buffer"):
+        require_native.mi_discrete_mle_global(())
+    with pytest.raises(ValueError, match="At least one data buffer"):
+        require_native.mi_discrete_mle_global([])
+    with pytest.raises(ValueError, match="tuple or list of variable groups"):
+        require_native.mi_discrete_mle_global(123)
+    with pytest.raises(ValueError, match="descriptor"):
+        require_native.mi_discrete_mle_global([123])

@@ -436,13 +436,7 @@ class DiscreteMIMixin:
                 "for the mutual information estimation."
             )
         getter = getattr(self, "_conditional_float_dtype", None)
-        if getter is not None:
-            float_dtype = getter()
-        elif hasattr(self, "cond"):
-            cond = self.cond
-            float_dtype = cond.dtype if cond.dtype.kind == "f" else None
-        else:
-            float_dtype = None
+        float_dtype = getter() if getter is not None else None
         if float_dtype is not None:
             logger.warning(
                 "The conditional data looks like a float array ("
