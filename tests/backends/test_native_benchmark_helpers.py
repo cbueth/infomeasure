@@ -243,6 +243,101 @@ def test_build_entropy_direct_uses_final_wire_scale_and_returns_values(
     assert local_call[2] != 0
 
 
+class _RecordingMiCmiDirectNative:
+    def __init__(self):
+        self.calls = []
+
+    def mi_discrete_mle_global(self, series_args):
+        self.calls.append(("mi_global", series_args))
+        return 1.5
+
+    def mi_discrete_mle_local(self, series_args, local_address, scale):
+        self.calls.append(("mi_local", series_args, local_address, scale))
+        return 2.5
+
+    def cmi_discrete_mle_global(self, series_args, cond_args):
+        self.calls.append(("cmi_global", series_args, cond_args))
+        return 3.5
+
+    def cmi_discrete_mle_local(self, series_args, cond_args, local_address, scale):
+        self.calls.append(("cmi_local", series_args, cond_args, local_address, scale))
+        return 4.5
+
+
+@pytest.mark.parametrize(
+    "intent,expected_result,call_names,local_calls_count",
+    [
+        ("global", 1.5, ("mi_global",), 0),
+        ("local_first", 2.5, ("mi_local",), 1),
+        ("global_then_local", 1.5, ("mi_global", "mi_local"), 1),
+    ],
+)
+def test_build_mi_direct_uses_descriptor_abi(
+    benchmark, intent, expected_result, call_names, local_calls_count
+):
+    x = benchmark.np.array([0, 1, 0, 1], dtype=benchmark.np.int32)
+    y = benchmark.np.array([0, 1, 1, 0], dtype=benchmark.np.int64)
+    arrays = [x, y]
+    case = benchmark.BenchmarkCase(
+        measure="mutual_information",
+        approach="mle",
+        intent=intent,
+        n=len(x),
+        dtype="int32",
+        alphabet=2,
+    )
+    native = _RecordingMiCmiDirectNative()
+    direct = benchmark.build_direct_callable(native, case, arrays)
+
+    assert direct() == pytest.approx(expected_result)
+    assert tuple(call[0] for call in native.calls) == call_names
+    series_wire = tuple(benchmark._descriptor_group(array) for array in arrays)
+    assert all(call[1] == series_wire for call in native.calls)
+    local_calls = [call for call in native.calls if call[0].endswith("_local")]
+    assert len(local_calls) == local_calls_count
+    for call in local_calls:
+        assert call[-2] != 0
+        assert call[-1] == 1.0
+
+
+@pytest.mark.parametrize(
+    "intent,expected_result,call_names,local_calls_count",
+    [
+        ("global", 3.5, ("cmi_global",), 0),
+        ("local_first", 4.5, ("cmi_local",), 1),
+        ("global_then_local", 3.5, ("cmi_global", "cmi_local"), 1),
+    ],
+)
+def test_build_cmi_direct_uses_descriptor_abi(
+    benchmark, intent, expected_result, call_names, local_calls_count
+):
+    x = benchmark.np.array([0, 1, 0, 1], dtype=benchmark.np.int32)
+    y = benchmark.np.array([0, 1, 1, 0], dtype=benchmark.np.int64)
+    cond = benchmark.np.array([0, 0, 1, 1], dtype=benchmark.np.int64)
+    arrays = [x, y, cond]
+    case = benchmark.BenchmarkCase(
+        measure="conditional_mutual_information",
+        approach="mle",
+        intent=intent,
+        n=len(x),
+        dtype="int32",
+        alphabet=2,
+    )
+    native = _RecordingMiCmiDirectNative()
+    direct = benchmark.build_direct_callable(native, case, arrays)
+
+    assert direct() == pytest.approx(expected_result)
+    assert tuple(call[0] for call in native.calls) == call_names
+    series_wire = tuple(benchmark._descriptor_group(array) for array in arrays[:2])
+    cond_wire = benchmark._descriptor_group(arrays[2])
+    assert all(call[1] == series_wire and call[2] == cond_wire for call in native.calls)
+    local_calls = [call for call in native.calls if call[0].endswith("_local")]
+    assert len(local_calls) == local_calls_count
+    for call in local_calls:
+        assert call[-2] != 0
+        assert call[-1] == 1.0
+
+
 def test_loglog_slope_fits_power_law_flat_and_invalid_points(benchmark):
     power_law = [
         (1.0, 3.0),
@@ -345,7 +440,12 @@ def test_case_matrix_includes_required_scenarios_and_aliases(benchmark):
     assert all(
         {case.approach for case in full if case.measure == measure}
         == set(benchmark.ENTROPY_APPROACHES)
-        for measure in ("entropy", *benchmark.PLANNED_MEASURES)
+        for measure in (
+            "entropy",
+            "mutual_information",
+            "conditional_mutual_information",
+            *benchmark.PLANNED_MEASURES,
+        )
     )
     assert {case.dtype for case in full} >= set(benchmark.DTYPE_SCENARIOS)
     assert benchmark.HIGH_CARDINALITY_ALPHABET in {case.alphabet for case in full}
@@ -502,3 +602,54 @@ def test_time_callable_timing_smoke(benchmark):
     assert summary["p10_s"] <= summary["median_s"]
     assert summary["median_s"] <= summary["p90_s"]
     assert len(summary["samples_s"]) == 2
+
+
+@pytest.mark.parametrize(
+    "measure", ["mutual_information", "conditional_mutual_information"]
+)
+@pytest.mark.parametrize(
+    "intent,expected_local_lengths_match,expected_local_values_match",
+    [
+        ("global", None, None),
+        ("global_then_local", True, True),
+    ],
+)
+def test_benchmark_quick_stats_shrink_matches_python(
+    benchmark,
+    require_native,
+    measure,
+    intent,
+    expected_local_lengths_match,
+    expected_local_values_match,
+):
+    import infomeasure as im
+
+    case = benchmark.BenchmarkCase(
+        measure=measure,
+        approach="shrink",
+        intent=intent,
+        n=256,
+        dtype="int64",
+        alphabet=4,
+    )
+    result = benchmark.run_case(
+        case,
+        im_module=im,
+        native=require_native,
+        capabilities=frozenset(require_native.CAPABILITIES),
+        native_backend="rust",
+        warmup=0,
+        repeats=1,
+        min_repeat_seconds=0.0,
+        max_batch=1,
+        gc_control=False,
+        quick_stats=True,
+        use_direct=False,
+        seed=benchmark.DEFAULT_SEED,
+        skip_exceptions=(),
+    )
+    assert result["status"] == "ok"
+    comparison = result["quick_stats"]["comparison"]
+    assert comparison["global_values_match"] is True
+    assert comparison["local_lengths_match"] is expected_local_lengths_match
+    assert comparison["local_values_match"] is expected_local_values_match
