@@ -1,7 +1,7 @@
 """infomeasure package."""
 
 # Expose most common functions
-__version__ = "0.6.4"
+__version__ = "0.7.0"
 
 from .utils import Config
 from .estimators.functional import (
