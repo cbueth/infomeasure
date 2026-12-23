@@ -39,15 +39,14 @@ Baselines
     for local outputs, one preallocated float64 output buffer.  This is the
     lower-bound baseline that exposes Python adapter/estimator overhead.
     Direct baselines are implemented for the migrated entropy, cross-entropy,
-    MI and CMI entry points; planned TE/CTE direct calls are skipped until their
-    descriptor capabilities exist.
+    MI, CMI, TE and CTE descriptor entry points.
 
 Matrix
 ------
-The harness covers currently supported discrete entropy, cross-entropy, MI
-and CMI cases plus planned TE/CTE cases.  Planned cases are skipped gracefully
-when their migrated ``.global``/``.local`` capabilities are absent from the
-installed native extension.
+The harness covers discrete entropy, cross-entropy, MI, CMI, TE and CTE cases
+for all migrated non-NSB approaches.  Cases are skipped gracefully when their
+migrated ``.global``/``.local`` capabilities are absent from the installed
+native extension.
 Dtype scenarios include int32/int64, negative labels, sparse/wide labels,
 bool, strided views, unsupported fallback labels, and mixed-dtype multi-input
 cases.  Intents are ``global``, ``local``, ``local_first``, and
@@ -103,16 +102,18 @@ ENTROPY_APPROACHES = LOCAL_APPROACHES + (
     "ansb",
 )
 CROSS_APPROACHES = ("mle", "miller_madow", "bayes")
-PLANNED_MEASURES = (
+TRANSFER_MEASURES = (
     "transfer_entropy",
     "conditional_transfer_entropy",
 )
+# Kept empty: all discrete measure families now use the descriptor ABI.
+PLANNED_MEASURES = ()
 MEASURES = (
     "entropy",
     "cross_entropy",
     "mutual_information",
     "conditional_mutual_information",
-) + PLANNED_MEASURES
+) + TRANSFER_MEASURES
 MEASURE_FAMILIES = {
     "entropy": "entropy.discrete",
     "cross_entropy": "cross_entropy.discrete",
@@ -126,7 +127,7 @@ MEASURE_APPROACHES = {
     "cross_entropy": CROSS_APPROACHES,
     "mutual_information": ENTROPY_APPROACHES,
     "conditional_mutual_information": ENTROPY_APPROACHES,
-    **{measure: ENTROPY_APPROACHES for measure in PLANNED_MEASURES},
+    **{measure: ENTROPY_APPROACHES for measure in TRANSFER_MEASURES},
 }
 APPROACH_KWARGS = {
     approach: {}
@@ -472,28 +473,37 @@ def _smoke_cases() -> list[BenchmarkCase]:
         arity=4,
     )
 
-    # Planned TE/CTE cases: skip cleanly until descriptor capabilities exist.
-    add(
-        measure="transfer_entropy",
-        approach="mle",
-        intent="global",
-        n=256,
-        alphabet=4,
-    )
-    add(
-        measure="transfer_entropy",
-        approach="miller_madow",
-        intent="global",
-        n=256,
-        alphabet=4,
-    )
-    add(
-        measure="conditional_transfer_entropy",
-        approach="mle",
-        intent="global",
-        n=256,
-        alphabet=4,
-    )
+    # Active TE/CTE cases (all approaches, local intents and dtype matrix).
+    for measure in TRANSFER_MEASURES:
+        for approach in ENTROPY_APPROACHES:
+            kwargs = APPROACH_KWARGS[approach]
+            add(
+                measure=measure,
+                approach=approach,
+                intent="global",
+                n=256,
+                alphabet=4,
+                kwargs=kwargs,
+            )
+            if approach in LOCAL_APPROACHES:
+                for intent in LOCAL_INTENTS:
+                    add(
+                        measure=measure,
+                        approach=approach,
+                        intent=intent,
+                        n=256,
+                        alphabet=4,
+                        kwargs=kwargs,
+                    )
+        for dtype in MULTI_INPUT_DTYPES:
+            add(
+                measure=measure,
+                approach="mle",
+                intent="global",
+                n=1024,
+                dtype=dtype,
+                alphabet=2 if dtype == "bool" else 8,
+            )
 
     # Warning-metadata / degenerate-input cases.
     add(
@@ -521,7 +531,11 @@ def _smoke_cases() -> list[BenchmarkCase]:
         alphabet=4,
         warning_case="disjoint_support",
     )
-    for measure in ("mutual_information", "conditional_mutual_information"):
+    for measure in (
+        "mutual_information",
+        "conditional_mutual_information",
+        *TRANSFER_MEASURES,
+    ):
         add(
             measure=measure,
             approach="chao_wang_jost",
@@ -1131,6 +1145,137 @@ def _build_mi_cmi_direct(
     return both
 
 
+def _te_arrays_after_prop_time(
+    arrays: Sequence[np.ndarray], case: BenchmarkCase
+) -> tuple[np.ndarray, ...]:
+    """Apply the estimator's prop_time/offset view slicing for direct calls."""
+    params = case.te_params_dict
+    prop_time = params.get("prop_time", 0)
+    step_size = int(params.get("step_size", 1))
+    source, dest = arrays[0], arrays[1]
+    if prop_time > 0:
+        source = source[: -prop_time * step_size or None]
+        dest = dest[prop_time * step_size :]
+    elif prop_time < 0:
+        source = source[-prop_time * step_size :]
+        dest = dest[: prop_time * step_size or None]
+    return (source, dest, *arrays[2:])
+
+
+def _transfer_direct_call(
+    native: Any,
+    case: BenchmarkCase,
+    base_args: tuple[Any, ...],
+    *,
+    family: str,
+    local_length: int,
+) -> Callable[[], Any]:
+    approach = case.approach
+    prefix = f"{family}_discrete_{approach}"
+    global_name = f"{prefix}_global"
+    local_name = f"{prefix}_local"
+    if case.intent in ("global", "global_then_local"):
+        global_method = _require_direct_method(native, global_name)
+    else:
+        global_method = getattr(native, global_name, None)
+    local_method = getattr(native, local_name, None)
+
+    global_args = base_args
+    if approach == "bayes":
+        global_args = base_args + _bayes_direct_args(case.kwargs_dict)
+
+    def invoke_global() -> Any:
+        result = global_method(*global_args)
+        if isinstance(result, tuple):
+            return result[0]
+        return result
+
+    if case.intent == "global":
+        return invoke_global
+    if local_method is None:
+        raise DirectBaselineUnavailable(f"native method {local_name} is absent")
+    if local_length <= 0:
+        raise DirectBaselineUnavailable("non-positive direct local output length")
+    local_buffer = np.empty(local_length, dtype=np.float64)
+    local_args = base_args + (int(local_buffer.ctypes.data), 1.0)
+    if case.intent == "global_then_local":
+        write_only = _local_writer(
+            local_method, local_args, local_buffer, derive_global=False
+        )
+
+        def both() -> Any:
+            global_result = invoke_global()
+            write_only()
+            return global_result
+
+        return both
+    if case.intent in ("local", "local_first"):
+        return _local_writer(local_method, local_args, local_buffer, derive_global=True)
+    raise DirectBaselineUnavailable(f"unsupported transfer intent {case.intent!r}")
+
+
+def _build_te_direct(native: Any, case: BenchmarkCase, arrays: Sequence[np.ndarray]):
+    if len(arrays) != 2:
+        raise DirectBaselineUnavailable("TE direct baseline requires source and dest")
+    source, dest = _te_arrays_after_prop_time(arrays, case)
+    source_wire = _descriptor_group(source)
+    dest_wire = _descriptor_group(dest)
+    params = case.te_params_dict
+    src_hist = int(params.get("src_hist_len", 1))
+    dest_hist = int(params.get("dest_hist_len", 1))
+    step = int(params.get("step_size", 1))
+    max_delay = max(src_hist, dest_hist) * step
+    local_length = (len(source) - max_delay + step - 1) // step
+    base_args = (source_wire, dest_wire, src_hist, dest_hist, step)
+    return _transfer_direct_call(
+        native,
+        case,
+        base_args,
+        family="te",
+        local_length=local_length,
+    )
+
+
+def _build_cte_direct(native: Any, case: BenchmarkCase, arrays: Sequence[np.ndarray]):
+    if len(arrays) != 3:
+        raise DirectBaselineUnavailable(
+            "CTE direct baseline requires source, dest and cond"
+        )
+    params = case.te_params_dict
+    if params.get("prop_time", 0) not in (0, None) or params.get("offset", 0) not in (
+        0,
+        None,
+    ):
+        raise DirectBaselineUnavailable(
+            "CTE does not support prop_time/offset view slicing"
+        )
+    source_wire = _descriptor_group(arrays[0])
+    dest_wire = _descriptor_group(arrays[1])
+    cond_wire = _descriptor_group(arrays[2])
+    src_hist = int(params.get("src_hist_len", 1))
+    dest_hist = int(params.get("dest_hist_len", 1))
+    cond_hist = int(params.get("cond_hist_len", 1))
+    step = int(params.get("step_size", 1))
+    max_delay = max(src_hist, dest_hist, cond_hist) * step
+    local_length = (len(arrays[0]) - max_delay + step - 1) // step
+    base_args = (
+        source_wire,
+        dest_wire,
+        cond_wire,
+        src_hist,
+        dest_hist,
+        cond_hist,
+        step,
+    )
+    return _transfer_direct_call(
+        native,
+        case,
+        base_args,
+        family="cte",
+        local_length=local_length,
+    )
+
+
 def build_direct_callable(
     native: Any, case: BenchmarkCase, arrays: Sequence[np.ndarray]
 ) -> Callable[[], Any]:
@@ -1141,9 +1286,12 @@ def build_direct_callable(
         return _build_cross_direct(native, case, arrays)
     if case.measure in ("mutual_information", "conditional_mutual_information"):
         return _build_mi_cmi_direct(native, case, arrays)
+    if case.measure == "transfer_entropy":
+        return _build_te_direct(native, case, arrays)
+    if case.measure == "conditional_transfer_entropy":
+        return _build_cte_direct(native, case, arrays)
     raise DirectBaselineUnavailable(
-        f"binding_direct is not implemented for {case.measure} yet; "
-        "extend build_direct_callable when the migrated ABI lands"
+        f"binding_direct is not implemented for unsupported measure {case.measure!r}"
     )
 
 
