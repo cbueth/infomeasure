@@ -383,6 +383,27 @@ def test_bayes_entropy_parameters_validation_edges(alpha, k_param, n_bound, expe
             "discrete entropy",
             "Native discrete entropy requires a positive base other than 1.",
         ),
+        (
+            10**400,
+            "discrete entropy",
+            "Native discrete entropy requires a positive base other than 1.",
+        ),
+        (
+            10**400,
+            "discrete cross-entropy",
+            "Native discrete cross-entropy requires a positive base other than 1.",
+        ),
+        (
+            10**400,
+            "discrete mutual information",
+            "Native discrete mutual information requires a positive base other than 1.",
+        ),
+        (
+            10**400,
+            "discrete conditional mutual information",
+            "Native discrete conditional mutual information requires a positive base "
+            "other than 1.",
+        ),
     ],
 )
 def test_shared_base_validation(base, measure, expected):
