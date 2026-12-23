@@ -12,7 +12,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
 
 use crate::descriptor::{BufferError, NumericDType, RawDescriptor, RawGroup};
-use crate::output::{OutputError, write_scaled_local_slice};
+use crate::output::{OutputError, mean_or_nan, write_scaled_local_slice};
 use crate::raw_buffer::{
     EncodeOptions, NormalizedCodes, normalize_groups_independent, normalize_groups_shared,
 };
@@ -107,6 +107,39 @@ pub(crate) fn parse_variable_group(object: &Bound<'_, PyAny>) -> PyResult<RawGro
     ))
 }
 
+/// Parse a sequence of variable-group descriptors (one group per variable).
+pub(crate) fn parse_variable_groups(object: &Bound<'_, PyAny>) -> PyResult<Vec<RawGroup>> {
+    if let Ok(tuple) = object.cast::<PyTuple>() {
+        if tuple.len() == 0 {
+            return Err(PyValueError::new_err(
+                "At least one data buffer is required.",
+            ));
+        }
+        let mut groups = Vec::with_capacity(tuple.len());
+        for index in 0..tuple.len() {
+            let item = tuple.get_item(index)?;
+            groups.push(parse_variable_group(&item)?);
+        }
+        return Ok(groups);
+    }
+    if let Ok(list) = object.cast::<PyList>() {
+        if list.len() == 0 {
+            return Err(PyValueError::new_err(
+                "At least one data buffer is required.",
+            ));
+        }
+        let mut groups = Vec::with_capacity(list.len());
+        for index in 0..list.len() {
+            let item = list.get_item(index)?;
+            groups.push(parse_variable_group(&item)?);
+        }
+        return Ok(groups);
+    }
+    Err(PyValueError::new_err(
+        "Native variable series must be a tuple or list of variable groups.",
+    ))
+}
+
 /// Normalize one variable group passed from Python.
 pub(crate) fn normalize_variable_group_py(
     object: &Bound<'_, PyAny>,
@@ -191,7 +224,15 @@ pub(crate) fn write_scaled_locals<E: LocalValues>(
         .map_err(output_error)
 }
 
-// --- Flat pointer/length helpers for the MI/CMI and TE/CTE binding entries ---
+pub(crate) fn mean_local_values<E: LocalValues>(estimator: &E) -> PyResult<f64> {
+    let local_values = estimator.local_values();
+    let local_slice = local_values
+        .as_slice()
+        .ok_or_else(|| PyRuntimeError::new_err("The core returned non-contiguous local values."))?;
+    Ok(mean_or_nan(local_slice))
+}
+
+// --- Flat pointer/length helpers for the remaining TE/CTE binding entries ---
 
 pub(crate) fn read_data(data_ptr: usize, n: usize) -> PyResult<Array1<i32>> {
     if n == 0 {
@@ -203,24 +244,4 @@ pub(crate) fn read_data(data_ptr: usize, n: usize) -> PyResult<Array1<i32>> {
     // duration of this call.
     let input = unsafe { slice::from_raw_parts(data_ptr as *const i32, n) };
     Ok(Array1::from_iter(input.iter().copied()))
-}
-
-pub(crate) fn write_locals<E: LocalValues>(
-    estimator: &E,
-    local_ptr: usize,
-    n: usize,
-) -> PyResult<()> {
-    require_buffer(local_ptr, "local")?;
-    let output = unsafe { slice::from_raw_parts_mut(local_ptr as *mut f64, n) };
-    let local_values = estimator.local_values();
-    let local_slice = local_values
-        .as_slice()
-        .ok_or_else(|| PyRuntimeError::new_err("The core returned non-contiguous local values."))?;
-    if local_slice.len() != n {
-        return Err(PyRuntimeError::new_err(
-            "The core returned a local-value array of the wrong length.",
-        ));
-    }
-    output.copy_from_slice(local_slice);
-    Ok(())
 }

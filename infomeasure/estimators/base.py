@@ -19,7 +19,7 @@ from numpy import sum as np_sum
 
 from .mixins import StatisticalTestingMixin, EffectiveValueMixin
 from .. import Config
-from ..backends import BackendResult, calculate_with_backend
+from ..backends import BackendResult, backend, calculate_with_backend
 from ..backends.common import raw_input_count
 from ..backends.models import LocalResult, LocalState, ResultRequest
 from ..utils.config import logger
@@ -126,7 +126,10 @@ class Estimator(Generic[EstimatorType], ABC):
 
         self.backend_used = "python"
         self._local.reset()
-        results = self._calculate()
+        # A Python fallback must reproduce the estimator's Python internals
+        # without letting nested estimators select Rust again under ``auto``.
+        with backend("python"):
+            results = self._calculate()
         if isinstance(results, ndarray):
             if results.ndim != 1:
                 raise RuntimeError(
@@ -662,6 +665,10 @@ class MutualInformationEstimator(
             self.data = tuple(normalize_data_0_1(var) for var in self.data)
         super().__init__(base=base, **kwargs)
 
+    def _native_raw_inputs(self):
+        """Raw observation arrays for zero-copy native adapters."""
+        return self.data
+
     def _generic_mi_from_entropy(
         self,
         estimator: type(EntropyEstimator),
@@ -795,13 +802,14 @@ class ConditionalMutualInformationEstimator(
             raise ValueError("Conditional data must be provided for CMI estimation.")
         if offset not in (None, 0):
             raise ValueError("Offset is not supported for CMI estimation.")
-        if len(data[0]) != len(data[1]) or len(data[0]) != len(cond):
+        cond_length, cond = self._prepare_condition(cond)
+        if len(data[0]) != len(data[1]) or len(data[0]) != cond_length:
             raise ValueError(
                 "Data arrays must be of the same length, "
-                f"not {len(data[0])}, {len(data[1])}, and {len(cond)}."
+                f"not {len(data[0])}, {len(data[1])}, and {cond_length}."
             )
         self.data = tuple(asarray(d) for d in data)
-        self.cond = asarray(cond)
+        self._set_cond(cond)
         # Normalize the data
         self.normalize = normalize
         if self.normalize and (
@@ -812,6 +820,26 @@ class ConditionalMutualInformationEstimator(
             self.data = tuple(normalize_data_0_1(var) for var in self.data)
             self.cond = normalize_data_0_1(self.cond)
         super().__init__(base=base, **kwargs)
+
+    def _native_raw_inputs(self):
+        """Raw observation arrays for zero-copy native adapters."""
+        return self.data
+
+    def _prepare_condition(self, cond):
+        return len(cond), cond
+
+    def _condition_length(self, cond):
+        return self._prepare_condition(cond)[0]
+
+    def _set_cond(self, cond):
+        self.cond = asarray(cond)
+
+    def _native_cond_input(self):
+        return self.cond
+
+    def _conditional_float_dtype(self):
+        cond = self.cond
+        return cond.dtype if cond.dtype.kind == "f" else None
 
     def _generic_cmi_from_entropy(
         self,

@@ -45,6 +45,59 @@ pub(crate) fn space_stats(codes: &[i32]) -> SpaceStats {
     space_stats_from_counts(&counts)
 }
 
+/// Compute `(n, k, f1, f2)` over a joint space of one or more normalized
+/// code columns. A single column delegates to [`space_stats`].
+pub(crate) fn space_stats_columns(columns: &[&[i32]]) -> SpaceStats {
+    let Some(first) = columns.first() else {
+        return SpaceStats {
+            n: 0,
+            k: 0,
+            f1: 0,
+            f2: 0,
+        };
+    };
+    if columns.len() == 1 {
+        return space_stats(first);
+    }
+    let n = first.len();
+    if n == 0 {
+        return SpaceStats {
+            n: 0,
+            k: 0,
+            f1: 0,
+            f2: 0,
+        };
+    }
+    let mut counts: HashMap<Vec<i32>, usize> = HashMap::new();
+    let mut row = Vec::with_capacity(columns.len());
+    for index in 0..n {
+        row.clear();
+        for column in columns {
+            row.push(column[index]);
+        }
+        if let Some(count) = counts.get_mut(row.as_slice()) {
+            *count += 1;
+        } else {
+            counts.insert(row.clone(), 1);
+        }
+    }
+    let mut f1 = 0usize;
+    let mut f2 = 0usize;
+    for &count in counts.values() {
+        if count == 1 {
+            f1 += 1;
+        } else if count == 2 {
+            f2 += 1;
+        }
+    }
+    SpaceStats {
+        n,
+        k: counts.len(),
+        f1,
+        f2,
+    }
+}
+
 /// Compute statistics from an already-counted label-frequency map.
 pub(crate) fn space_stats_from_counts<S: BuildHasher>(
     counts: &HashMap<i32, usize, S>,
@@ -100,5 +153,19 @@ mod tests {
         counts.insert(-3, 2);
         counts.insert(5, 4);
         assert_eq!(space_stats_from_counts(&counts).tuple(), (7, 3, 1, 1));
+    }
+
+    #[test]
+    fn column_stats_match_reduced_joint_labels() {
+        let x = [0, 1, 0, 1, 2, 2];
+        let y = [0, 0, 1, 0, 1, 1];
+        assert_eq!(space_stats_columns(&[]).tuple(), (0, 0, 0, 0));
+        assert_eq!(space_stats_columns(&[&x]).tuple(), (6, 3, 0, 3));
+        assert_eq!(space_stats_columns(&[&x, &y]).tuple(), (6, 4, 2, 2));
+        assert_eq!(
+            space_stats_columns(&[&x, &y, &[5, 5, 5, 5, 5, 5]]).tuple(),
+            (6, 4, 2, 2)
+        );
+        assert_eq!(space_stats_columns(&[&[], &[]]).tuple(), (0, 0, 0, 0));
     }
 }
