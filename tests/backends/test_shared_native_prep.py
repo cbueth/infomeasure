@@ -1055,8 +1055,7 @@ def test_scaled_local_protocol_skips_python_scaling_and_mean(
         pytest.fail("Python local scaling/mean was used on native scaled locals")
 
     expected_global, expected_local = _python_entropy(DATA, base=base)
-    monkeypatch.setattr(protocol_module, "_scale_local", fail)
-    monkeypatch.setattr(protocol_module, "mean", fail)
+    monkeypatch.setattr(protocol_module, "_scale_global", fail)
     monkeypatch.setattr(np, "mean", fail)
     prep_guard()
     with im.backend("rust"):

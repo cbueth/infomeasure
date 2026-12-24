@@ -654,7 +654,7 @@ def test_descriptor_rejects_unsupported_dtype_width(kind, itemsize):
     assert isinstance(discrete_array_descriptor(values), DescriptorRejection)
 
 
-def test_base_zero_nonfinite_scaling_preserved():
+def test_base_zero_nonfinite_scaling_preserved(monkeypatch):
     assert math.isnan(_scale_global(float("nan"), 0.0))
     assert math.isinf(_scale_global(float("inf"), 0.0))
     assert _scale_global(float("-inf"), 0.0) == float("-inf")
@@ -662,15 +662,42 @@ def test_base_zero_nonfinite_scaling_preserved():
     assert isnan(common.scale_zero_base_scalar(float("nan")))
     assert math.isinf(common.scale_zero_base_scalar(float("inf")))
     assert common.scale_zero_base_scalar(3.0) == 0.0
-    local_values = common.scale_zero_base_values(array([1.0, float("nan")]))
-    assert local_values[0] == 0.0
-    assert isnan(local_values[1])
-    global_value, local_values = protocol_module._scale_local(
-        array([1.0, float("nan")]), float("nan"), 0.0
+
+    scales = []
+
+    def invoke_local(native, prepared, estimator, scale):
+        scales.append(scale)
+        return LocalResult(array([0.0, float("nan"), float("inf")]), float("nan"))
+
+    operation = NativeOperation(
+        estimator_type=object,
+        capability="test.base_zero.local",
+        prepare=lambda estimator: "prepared",
+        invoke_global=lambda native, prepared, estimator: float("nan"),
+        invoke_local=invoke_local,
+        global_capability="test.base_zero.local.global",
+        local_capability="test.base_zero.local.local",
     )
-    assert isnan(global_value)
-    assert local_values[0] == 0.0
-    assert isnan(local_values[1])
+
+    class Native:
+        CAPABILITIES = (
+            "test.base_zero.local.global",
+            "test.base_zero.local.local",
+        )
+
+    monkeypatch.setattr(common, "load_native", lambda: Native())
+    result = protocol_module._run_operation(
+        operation,
+        SimpleNamespace(base=0),
+        "rust",
+        ResultRequest.LOCAL,
+    )
+    assert scales == [0.0]
+    assert isinstance(result, BackendResult)
+    assert math.isnan(result.global_value)
+    assert result.local_values[0] == 0.0
+    assert math.isnan(result.local_values[1])
+    assert math.isinf(result.local_values[2])
 
 
 def test_ansb_entropy_protocol_values_warnings_and_undefined_base_zero(
@@ -1446,9 +1473,9 @@ def test_multi_array_and_conditional_operation_protocol_pattern(monkeypatch):
         records.append(("global", prepared.source.rows, prepared.cond.rows))
         return 2.5
 
-    def invoke_local(native, prepared, estimator):
-        records.append(("local", prepared.source.rows, prepared.cond.rows))
-        return LocalResult(zeros(prepared.n), None)
+    def invoke_local(native, prepared, estimator, scale):
+        records.append(("local", prepared.source.rows, prepared.cond.rows, scale))
+        return LocalResult(zeros(prepared.n) * scale, 0.0)
 
     register_operation(
         NativeOperation(
@@ -1485,7 +1512,7 @@ def test_multi_array_and_conditional_operation_protocol_pattern(monkeypatch):
     assert_allclose(local_values, zeros(4))
     assert est_local.res_global == 0.0
     assert est_local.backend_used == "rust"
-    assert records == [("prepare", 3), ("local", 4, 4)]
+    assert records == [("prepare", 3), ("local", 4, 4, 1.0)]
 
 
 def test_local_capability_gap_after_global_never_retries_python(monkeypatch):
@@ -1502,8 +1529,8 @@ def test_local_capability_gap_after_global_never_retries_python(monkeypatch):
     def invoke_global(native, prepared, estimator):
         return 2.0
 
-    def invoke_local(native, prepared, estimator):
-        return None  # pragma: no cover - must never be reached
+    def invoke_local(native, prepared, estimator, scale):
+        return LocalResult(zeros(3), 0.0)  # pragma: no cover - must not run
 
     register_operation(
         NativeOperation(
@@ -1644,63 +1671,52 @@ def test_discrete_internal_lazy_validation_edges(caplog):
 
 
 def test_protocol_helper_edges(monkeypatch):
-    with pytest.raises(RuntimeError, match="one-dimensional array"):
-        protocol_module._scale_local(array([[1.0, 2.0]]), None, 1.0)
+    invoked_scales = []
 
-    global_value, local_values = protocol_module._scale_local(
-        array([1.0, 2.0]), 3.0, 0.0
-    )
-    assert global_value == 0.0
-    assert_allclose(local_values, zeros(2))
-
-    global_value, local_values = protocol_module._scale_local(
-        array([1.0, float("nan")]), None, 0.0, derive_global=False
-    )
-    assert global_value is None
-    assert local_values[0] == 0.0
-    assert isnan(local_values[1])
-
-    global_value, local_values = protocol_module._scale_local(
-        array([1.0, 2.0]), 6.0, 2.0
-    )
-    assert global_value == 12.0
-    assert_allclose(local_values, array([2.0, 4.0]))
-
-    bad_local_op = NativeOperation(
-        estimator_type=object,
-        capability="test.bad_local",
-        prepare=lambda estimator: None,
-        invoke_global=lambda native, prepared, estimator: 1.0,
-        invoke_local=lambda native, prepared, estimator: "not a LocalResult",
-        global_capability="test.bad_local.global",
-        local_capability="test.bad_local.local",
-    )
-    with pytest.raises(RuntimeError, match="must return a LocalResult"):
-        protocol_module._invoke_local(bad_local_op, None, None, None)
+    def invoke_local(native, prepared, estimator, scale):
+        invoked_scales.append(scale)
+        return LocalResult(array([2.0, 4.0]) * scale, 9.0 * scale)
 
     scaled_op = NativeOperation(
         estimator_type=object,
         capability="test.scaled",
         prepare=lambda estimator: None,
         invoke_global=lambda native, prepared, estimator: 1.0,
-        invoke_local=lambda native, prepared, estimator, scale: LocalResult(
-            array([2.0, 4.0]), 9.0
-        ),
-        scaled_locals=True,
+        invoke_local=invoke_local,
     )
+    result = protocol_module._invoke_local(scaled_op, None, None, None, 0.0)
+    assert invoked_scales == [0.0]
+    assert isinstance(result, LocalResult)
+    assert_allclose(result.local_values, zeros(2))
+    assert result.global_value == 0.0
+
+    bad_local_op = NativeOperation(
+        estimator_type=object,
+        capability="test.bad_local",
+        prepare=lambda estimator: None,
+        invoke_global=lambda native, prepared, estimator: 1.0,
+        invoke_local=lambda native, prepared, estimator, scale: "not a LocalResult",
+        global_capability="test.bad_local.global",
+        local_capability="test.bad_local.local",
+    )
+    with pytest.raises(RuntimeError, match="must return a LocalResult"):
+        protocol_module._invoke_local(bad_local_op, None, None, None, 1.0)
+
+    with pytest.raises(RuntimeError, match="one-dimensional array"):
+        protocol_module._finish_local_result(
+            LocalResult(array([[2.0, 4.0]]), 9.0), derive_global=True
+        )
+
     scaled_values = array([2.0, 4.0])
     assert protocol_module._finish_local_result(
-        scaled_op, LocalResult(scaled_values, 9.0), 1.0, derive_global=False
+        LocalResult(scaled_values, 9.0), derive_global=False
     ) == (None, scaled_values)
     assert protocol_module._finish_local_result(
-        scaled_op, LocalResult(scaled_values, 9.0), 1.0, derive_global=True
+        LocalResult(scaled_values, 9.0), derive_global=True
     ) == (9.0, scaled_values)
     with pytest.raises(RuntimeError, match="must return the scaled global"):
         protocol_module._finish_local_result(
-            scaled_op,
-            LocalResult(scaled_values, None),
-            1.0,
-            derive_global=True,
+            LocalResult(scaled_values, None), derive_global=True
         )
 
     no_global_op = NativeOperation(
@@ -1809,15 +1825,18 @@ def test_bayes_entropy_argument_plumbing(native):
     assert native.bayes_entropy_calls == 2
 
 
-@pytest.mark.parametrize(
-    "kwargs,expected",
-    [
-        ({"numeric_as_float": False}, ("value", HUGE_ALPHA)),
-        ({"overflow_to_none": True}, None),
-    ],
-)
-def test_bayes_alpha_kind_overflow_options(kwargs, expected):
-    assert bayes_alpha_kind(HUGE_ALPHA, **kwargs) == expected
+def test_bayes_alpha_kind_preserves_int_without_float_conversion():
+    assert bayes_alpha_kind(HUGE_ALPHA, numeric_as_float=False) == (
+        "value",
+        HUGE_ALPHA,
+    )
+
+
+def test_bayes_alpha_kind_rejects_case_mismatch():
+    with pytest.raises(
+        ValueError, match="Concentration parameter 'MIN-MAX' not recognized"
+    ):
+        bayes_alpha_kind("MIN-MAX")
 
 
 def test_bayes_alpha_kind_overflow_error_is_preserved(native):
