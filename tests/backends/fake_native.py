@@ -462,6 +462,52 @@ def _ordinal_cross_nats(p_codes, q_codes):
     return value, True
 
 
+def _ordinal_log_function(log_kind, log_base=0.0):
+    if log_kind == 0:
+        return math.log
+    if log_kind == 1:
+        return math.log2
+    if log_kind == 2:
+        return math.log10
+    if log_kind == 3:
+        return lambda value: math.log(value) / log_base
+    raise ValueError(f"Unknown ordinal log kind {log_kind}.")
+
+
+def _ordinal_entropy(codes, log_kind=0, log_base=0.0):
+    if log_kind == 0:
+        return _ordinal_entropy_nats(codes)
+    n = len(codes)
+    counts = _counts(codes)
+    log = _ordinal_log_function(log_kind, log_base)
+    return -sum((count / n) * log(count / n) for count in counts.values())
+
+
+def _ordinal_local_values(codes, log_kind=0, log_base=0.0):
+    if log_kind == 0:
+        return _ordinal_local_nats(codes)
+    n = len(codes)
+    counts = _counts(codes)
+    log = _ordinal_log_function(log_kind, log_base)
+    return [-log(counts[code] / n) for code in codes]
+
+
+def _ordinal_cross(p_codes, q_codes, log_kind=0, log_base=0.0):
+    if log_kind == 0:
+        return _ordinal_cross_nats(p_codes, q_codes)
+    p_counts = _counts(p_codes)
+    q_counts = _counts(q_codes)
+    common = set(p_counts).intersection(q_counts)
+    if not common:
+        return 0.0, False
+    log = _ordinal_log_function(log_kind, log_base)
+    value = -sum(
+        (p_counts[label] / len(p_codes)) * log(q_counts[label] / len(q_codes))
+        for label in common
+    )
+    return value, True
+
+
 def _scaled_values(values, scale):
     if scale == 1.0:
         return list(values)
@@ -916,7 +962,9 @@ class FakeLazyNative(_FakeNativeBase):
         descriptors = self._group_descriptors(group)
         return [self._group_rows(descriptor) for descriptor in descriptors]
 
-    def ordinal_entropy_global(self, data, order, step_size, stable):
+    def ordinal_entropy_global(
+        self, data, order, step_size, stable, log_kind=0, log_base=0.0
+    ):
         self.ordinal_global_calls += 1
         self.ordinal_args = (order, step_size, stable)
         descriptors = self._group_descriptors(data)
@@ -927,10 +975,18 @@ class FakeLazyNative(_FakeNativeBase):
         else:
             series = self._ordinal_series(data)
             codes = _ordinal_joint_codes(series, order, step_size, stable)
-        return _ordinal_entropy_nats(codes)
+        return _ordinal_entropy(codes, log_kind, log_base)
 
     def ordinal_entropy_local(
-        self, data, order, step_size, stable, local_address, scale
+        self,
+        data,
+        order,
+        step_size,
+        stable,
+        local_address,
+        scale,
+        log_kind=0,
+        log_base=0.0,
     ):
         self.ordinal_local_calls += 1
         self.ordinal_args = (order, step_size, stable)
@@ -944,15 +1000,21 @@ class FakeLazyNative(_FakeNativeBase):
             raise TypeError("'int' object is not iterable")
         values = self._group_rows(descriptors[0])
         codes = _ordinal_codes(values, order, step_size, stable, simple=True)
-        return self._write_scaled_local(
-            local_address, _ordinal_local_nats(codes), scale
-        )
+        if log_kind == 0:
+            return self._write_scaled_local(
+                local_address, _ordinal_local_nats(codes), scale
+            )
+        local_values = _ordinal_local_values(codes, log_kind, log_base)
+        self._write_local(local_address, len(local_values), local_values)
+        return sum(local_values) / len(local_values) if local_values else float("nan")
 
-    def ordinal_cross_entropy_global(self, p_data, q_data, order, step_size, stable):
+    def ordinal_cross_entropy_global(
+        self, p_data, q_data, order, step_size, stable, log_kind=0, log_base=0.0
+    ):
         self.ordinal_cross_global_calls += 1
         self.ordinal_args = (order, step_size, stable)
         p_values = self._ordinal_series(p_data)[0]
         q_values = self._ordinal_series(q_data)[0]
         p_codes = _ordinal_codes(p_values, order, step_size, stable, simple=False)
         q_codes = _ordinal_codes(q_values, order, step_size, stable, simple=False)
-        return _ordinal_cross_nats(p_codes, q_codes)
+        return _ordinal_cross(p_codes, q_codes, log_kind, log_base)

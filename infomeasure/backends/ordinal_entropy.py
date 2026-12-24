@@ -11,7 +11,7 @@ a clear error; use the Python backend for those inputs.
 from dataclasses import dataclass
 from io import UnsupportedOperation
 
-from numpy import empty, float64, integer, issubdtype, ndarray
+from numpy import empty, float64, integer, issubdtype, log, ndarray
 
 from ..utils.exceptions import CROSS_ENTROPY_LOCAL_VALUES_ERROR
 from .common import warn_no_common_support
@@ -51,6 +51,10 @@ _ORDER_LIMIT_WARNING = (
 )
 _ORDER_ONE_SIMPLE_LOCAL_ERROR = "'int' object is not iterable"
 _JOINT_LOCAL_ERROR = "'numpy.int64' object is not iterable"
+_LOG_NATURAL = 0
+_LOG2 = 1
+_LOG10 = 2
+_LOG_GENERAL = 3
 _ENTROPY_NAMES = NativeNames("entropy.ordinal", "ordinal_entropy")
 _CROSS_NAMES = NativeNames("cross_entropy.ordinal", "ordinal_cross_entropy")
 
@@ -224,6 +228,24 @@ def _prepare_ordinal_cross_entropy(estimator):
     return _PreparedOrdinalCross(p_descriptor, q_descriptor, order, step_size, stable)
 
 
+def _log_semantics(base) -> tuple[int, float]:
+    """Map Python's ordinal ``_log_base`` convention to native log arguments."""
+    if base == 2:
+        return _LOG2, 0.0
+    if base == "e":
+        return _LOG_NATURAL, 0.0
+    if base == 10:
+        return _LOG10, 0.0
+    return _LOG_GENERAL, float(log(base))
+
+
+def _optional_log_arguments(estimator) -> tuple:
+    log_kind, log_base = _log_semantics(estimator.base)
+    if log_kind == _LOG_NATURAL:
+        return ()
+    return (log_kind, log_base)
+
+
 def _entropy_global_invoker():
     resolve = method_resolver(_ENTROPY_NAMES.method("global"))
 
@@ -233,6 +255,7 @@ def _entropy_global_invoker():
             prepared.order,
             prepared.step_size,
             prepared.stable,
+            *_optional_log_arguments(estimator),
         )
 
     return invoke
@@ -254,6 +277,7 @@ def _entropy_local_invoker():
             prepared.stable,
             int(local_scaled.ctypes.data),
             scale,
+            *_optional_log_arguments(estimator),
         )
         return LocalResult(local_scaled, global_scaled)
 
@@ -270,17 +294,18 @@ def _cross_global_invoker():
             prepared.order,
             prepared.step_size,
             prepared.stable,
+            *_optional_log_arguments(estimator),
         )
-        global_nats, common_support = validate_native_tuple(
+        global_value, common_support = validate_native_tuple(
             result,
             2,
             "ordinal cross-entropy",
-            ("global_nats", "common_support"),
+            ("global_value", "common_support"),
         )
         if not common_support:
             warn_no_common_support()
             return 0.0
-        return global_nats
+        return global_value
 
     return invoke
 
@@ -303,6 +328,7 @@ def register():
             predicate=_is_cross_entropy,
             validate=_validate_ordinal_cross_entropy,
             local_unavailable_error=_cross_local_error,
+            native_scales_global=True,
         )
     )
     register_operation(
@@ -316,5 +342,6 @@ def register():
             local_capability=_ENTROPY_NAMES.local_capability,
             predicate=_is_entropy,
             validate=_validate_ordinal_entropy,
+            native_scales_global=True,
         )
     )

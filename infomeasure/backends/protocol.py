@@ -27,10 +27,12 @@ results using Python's log-base convention, and wraps local computation in a
 lazy loader so a later ``local_vals()`` call does not re-prepare inputs or
 switch backends. Local entry points receive the Python-decided scale, write
 already-scaled locals, and return the scaled global in one pass; protocol
-never rescales or averages those locals in Python. The native global
-preserves Python's ``mean(natural locals) * scale`` operation order, with
-compensated summation allowed to differ from NumPy's pairwise mean by a few
-ulp.
+never rescales or averages those locals in Python. Operations whose binding
+computes directly in the requested logarithm base declare
+``native_scales_global=True`` so the protocol leaves their global value
+unscaled. The native natural-log global preserves Python's
+``mean(natural locals) * scale`` operation order, with compensated summation
+allowed to differ from NumPy's pairwise mean by a few ulp.
 """
 
 from dataclasses import dataclass
@@ -105,6 +107,7 @@ class NativeOperation:
     predicate: Callable[[Any], bool] | None = None
     validate: Callable[[Any], str | None] | None = None
     local_unavailable_error: Callable[[], BaseException] | None = None
+    native_scales_global: bool = False
 
     @property
     def required_global_capability(self) -> str:
@@ -257,7 +260,11 @@ def _run_operation(
             f"Native operation {operation.capability!r} has no global entry point.",
         )
     native_global = operation.invoke_global(native, prepared, estimator)
-    global_value = _scale_global(native_global, scale)
+    global_value = (
+        float(native_global)
+        if operation.native_scales_global
+        else _scale_global(native_global, scale)
+    )
 
     if mode == "global_then_unavailable" or operation.invoke_local is None:
         return _unavailable_result(operation, global_value)

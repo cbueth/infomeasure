@@ -1,6 +1,7 @@
 """Real-extension and protocol tests for native ordinal entropy operations."""
 
 from io import UnsupportedOperation
+from math import factorial
 import sys
 from types import SimpleNamespace
 import warnings
@@ -20,6 +21,7 @@ from numpy import (
     int16,
     int32,
     int64,
+    log2,
     mean,
     nan,
     uint8,
@@ -28,6 +30,7 @@ from numpy import (
     uint64,
     zeros,
 )
+from numpy.random import default_rng
 from numpy.testing import assert_allclose
 
 import infomeasure as im
@@ -53,6 +56,7 @@ from infomeasure.utils.exceptions import (
     UnsupportedBackendOperationError,
 )
 from tests.backends.fake_native import FakeLazyNative
+from tests.estimators.entropy.test_ordinal import uniform_data
 
 DATA = array([1.0, 2.0, 3.0, 2.0, 1.0, 2.0, 3.0, 2.0, 1.0, 4.0, 2.0], dtype=float64)
 TIES = array([1.0, 1.0, 2.0, 1.0, 2.0, 2.0, 1.0, 2.0, 3.0, 1.0, 2.0], dtype=float64)
@@ -574,6 +578,84 @@ def test_native_ordinal_capabilities_and_direct_abi(require_native, strict_guard
     guard.assert_clean()
 
 
+@pytest.mark.parametrize("base", ["e", 2, 10, 3, 2.5, 0.5])
+def test_native_ordinal_direct_log_mode_parity(require_native, base):
+    log_kind, log_base = adapter._log_semantics(base)
+    wire = _group_wire(TIES)
+    expected_global = _python_entropy(TIES, embedding_dim=3, base=base)
+    expected_local = _python_entropy(TIES, embedding_dim=3, base=base, local=True)
+    expected_cross = _python_cross(TIES, Q_DATA, embedding_dim=3, base=base)
+    global_value = require_native.ordinal_entropy_global(
+        wire, 3, 1, True, log_kind, log_base
+    )
+    output = full(len(TIES) - 2, 424242.0, dtype=float64)
+    local_global = require_native.ordinal_entropy_local(
+        wire,
+        3,
+        1,
+        True,
+        int(output.ctypes.data),
+        common.entropy_scale(base),
+        log_kind,
+        log_base,
+    )
+    assert_allclose(global_value, expected_global, rtol=1e-10, atol=1e-12)
+    assert_allclose(output, expected_local, rtol=1e-10, atol=1e-12)
+    assert_allclose(local_global, expected_global, rtol=1e-10, atol=1e-12)
+    cross_value, common_support = require_native.ordinal_cross_entropy_global(
+        _group_wire(TIES),
+        _group_wire(Q_DATA),
+        3,
+        1,
+        True,
+        log_kind,
+        log_base,
+    )
+    assert common_support is True
+    assert_allclose(cross_value, expected_cross, rtol=1e-10, atol=1e-12)
+
+
+@pytest.mark.parametrize(
+    "log_kind,log_base,message",
+    [
+        (-1, 0.0, "Unknown native ordinal logarithm mode"),
+        (4, 0.0, "Unknown native ordinal logarithm mode"),
+        (3, 0.0, "finite non-zero denominator"),
+        (3, nan, "finite non-zero denominator"),
+        (3, float("inf"), "finite non-zero denominator"),
+    ],
+)
+def test_native_ordinal_direct_log_mode_validation(
+    require_native, log_kind, log_base, message
+):
+    wire = _group_wire(DATA)
+    with pytest.raises(ValueError, match=message):
+        require_native.ordinal_entropy_global(wire, 3, 1, True, log_kind, log_base)
+    with pytest.raises(ValueError, match=message):
+        require_native.ordinal_cross_entropy_global(
+            wire, wire, 3, 1, True, log_kind, log_base
+        )
+
+
+@pytest.mark.parametrize("min_length", [10, 100, 1000])
+def test_native_ordinal_uniform_maximum_base_two_exact(require_native, min_length):
+    data = uniform_data(
+        3,
+        min_length=min_length,
+        rng=default_rng(42),
+        max_len_abort=10_000,
+    )
+    estimator = _native_estimator(data, embedding_dim=3, base=2)
+    assert estimator.global_val() == log2(factorial(3))
+    assert estimator.backend_used == "rust"
+    assert_allclose(
+        estimator.local_vals(),
+        _python_entropy(data, embedding_dim=3, base=2, local=True),
+        rtol=1e-10,
+        atol=1e-12,
+    )
+
+
 def test_native_ordinal_direct_binding_param_validation(require_native):
     wire = _group_wire(DATA)
     with pytest.raises(ValueError, match="embedding_dim must be a positive"):
@@ -1007,6 +1089,24 @@ def test_native_ordinal_base_scaling_parity(require_native, base):
     assert estimator.backend_used == "rust"
     assert_allclose(estimator.global_val(), expected_global, rtol=1e-10, atol=1e-12)
     assert_allclose(local_values, expected_local, rtol=1e-10, atol=1e-12)
+
+
+@pytest.mark.parametrize("base", ["e", 2, 10, 3])
+@pytest.mark.parametrize("order", [1, 2, 3])
+def test_native_ordinal_joint_base_scaling_parity(require_native, base, order):
+    data = (TIES, Q_DATA)
+    expected = _python_entropy(data, embedding_dim=order, base=base)
+    estimator = _native_estimator(data, embedding_dim=order, base=base)
+    assert estimator.global_val() == pytest.approx(expected, rel=1e-10, abs=1e-12)
+    assert estimator.backend_used == "rust"
+
+
+@pytest.mark.parametrize("base", [2, 10, 3])
+def test_native_ordinal_cross_entropy_base_scaling_parity(require_native, base):
+    expected = _python_cross(TIES, Q_DATA, embedding_dim=3, base=base)
+    estimator = _native_cross_estimator(TIES, Q_DATA, embedding_dim=3, base=base)
+    assert estimator.global_val() == pytest.approx(expected, rel=1e-10, abs=1e-12)
+    assert estimator.backend_used == "rust"
 
 
 @pytest.mark.parametrize("base", [0, 1, -2, True, nan, "10"])
@@ -1550,7 +1650,9 @@ def test_fake_native_ordinal_protocol_flows(monkeypatch):
 
 def test_native_ordinal_runtime_error_does_not_fallback(monkeypatch):
     class BrokenNative(FakeLazyNative):
-        def ordinal_entropy_global(self, data, order, step_size, stable):
+        def ordinal_entropy_global(
+            self, data, order, step_size, stable, log_kind=0, log_base=0.0
+        ):
             raise RuntimeError("ordinal native failure")
 
     native = BrokenNative()
