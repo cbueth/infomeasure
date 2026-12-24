@@ -62,6 +62,18 @@ result = est.statistical_test(n_tests=200, method="block_bootstrap", block_len=1
 
 `block_len` is required for this method and must be a positive integer; it is passed per call and is not stored in `Config`, even when `Config` sets `"block_bootstrap"` as the default method. A value of `1` behaves like the ordinary bootstrap. Choose `block_len` from the autocorrelation time of the source. For transfer and conditional transfer entropy, blocks are counted in rows of the embedded source history (not raw samples when `step_size > 1`). Values greater than or equal to the number of rows return the identity order, which makes the null distribution degenerate (equal to the observed value) and the test meaningless. In that case `p_value` is reported as `0.0` and `t_score` as `nan`, which looks like a significant result, so use a `block_len` smaller than the number of rows. Only the source is resampled; this is a null distribution, not a joint bootstrap or confidence interval for the measure. The same method is available for {func}`~infomeasure.estimators.mixins.EffectiveValueMixin.effective_val` with `effective_val(method="block_bootstrap", block_len=...)`.
 
+### Block Permutation Tests
+
+Block permutation (`method="block_permutation"`) divides the source into non-overlapping contiguous blocks of `block_len`, randomly permutes the order of those blocks, and preserves the ordering of samples within each block. The final block may be shorter than `block_len`.
+
+```python
+result = est.statistical_test(n_tests=200, method="block_permutation", block_len=10)
+```
+
+Unlike block bootstrap, block permutation uses every source observation exactly once in each surrogate rather than sampling blocks with replacement. For transfer and conditional transfer entropy, blocks are counted in rows of the embedded source history. Only the source history is permuted.
+
+`block_len` must be a positive integer. Values greater than or equal to the number of available samples or embedded rows return the original order.
+
 ## Statistical Test Results
 
 The {func}`~infomeasure.estimators.mixins.StatisticalTestingMixin.statistical_test` method returns a comprehensive {class}`~infomeasure.utils.data.StatisticalTestResult` object containing:
@@ -72,7 +84,7 @@ The result object provides essential statistical measures including the `p-value
 
 ### Additional Information
 
-The result also contains comprehensive metadata about the statistical test procedure. The `test_values` array holds all values from the resampling procedure, `n_tests` records the number of resampling draws performed, and `method` indicates the statistical test method used ("permutation_test", "bootstrap" or "block_bootstrap").
+The result also contains comprehensive metadata about the statistical test procedure. The `test_values` array holds all values from the resampling procedure, `n_tests` records the number of resampling draws performed, and `method` indicates the statistical test method used ("permutation_test", "bootstrap", "block_bootstrap" or "block_permutation").
 
 ### Advanced Analysis Methods
 
