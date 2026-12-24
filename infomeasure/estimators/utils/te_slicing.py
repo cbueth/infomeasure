@@ -75,12 +75,14 @@ def te_observations(
         history intact.
         If a random number generator is provided, it will be used for shuffling.
         If True, a new random number generator will be created.
-    resample_src : bool | Generator, optional
+    resample_src : bool | Generator | Callable, optional
         Whether to resample the sliced source history data. Default is False.
         This is used for the permutation TE using bootstrapping.
         Rows are resampled with replacement, keeping the history intact.
         If a random number generator is provided, it will be used for resampling.
         If True, a new random number generator will be created.
+        If a callable is provided, it is called with the number of rows and must
+        return the row indices to use (e.g. for the block bootstrap).
     construct_joint_spaces : bool, optional
         Whether to construct the joint spaces. Default is True.
         If False, the sliced source and destination data are returned instead.
@@ -193,7 +195,11 @@ def _src_dest_slices(
     elif permute_src:
         rng = default_rng()
         rng.shuffle(src_history_indices, axis=0)  # in-place
-    if isinstance(resample_src, Generator):
+    if callable(resample_src):
+        src_history_indices = src_history_indices[  # re-assign
+            resample_src(src_history_indices.shape[0])
+        ]
+    elif isinstance(resample_src, Generator):
         src_history_indices = resample_src.choice(  # re-assign
             src_history_indices, size=src_history_indices.shape[0], axis=0, replace=True
         )
@@ -285,12 +291,14 @@ def cte_observations(
         history intact.
         If a random number generator is provided, it will be used for shuffling.
         If True, a new random number generator will be created.
-    resample_src : bool | Generator, optional
+    resample_src : bool | Generator | Callable, optional
         Whether to resample the sliced source history data. Default is False.
         This is used for the permutation TE using bootstrapping.
         Rows are resampled with replacement, keeping the history intact.
         If a random number generator is provided, it will be used for resampling.
         If True, a new random number generator will be created.
+        If a callable is provided, it is called with the number of rows and must
+        return the row indices to use (e.g. for the block bootstrap).
     construct_joint_spaces : bool, optional
         Whether to construct the joint spaces. Default is True.
         If False, the sliced source and destination data are returned instead.

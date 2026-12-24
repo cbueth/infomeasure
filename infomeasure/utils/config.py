@@ -63,7 +63,7 @@ class Config:
         "statistical_test_method": {
             "value": "permutation_test",
             "types": None,
-            "explicitly_allowed": ["permutation_test", "bootstrap"],
+            "explicitly_allowed": ["permutation_test", "bootstrap", "block_bootstrap"],
         },
         "statistical_test_n_tests": {
             "value": 200,

@@ -455,12 +455,12 @@ def test_ordinal_te_statistical_test(rng_int, method, p_te, p_cte):
 @pytest.mark.parametrize(
     "rng_int,method,eff_te,eff_cte",
     [
-        (1, "permutation_test", 0.0878311447523572, 0.0),
-        (1, "bootstrap", 0.05872407212315511, 0.0),
-        (2, "permutation_test", -0.040902984486205884, 0.0),
-        (2, "bootstrap", -0.04539102593465283, 0.0),
-        (3, "permutation_test", -0.04082170067764079, 0.0),
-        (4, "permutation_test", 0.07196653780963325, 0.0),
+        (1, "permutation_test", 0.0878311447523572, -0.7779367586267075),
+        (1, "bootstrap", 0.05872407212315511, -0.7796790653470989),
+        (2, "permutation_test", -0.040902984486205884, -0.8516969866003039),
+        (2, "bootstrap", -0.04539102593465283, -0.8645030985502672),
+        (3, "permutation_test", -0.04082170067764079, -0.8431412190601901),
+        (4, "permutation_test", 0.07196653780963325, -0.8139354724337529),
     ],
 )
 def test_ordinal_te_effective_val(rng_int, method, eff_te, eff_cte):

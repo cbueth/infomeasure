@@ -1,8 +1,11 @@
 """Test for the statistical testing functionality."""
 
+from inspect import signature
+
 import numpy as np
 import pytest
 
+import infomeasure as im
 from infomeasure.estimators.mixins import StatisticalTestingMixin
 from infomeasure.utils.data import StatisticalTestResult
 
@@ -488,3 +491,382 @@ def test_confidence_interval_comprehensive():
         assert isinstance(ci, np.ndarray)
         assert len(ci) == 2
         assert ci[0] <= ci[1]
+
+
+@pytest.mark.parametrize("block_len", [1, 5, 1000])
+def test_mi_statistical_test_block_bootstrap(mi_estimator, block_len):
+    """MI statistical test with block bootstrap runs for every MI estimator."""
+    rng = np.random.default_rng(42)
+    data_x = rng.normal(0, 1, 60)
+    data_y = data_x + rng.normal(0, 0.5, 60)
+    estimator, kwargs = mi_estimator
+    estimator = estimator(data_x, data_y, **kwargs)
+    # Cache the observed value first: stochastic estimators recompute a fresh
+    # Python observed value on statistical_test when uncached.
+    estimator.global_val()
+    result = estimator.statistical_test(
+        5, method="block_bootstrap", block_len=block_len
+    )
+    assert isinstance(result, StatisticalTestResult)
+    assert result.method == "block_bootstrap"
+    assert result.n_tests == 5
+    assert result.test_values.shape == (5,)
+    np.testing.assert_allclose(
+        result.observed_value,
+        estimator.global_val(),
+        atol=1e-12,
+        equal_nan=True,
+    )
+    np.testing.assert_allclose(
+        result.null_mean,
+        np.mean(result.test_values),
+        atol=1e-12,
+        equal_nan=True,
+    )
+    assert 0 <= result.p_value <= 1
+
+
+@pytest.mark.parametrize("block_len", [1, 4, 1000])
+def test_te_statistical_test_block_bootstrap(te_estimator, block_len):
+    """TE statistical test with block bootstrap runs for every TE estimator."""
+    rng = np.random.default_rng(789)
+    source = rng.integers(0, 2, 100)
+    dest = np.roll(source, 1)
+    estimator, kwargs = te_estimator
+    estimator = estimator(source, dest, **kwargs)
+    # Cache the observed value first: stochastic estimators recompute a fresh
+    # Python observed value on statistical_test when uncached.
+    estimator.global_val()
+    result = estimator.statistical_test(
+        5, method="block_bootstrap", block_len=block_len
+    )
+    assert isinstance(result, StatisticalTestResult)
+    assert result.method == "block_bootstrap"
+    assert result.n_tests == 5
+    assert result.test_values.shape == (5,)
+    np.testing.assert_allclose(
+        result.observed_value,
+        estimator.global_val(),
+        atol=1e-12,
+        equal_nan=True,
+    )
+    np.testing.assert_allclose(
+        result.null_mean,
+        np.mean(result.test_values),
+        atol=1e-12,
+        equal_nan=True,
+    )
+    assert 0 <= result.p_value <= 1
+
+
+@pytest.mark.parametrize("measure", ["mi", "te", "cte"])
+@pytest.mark.parametrize("block_len_offset", [0, 1, 10])
+def test_block_bootstrap_identity_test_values(measure, block_len_offset):
+    """A block covering all rows yields identity test values for MI, TE and CTE."""
+    rng = np.random.default_rng(12)
+    source = rng.integers(0, 4, 80)
+    dest = np.roll(source, 1)
+    cond = rng.integers(0, 2, 80)
+    kwargs = {"measure": measure, "approach": "discrete", "seed": 3}
+    if measure == "mi":
+        est = im.estimator(source, dest, **kwargs)
+        n_rows = len(source)
+    else:
+        if measure == "cte":
+            est = im.estimator(source, dest, cond=cond, **kwargs)
+        else:
+            est = im.estimator(source, dest, **kwargs)
+        n_rows = len(source) - 1
+    observed = est.global_val()
+    result = est.statistical_test(
+        4,
+        method="block_bootstrap",
+        block_len=n_rows + block_len_offset,
+    )
+    assert result.method == "block_bootstrap"
+    np.testing.assert_allclose(result.test_values, observed, atol=1e-12)
+    assert result.null_std == pytest.approx(0.0, abs=1e-12)
+    assert np.isnan(result.t_score)
+
+
+@pytest.mark.parametrize("measure", ["te", "cte"])
+def test_block_bootstrap_counts_embedded_rows(measure):
+    """For TE/CTE, block_len is in embedded rows, which can be fewer than samples."""
+    rng = np.random.default_rng(13)
+    source = rng.integers(0, 4, 100)
+    dest = np.roll(source, 1)
+    cond = rng.integers(0, 2, 100)
+    kwargs = {
+        "measure": measure,
+        "approach": "discrete",
+        "seed": 4,
+        "step_size": 2,
+        "src_hist_len": 2,
+        "dest_hist_len": 2,
+    }
+    if measure == "cte":
+        est = im.estimator(source, dest, cond=cond, cond_hist_len=2, **kwargs)
+    else:
+        est = im.estimator(source, dest, **kwargs)
+    # max delay is 4, step size 2 => rows at offsets 4, 6, ..., 98
+    n_rows = len(range(4, len(source), 2))
+    assert n_rows < len(source)
+    observed = est.global_val()
+    result = est.statistical_test(4, method="block_bootstrap", block_len=n_rows)
+    np.testing.assert_allclose(result.test_values, observed, atol=1e-12)
+
+
+def test_mi_block_bootstrap_seeded_reproducible():
+    """Two MI estimators with the same seed give the same block bootstrap values."""
+    rng = np.random.default_rng(3)
+    source = rng.integers(0, 3, 200)
+    dest = np.roll(source, 1)
+    values = [
+        im.estimator(source, dest, measure="mi", approach="discrete", seed=seed)
+        .statistical_test(10, method="block_bootstrap", block_len=4)
+        .test_values
+        for seed in (7, 7, 8)
+    ]
+    np.testing.assert_array_equal(values[0], values[1])
+    assert not np.array_equal(values[0], values[2])
+
+
+def test_te_block_bootstrap_seeded_reproducible():
+    """Two TE estimators with the same seed give the same block bootstrap values."""
+    rng = np.random.default_rng(3)
+    source = rng.integers(0, 3, 200)
+    dest = np.roll(source, 1)
+    values = [
+        im.estimator(source, dest, measure="te", approach="discrete", seed=seed)
+        .statistical_test(10, method="block_bootstrap", block_len=4)
+        .test_values
+        for seed in (7, 7, 8)
+    ]
+    np.testing.assert_array_equal(values[0], values[1])
+    assert not np.array_equal(values[0], values[2])
+
+
+def test_cte_block_bootstrap_seeded_reproducible():
+    """Two CTE estimators with the same seed give the same block bootstrap values."""
+    rng = np.random.default_rng(3)
+    source = rng.integers(0, 3, 200)
+    dest = np.roll(source, 1)
+    cond = rng.integers(0, 2, 200)
+    values = [
+        im.estimator(
+            source, dest, cond=cond, measure="cte", approach="discrete", seed=seed
+        )
+        .statistical_test(10, method="block_bootstrap", block_len=4)
+        .test_values
+        for seed in (7, 7, 8)
+    ]
+    np.testing.assert_array_equal(values[0], values[1])
+    assert not np.array_equal(values[0], values[2])
+
+
+def test_cte_block_bootstrap_resamples(cte_estimator):
+    """Block bootstrap on CTE changes the resampled values for every CTE estimator."""
+    rng = np.random.default_rng(11)
+    source = rng.integers(0, 3, 80).astype(float)
+    dest = np.roll(source, 1)
+    cond = rng.integers(0, 2, 80).astype(float)
+    estimator, kwargs = cte_estimator
+    if "noise_level" in signature(estimator).parameters:
+        kwargs = {**kwargs, "noise_level": 0}
+    est = estimator(source, dest, cond=cond, seed=7, **kwargs)
+    observed = est.global_val()
+    result = est.statistical_test(4, method="block_bootstrap", block_len=4)
+    assert result.method == "block_bootstrap"
+    assert result.test_values.shape == (4,)
+    assert not np.allclose(result.test_values, observed)
+    identity = est.statistical_test(
+        4, method="block_bootstrap", block_len=len(source) - 1
+    )
+    np.testing.assert_allclose(
+        identity.test_values, observed, atol=1e-12, equal_nan=True
+    )
+
+
+@pytest.mark.parametrize(
+    "method,block_len",
+    [
+        ("permutation_test", None),
+        ("bootstrap", None),
+        ("block_bootstrap", 4),
+    ],
+)
+def test_cmi_statistical_test_methods(cmi_estimator, method, block_len):
+    """Two-variable CMI statistical tests share the MI resampling path."""
+    rng = np.random.default_rng(42)
+    source = rng.integers(0, 3, 60)
+    dest = np.roll(source, 1)
+    cond = rng.integers(0, 2, 60)
+    estimator, kwargs = cmi_estimator
+    est = estimator(source, dest, cond=cond, **kwargs)
+    observed = est.global_val()
+    original_data = est.data
+    result = est.statistical_test(3, method=method, block_len=block_len)
+    assert est.data is original_data
+    assert result.method == method
+    assert result.n_tests == 3
+    assert result.test_values.shape == (3,)
+    np.testing.assert_allclose(
+        result.observed_value, observed, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        result.null_mean, np.mean(result.test_values), atol=1e-12, equal_nan=True
+    )
+    assert 0 <= result.p_value <= 1
+
+
+@pytest.mark.parametrize("measure", ["mi", "te", "cte"])
+def test_config_default_block_bootstrap(measure):
+    """Config default block_bootstrap is used and still requires block_len."""
+    previous_method = im.Config.get("statistical_test_method")
+    try:
+        im.Config.set("statistical_test_method", "block_bootstrap")
+        rng = np.random.default_rng(5)
+        source = rng.integers(0, 3, 100)
+        dest = np.roll(source, 1)
+        cond = rng.integers(0, 2, 100)
+        kwargs = {"cond": cond} if measure == "cte" else {}
+        est = im.estimator(
+            source, dest, measure=measure, approach="discrete", seed=1, **kwargs
+        )
+
+        result = est.statistical_test(3, block_len=4)
+        assert result.method == "block_bootstrap"
+        assert result.n_tests == 3
+        assert result.test_values.shape == (3,)
+
+        with pytest.raises(ValueError, match="block_len is required.*Config"):
+            est.statistical_test(3)
+    finally:
+        im.Config.set("statistical_test_method", previous_method)
+
+
+def test_effective_val_block_bootstrap():
+    """Effective value matches one-draw block bootstrap and identity gives zero."""
+    rng = np.random.default_rng(5)
+    source = rng.integers(0, 3, 200)
+    dest = np.roll(source, 1)
+    est = im.estimator(source, dest, measure="te", approach="discrete", seed=1)
+    est_ref = im.estimator(source, dest, measure="te", approach="discrete", seed=1)
+    expected = (
+        est_ref.global_val()
+        - est_ref.statistical_test(
+            2, method="block_bootstrap", block_len=5
+        ).test_values[0]
+    )
+    assert est.effective_val(method="block_bootstrap", block_len=5) == pytest.approx(
+        expected
+    )
+    est_identity = im.estimator(source, dest, measure="te", approach="discrete", seed=1)
+    assert est_identity.effective_val(
+        method="block_bootstrap", block_len=len(source) + 1
+    ) == pytest.approx(0.0)
+
+
+@pytest.mark.parametrize("block_len", [None, 0, -3, 2.5, True])
+def test_block_bootstrap_invalid_block_len(block_len):
+    """A missing or invalid block length raises a ValueError."""
+    rng = np.random.default_rng(0)
+    source = rng.integers(0, 2, 50)
+    est = im.estimator(source, np.roll(source, 1), measure="te", approach="discrete")
+    with pytest.raises(ValueError):
+        est.statistical_test(3, method="block_bootstrap", block_len=block_len)
+
+
+@pytest.mark.parametrize("measure", ["te", "cte"])
+@pytest.mark.parametrize("block_len", [None, 0, -3, 2.5, True])
+def test_effective_val_invalid_block_len(measure, block_len):
+    """Effective value rejects missing or invalid block lengths."""
+    rng = np.random.default_rng(0)
+    source = rng.integers(0, 2, 50)
+    kwargs = {"cond": rng.integers(0, 2, 50)} if measure == "cte" else {}
+    est = im.estimator(
+        source, np.roll(source, 1), measure=measure, approach="discrete", **kwargs
+    )
+    with pytest.raises(ValueError):
+        est.effective_val(method="block_bootstrap", block_len=block_len)
+
+
+@pytest.mark.parametrize("measure", ["mi", "te", "cte"])
+def test_statistical_test_restores_state_on_error(measure, monkeypatch):
+    """A failing calculation leaves resampling state and data untouched."""
+    rng = np.random.default_rng(8)
+    source = rng.integers(0, 3, 60)
+    dest = np.roll(source, 1)
+    cond = rng.integers(0, 2, 60)
+    if measure == "mi":
+        est = im.estimator(source, dest, measure="mi", approach="discrete", seed=2)
+        original_data = est.data
+        monkeypatch.setattr(
+            est,
+            "_calculate",
+            lambda: (_ for _ in ()).throw(RuntimeError("boom")),
+        )
+        with pytest.raises(RuntimeError, match="boom"):
+            est.statistical_test(2, method="block_bootstrap", block_len=3)
+        assert est.data is original_data
+        assert est.original_data is None
+        assert not hasattr(est, "permute_src")
+        assert not hasattr(est, "resample_src")
+        return
+
+    kwargs = {"cond": cond} if measure == "cte" else {}
+    est = im.estimator(
+        source, dest, measure=measure, approach="discrete", seed=2, **kwargs
+    )
+    sentinel_data = np.array([0, 1])
+    est.data = sentinel_data
+    est.permute_src = "previous_permute"
+    est.resample_src = "previous_resample"
+    calls = 0
+
+    def failing():
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            raise RuntimeError("boom")
+        return original_calculate()
+
+    original_calculate = est._calculate
+    monkeypatch.setattr(est, "_calculate", failing)
+    with pytest.raises(RuntimeError, match="boom"):
+        est.statistical_test(2, method="block_bootstrap", block_len=3)
+    assert calls == 2
+    assert est.data is sentinel_data
+    assert est.permute_src == "previous_permute"
+    assert est.resample_src == "previous_resample"
+
+
+@pytest.mark.parametrize("measure", ["mi", "te", "cte"])
+def test_statistical_test_restores_state_on_resampling_error(measure, monkeypatch):
+    """A failing resampling draw leaves data and resampling flags untouched."""
+    rng = np.random.default_rng(9)
+    source = rng.integers(0, 3, 60)
+    dest = np.roll(source, 1)
+    cond = rng.integers(0, 2, 60)
+    kwargs = {"cond": cond} if measure == "cte" else {}
+    est = im.estimator(
+        source, dest, measure=measure, approach="discrete", seed=2, **kwargs
+    )
+    original_data = getattr(est, "data", None)
+    previous_permute_src = getattr(est, "permute_src", False)
+    previous_resample_src = getattr(est, "resample_src", False)
+    monkeypatch.setattr(
+        "infomeasure.estimators.mixins.block_bootstrap_indices",
+        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("resample boom")),
+    )
+    with pytest.raises(RuntimeError, match="resample boom"):
+        est.statistical_test(2, method="block_bootstrap", block_len=3)
+    if measure == "mi":
+        assert est.data is original_data
+        assert est.original_data is None
+        assert not hasattr(est, "permute_src")
+        assert not hasattr(est, "resample_src")
+    else:
+        assert not hasattr(est, "data")
+        assert est.permute_src == previous_permute_src
+        assert est.resample_src == previous_resample_src
