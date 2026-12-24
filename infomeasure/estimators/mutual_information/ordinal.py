@@ -121,6 +121,14 @@ class BaseOrdinalMIEstimator(ABC):
         if cond is not None:
             self.symbols_cond = self._symbolize_variable(self.cond)
 
+        self._symbol_cache = (
+            tuple(self.data),
+            getattr(self, "cond", None),
+            self.symbols,
+            getattr(self, "symbols_cond", None),
+        )
+        self._original_symbol_cache = self._symbol_cache
+
     def _symbolize_variable(self, var):
         """Symbolize and reduce one variable to joint permutation codes."""
         return reduce_joint_space(
@@ -133,17 +141,55 @@ class BaseOrdinalMIEstimator(ABC):
             )
         )
 
-    def _current_symbols(self, include_cond=False):
-        """Symbolize the current ``data`` (and ``cond``) arrays.
+    @staticmethod
+    def _same_source_refs(cached_refs, current_refs):
+        return len(cached_refs) == len(current_refs) and all(
+            cached is current for cached, current in zip(cached_refs, current_refs)
+        )
 
-        Statistical tests temporarily replace ``self.data`` with resampled
-        arrays. Symbolizing from the current arrays on every calculation keeps
-        those surrogates distinct instead of reusing the constructor cache.
-        """
-        symbols = [self._symbolize_variable(var) for var in self.data]
+    def _symbol_cache_matches(self, cache, include_cond):
+        data_refs, cond_ref = cache[0], cache[1]
+        if not self._same_source_refs(data_refs, self.data):
+            return False
         if include_cond:
-            return symbols, self._symbolize_variable(self.cond)
-        return symbols
+            return cond_ref is self.cond
+        return True
+
+    def _current_symbols(self, include_cond=False):
+        """Return symbols for the current data/cond, symbolizing only on change.
+
+        The constructor fills the symbol cache once. Normal calculations and
+        local extraction reuse it while the current data and condition array
+        objects are unchanged. Statistical tests replace ``self.data`` with
+        resampled arrays, which invalidates the cache and updates the public
+        ``symbols``/``symbols_cond`` values. Restoring the original sources
+        restores the original cached symbols without re-symbolizing.
+        """
+        if not self._symbol_cache_matches(self._symbol_cache, include_cond):
+            if self._symbol_cache_matches(self._original_symbol_cache, include_cond):
+                self._symbol_cache = self._original_symbol_cache
+                self.symbols = self._symbol_cache[2]
+                if include_cond:
+                    self.symbols_cond = self._symbol_cache[3]
+            else:
+                self.symbols = [self._symbolize_variable(var) for var in self.data]
+                if include_cond:
+                    self.symbols_cond = self._symbolize_variable(self.cond)
+                self._symbol_cache = (
+                    tuple(self.data),
+                    getattr(self, "cond", None),
+                    self.symbols,
+                    getattr(self, "symbols_cond", None),
+                )
+        if include_cond:
+            return self.symbols, self.symbols_cond
+        return self.symbols
+
+    def _test_mi(self, n_tests, method, block_len=None):
+        try:
+            return super()._test_mi(n_tests, method, block_len)
+        finally:
+            self._current_symbols(include_cond=hasattr(self, "symbols_cond"))
 
 
 class OrdinalMIEstimator(BaseOrdinalMIEstimator, MutualInformationEstimator):
