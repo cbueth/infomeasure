@@ -2,6 +2,7 @@
 
 from datetime import datetime
 
+import numpy as np
 import pytest
 from numpy import ndarray, asarray
 
@@ -327,3 +328,25 @@ def test_ordinal_cmi_type_incomparable(data, cond, embedding_dim):
     ):
         est = OrdinalCMIEstimator(*data, cond=cond, embedding_dim=embedding_dim)
         est.result()
+
+
+@pytest.mark.parametrize("method", ["permutation_test", "bootstrap"])
+@pytest.mark.parametrize("kind", ["mi", "cmi"])
+def test_ordinal_mi_cmi_statistical_test_non_degenerate(kind, method):
+    """Ordinal statistical tests re-symbolize resampled data into varying surrogates."""
+    data_x, data_y, cond = generate_autoregressive_series_condition(
+        1, alpha=(0.5, 0.1), beta=0.6, gamma=(0.4, 0.2), length=200
+    )
+    if kind == "mi":
+        est = OrdinalMIEstimator(data_x, data_y, embedding_dim=3, base=2, seed=8)
+    else:
+        est = OrdinalCMIEstimator(
+            data_x, data_y, cond=cond, embedding_dim=3, base=2, seed=8
+        )
+    original_data = est.data
+    result = est.statistical_test(n_tests=10, method=method)
+    assert est.data is original_data
+    assert result.test_values.shape == (10,)
+    assert np.ptp(result.test_values) > 0
+    assert not np.allclose(result.test_values, result.observed_value)
+    assert 0 <= result.p_value <= 1
