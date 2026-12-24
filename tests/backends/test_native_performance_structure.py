@@ -1,11 +1,10 @@
 """Structural performance and acceptance tests for native discrete paths.
 
 These tests are intentionally fast and structural.  They verify the migrated
-descriptor operations (discrete entropy, cross-entropy, MI and CMI) without
-making wall-clock assertions: no Python O(n) preparation calls, no eager local
-computation, lazy/cached global-local intents, and zero-copy descriptors.
-Untouched TE/CTE legacy paths are deliberately not asserted here; the benchmark
-harness covers them once their migrated capabilities exist.
+descriptor operations (discrete entropy, cross-entropy, MI/CMI and TE/CTE)
+without making wall-clock assertions: no Python O(n) preparation calls, no
+eager local computation, lazy/cached global-local intents, and zero-copy
+descriptors.
 """
 
 from __future__ import annotations
@@ -21,6 +20,7 @@ import infomeasure as im
 from infomeasure.backends import common
 from infomeasure.backends import discrete_entropy as entropy_adapter
 from infomeasure.backends import discrete_mi_cmi as mi_cmi_adapter
+from infomeasure.backends import discrete_te_cte as te_cte_adapter
 from infomeasure.backends import protocol as protocol_module
 from infomeasure.backends.descriptors import (
     DescriptorRejection,
@@ -33,7 +33,9 @@ from infomeasure.backends.descriptors import (
 from infomeasure.estimators import base as estimator_base
 from infomeasure.estimators import entropy as entropy_module
 from infomeasure.estimators import mutual_information as mutual_information_module
+from infomeasure.estimators import transfer_entropy as transfer_entropy_module
 from infomeasure.estimators.mutual_information import discrete as mi_discrete_module
+from infomeasure.estimators.transfer_entropy import discrete as te_discrete_module
 from infomeasure.estimators.utils import ordinal as ordinal_utils
 from infomeasure.utils.exceptions import UnsupportedBackendOperationError
 
@@ -127,6 +129,29 @@ MI_CMI_ESTIMATOR_CLASSES = (
     mutual_information_module.AnsbMIEstimator,
     mutual_information_module.AnsbCMIEstimator,
 )
+TE_CTE_ESTIMATOR_CLASSES = (
+    transfer_entropy_module.DiscreteTEEstimator,
+    transfer_entropy_module.DiscreteCTEEstimator,
+    transfer_entropy_module.MillerMadowTEEstimator,
+    transfer_entropy_module.MillerMadowCTEEstimator,
+    transfer_entropy_module.ShrinkTEEstimator,
+    transfer_entropy_module.ShrinkCTEEstimator,
+    transfer_entropy_module.GrassbergerTEEstimator,
+    transfer_entropy_module.GrassbergerCTEEstimator,
+    transfer_entropy_module.ZhangTEEstimator,
+    transfer_entropy_module.ZhangCTEEstimator,
+    transfer_entropy_module.BonachelaTEEstimator,
+    transfer_entropy_module.BonachelaCTEEstimator,
+    transfer_entropy_module.ChaoShenTEEstimator,
+    transfer_entropy_module.ChaoShenCTEEstimator,
+    transfer_entropy_module.ChaoWangJostTEEstimator,
+    transfer_entropy_module.ChaoWangJostCTEEstimator,
+    transfer_entropy_module.BayesTEEstimator,
+    transfer_entropy_module.BayesCTEEstimator,
+    transfer_entropy_module.AnsbTEEstimator,
+    transfer_entropy_module.AnsbCTEEstimator,
+)
+
 MI_X = np.array([1, 1, 2, 2, 1, 1, 2, 2], dtype=np.int64)
 MI_Y = np.array([1, 2, 1, 2, 1, 2, 1, 2], dtype=np.int64)
 MI_Z = np.array([0, 0, 1, 1, 0, 0, 1, 1], dtype=np.int64)
@@ -159,6 +184,34 @@ MI_CMI_LOCAL_CASES = tuple(
     for measure, approach, kwargs in MI_CMI_CASES
     if approach in {"discrete", "miller_madow", "shrink", "grassberger", "zhang"}
 )
+
+
+TE_CTE_CASES = tuple(
+    (measure, approach, kwargs)
+    for measure in ("te", "cte")
+    for approach, kwargs in (
+        ("discrete", {}),
+        ("miller_madow", {}),
+        ("shrink", {}),
+        ("grassberger", {}),
+        ("zhang", {}),
+        ("bonachela", {}),
+        ("chao_shen", {}),
+        ("chao_wang_jost", {}),
+        ("ansb", {}),
+        ("bayes", {"alpha": "jeffrey"}),
+    )
+)
+TE_CTE_LOCAL_CASES = tuple(
+    (measure, approach, kwargs)
+    for measure, approach, kwargs in TE_CTE_CASES
+    if approach in {"discrete", "miller_madow", "shrink", "grassberger", "zhang"}
+)
+TE_SOURCE = np.array([0, 1, 0, 1, 1, 0, 0, 1, 0, 1, 1, 0], dtype=np.int64)
+TE_DEST = np.array([0, 0, 1, 1, 0, 1, 0, 1, 1, 0, 0, 1], dtype=np.int64)
+TE_COND = np.array([0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 1, 1], dtype=np.int64)
+TE_JOINT_COND_2D = np.stack([TE_COND, TE_COND % 2], axis=1)
+TE_JOINT_COND_TUPLE = (TE_COND, TE_COND % 2)
 
 
 def _python_entropy(data, approach, *, base="e", local=False, **kwargs):
@@ -303,11 +356,20 @@ def strict_prep_guard(monkeypatch, prep_guard):
             fail("reduce_joint_space"),
         )
         monkeypatch.setattr(
+            te_discrete_module,
+            "reduce_joint_space",
+            fail("reduce_joint_space"),
+        )
+        monkeypatch.setattr(
             estimator_base.Estimator,
             "_extract_local_values",
             fail("eager local computation"),
         )
-        for estimator_class in ENTROPY_ESTIMATOR_CLASSES + MI_CMI_ESTIMATOR_CLASSES:
+        for estimator_class in (
+            ENTROPY_ESTIMATOR_CLASSES
+            + MI_CMI_ESTIMATOR_CLASSES
+            + TE_CTE_ESTIMATOR_CLASSES
+        ):
             monkeypatch.setattr(
                 estimator_class,
                 "_extract_local_values",
@@ -327,6 +389,7 @@ def forbid_local_allocation(monkeypatch):
 
     monkeypatch.setattr(entropy_adapter, "empty", fail)
     monkeypatch.setattr(mi_cmi_adapter, "empty", fail)
+    monkeypatch.setattr(te_cte_adapter, "empty", fail)
 
 
 @pytest.fixture
@@ -976,5 +1039,370 @@ def test_native_mi_cmi_fallback_paths_make_no_native_calls(
             approach="shrink",
             base="e",
             **extra,
+        ).global_val()
+    assert native_spy.calls == []
+
+
+def _python_te_cte(measure, approach, *, base="e", local=False, cond=TE_COND, **kwargs):
+    extra = {"cond": cond} if measure == "cte" else {}
+    with warnings.catch_warnings(), im.backend("python"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        estimator = im.estimator(
+            TE_SOURCE,
+            TE_DEST,
+            measure=measure,
+            approach=approach,
+            base=base,
+            **extra,
+            **kwargs,
+        )
+        if local:
+            return estimator.global_val(), estimator.local_vals()
+        return estimator.global_val()
+
+
+def _te_cte_estimator(measure, approach, *, base="e", cond=TE_COND, **kwargs):
+    extra = {"cond": cond} if measure == "cte" else {}
+    return im.estimator(
+        TE_SOURCE,
+        TE_DEST,
+        measure=measure,
+        approach=approach,
+        base=base,
+        **extra,
+        **kwargs,
+    )
+
+
+def _exercise_te_cte_flow(
+    measure, approach, kwargs, flow, *, base="e", cond=TE_COND, history=None
+):
+    extra = dict(history or {})
+    with warnings.catch_warnings(), im.backend("rust"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        estimator = _te_cte_estimator(
+            measure, approach, base=base, cond=cond, **extra, **kwargs
+        )
+        if flow == "global":
+            return estimator, estimator.global_val(), None
+        if flow == "local":
+            local_values = estimator.local_vals()
+            return estimator, estimator.res_global, local_values
+        if flow == "local_first":
+            local_values = estimator.local_vals()
+            return estimator, estimator.global_val(), local_values
+        if flow == "global_then_local":
+            global_value = estimator.global_val()
+            local_values = estimator.local_vals()
+            return estimator, global_value, local_values
+    raise ValueError(f"Unknown flow: {flow!r}")
+
+
+@pytest.mark.parametrize("measure,approach,kwargs", TE_CTE_CASES)
+def test_native_te_cte_global_paths_avoid_prep_and_locals(
+    require_native,
+    native_spy,
+    strict_prep_guard,
+    forbid_local_allocation,
+    measure,
+    approach,
+    kwargs,
+):
+    expected = _python_te_cte(measure, approach, **kwargs)
+    guard = strict_prep_guard()
+    native_spy.reset()
+
+    estimator, value, _ = _exercise_te_cte_flow(measure, approach, kwargs, "global")
+
+    assert estimator.backend_used == "rust"
+    assert_allclose(value, expected, atol=1e-12)
+    assert estimator.res_local is None
+    assert native_spy.count_suffix("_global") == 1
+    assert native_spy.count_suffix("_local") == 0
+    assert guard.calls == []
+
+    repeated = estimator.global_val()
+    assert_allclose(repeated, value, atol=1e-12)
+    assert native_spy.count_suffix("_global") == 1
+    assert native_spy.count_suffix("_local") == 0
+    assert guard.calls == []
+
+
+@pytest.mark.parametrize("measure,approach,kwargs", TE_CTE_LOCAL_CASES)
+@pytest.mark.parametrize(
+    "intent,expected_global_calls,expected_local_calls", LOCAL_INTENT_EXPECTATIONS
+)
+def test_native_te_cte_local_intents_are_lazy_and_cached(
+    require_native,
+    native_spy,
+    strict_prep_guard,
+    forbid_python_local_scaling,
+    measure,
+    approach,
+    kwargs,
+    intent,
+    expected_global_calls,
+    expected_local_calls,
+):
+    expected_global = _python_te_cte(measure, approach, **kwargs)
+    expected_local = _python_te_cte(measure, approach, local=True, **kwargs)[1]
+    guard = strict_prep_guard()
+    native_spy.reset()
+
+    estimator, global_value, local_values = _exercise_te_cte_flow(
+        measure, approach, kwargs, intent
+    )
+
+    assert estimator.backend_used == "rust"
+    assert_allclose(global_value, expected_global, atol=1e-12)
+    assert_allclose(local_values, expected_local, atol=1e-12)
+    assert local_values.shape == (len(TE_SOURCE) - 1,)
+    assert native_spy.count_suffix("_global") == expected_global_calls
+    assert native_spy.count_suffix("_local") == expected_local_calls
+    assert guard.calls == []
+
+    cached_local = estimator.local_vals()
+    cached_global = estimator.global_val()
+    assert cached_local is local_values
+    assert_allclose(cached_global, global_value, atol=1e-12)
+    assert native_spy.count_suffix("_global") == expected_global_calls
+    assert native_spy.count_suffix("_local") == expected_local_calls
+    assert guard.calls == []
+
+
+@pytest.mark.parametrize("measure,approach,kwargs", TE_CTE_LOCAL_CASES)
+@pytest.mark.parametrize("base", ["e", 2, 10])
+@pytest.mark.parametrize(
+    "history",
+    [
+        {},
+        {"src_hist_len": 2, "dest_hist_len": 2, "cond_hist_len": 2, "step_size": 2},
+    ],
+)
+def test_native_te_cte_local_first_derives_global_without_second_native_call(
+    require_native,
+    native_spy,
+    strict_prep_guard,
+    forbid_python_local_scaling,
+    measure,
+    approach,
+    kwargs,
+    base,
+    history,
+):
+    expected_global = _python_te_cte(measure, approach, base=base, **history, **kwargs)
+    expected_local = _python_te_cte(
+        measure, approach, base=base, local=True, **history, **kwargs
+    )[1]
+    guard = strict_prep_guard()
+    native_spy.reset()
+
+    estimator, global_value, local_values = _exercise_te_cte_flow(
+        measure, approach, kwargs, "local_first", base=base, history=history
+    )
+
+    max_hist = max(
+        history.get("src_hist_len", 1),
+        history.get("dest_hist_len", 1),
+        history.get("cond_hist_len", 1) if measure == "cte" else 1,
+    )
+    step = history.get("step_size", 1)
+    expected_length = (len(TE_SOURCE) - max_hist * step + step - 1) // step
+    assert estimator.backend_used == "rust"
+    assert local_values.dtype == np.float64
+    assert local_values.shape == (expected_length,)
+    assert native_spy.count_suffix("_global") == 0
+    assert native_spy.count_suffix("_local") == 1
+    assert_allclose(local_values, expected_local, atol=1e-12)
+    assert_allclose(global_value, expected_global, atol=1e-12)
+    assert_allclose(global_value, float(np.mean(local_values)), rtol=1e-12, atol=1e-12)
+    assert guard.calls == []
+
+
+@pytest.mark.parametrize(
+    "measure,approach,arrays,cond,kwargs,needle",
+    [
+        (
+            "te",
+            "ansb",
+            (TE_SOURCE, TE_DEST),
+            None,
+            {"undersampled": 0.1},
+            "Data is not sufficiently undersampled",
+        ),
+        (
+            "cte",
+            "ansb",
+            (TE_SOURCE, TE_DEST),
+            TE_COND,
+            {"undersampled": 0.1},
+            "Data is not sufficiently undersampled",
+        ),
+        (
+            "te",
+            "chao_wang_jost",
+            (np.zeros(len(TE_SOURCE), dtype=np.int64), TE_DEST),
+            None,
+            {},
+            "There are no singletons and doubletons",
+        ),
+        (
+            "cte",
+            "chao_wang_jost",
+            (TE_SOURCE, TE_DEST),
+            np.zeros(len(TE_SOURCE), dtype=np.int64),
+            {},
+            "There are no singletons and doubletons",
+        ),
+    ],
+)
+def test_native_te_cte_warning_metadata_paths_avoid_prep(
+    require_native,
+    native_spy,
+    strict_prep_guard,
+    caplog,
+    measure,
+    approach,
+    arrays,
+    cond,
+    kwargs,
+    needle,
+):
+    guard = strict_prep_guard()
+    native_spy.reset()
+    caplog.clear()
+    extra = {"cond": cond} if measure == "cte" else {}
+    with caplog.at_level("WARNING"), warnings.catch_warnings(), im.backend("rust"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        estimator = im.estimator(
+            *arrays,
+            measure=measure,
+            approach=approach,
+            base="e",
+            **extra,
+            **kwargs,
+        )
+        estimator.global_val()
+    assert estimator.backend_used == "rust"
+    assert any(needle in record.getMessage() for record in caplog.records)
+    assert native_spy.count_suffix("_global") == 1
+    assert native_spy.count_suffix("_local") == 0
+    assert guard.calls == []
+
+
+@pytest.mark.parametrize(
+    "cond",
+    [
+        TE_JOINT_COND_2D,
+        TE_JOINT_COND_TUPLE,
+    ],
+    ids=["2d", "tuple"],
+)
+def test_native_cte_joint_condition_construction_avoids_reduce(
+    require_native,
+    native_spy,
+    strict_prep_guard,
+    cond,
+):
+    expected_global = _python_te_cte("cte", "discrete", cond=cond, base=2)
+    expected_local = _python_te_cte("cte", "discrete", cond=cond, base=2, local=True)[1]
+    guard = strict_prep_guard()
+    native_spy.reset()
+    with warnings.catch_warnings(), im.backend("rust"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        estimator = im.estimator(
+            TE_SOURCE,
+            TE_DEST,
+            measure="cte",
+            approach="discrete",
+            cond=cond,
+            base=2,
+        )
+        global_value = estimator.global_val()
+        local_values = estimator.local_vals()
+    assert estimator.backend_used == "rust"
+    assert_allclose(global_value, expected_global, atol=1e-12)
+    assert_allclose(local_values, expected_local, atol=1e-12)
+    assert estimator._cond_cache is None
+    assert native_spy.count_suffix("_global") == 1
+    assert native_spy.count_suffix("_local") == 1
+    assert guard.calls == []
+
+
+@pytest.mark.parametrize("measure", ["te", "cte"])
+def test_native_te_cte_strided_mixed_and_wide_descriptor_paths_avoid_prep(
+    require_native,
+    native_spy,
+    strict_prep_guard,
+    forbid_python_local_scaling,
+    measure,
+):
+    arrays = (
+        np.array([-3, 99, 0, 99, 7, 99, -3, 99, 0, 99, 7, 99, 1, 99], dtype=np.int16)[
+            ::2
+        ],
+        np.array([0, 2**63, 2**64 - 1, 0, 2**63, 1, 0], dtype=np.uint64),
+    )
+    cond = np.array([True, False] * 7, dtype=np.bool_)[::2]
+    extra = {"cond": cond} if measure == "cte" else {}
+    expected_global, expected_local = _python_te_cte_ref_arrays(
+        measure, "shrink", arrays, cond
+    )
+    guard = strict_prep_guard()
+    native_spy.reset()
+    with warnings.catch_warnings(), im.backend("rust"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        estimator = im.estimator(
+            *arrays,
+            measure=measure,
+            approach="shrink",
+            base="e",
+            **extra,
+        )
+        local_values = estimator.local_vals()
+        global_value = estimator.global_val()
+    assert estimator.backend_used == "rust"
+    assert_allclose(local_values, expected_local, atol=1e-12)
+    assert_allclose(global_value, expected_global, atol=1e-12)
+    assert native_spy.count_suffix("_global") == 0
+    assert native_spy.count_suffix("_local") == 1
+    assert guard.calls == []
+
+
+def _python_te_cte_ref_arrays(measure, approach, arrays, cond):
+    extra = {"cond": cond} if measure == "cte" else {}
+    with warnings.catch_warnings(), im.backend("python"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        estimator = im.estimator(
+            *arrays, measure=measure, approach=approach, base="e", **extra
+        )
+        return estimator.global_val(), estimator.local_vals()
+
+
+@pytest.mark.parametrize("measure", ["te", "cte"])
+def test_native_te_cte_fallback_paths_make_no_native_calls(
+    require_native, native_spy, caplog, measure
+):
+    source = np.array([1.0, 2.0, 1.0, 2.0, 1.0, 2.0], dtype=np.float64)
+    dest = np.array([0, 1, 0, 1, 0, 1], dtype=np.int64)
+    cond = np.array([0, 0, 1, 1, 0, 1], dtype=np.int64)
+    extra = {"cond": cond} if measure == "cte" else {}
+    native_spy.reset()
+    caplog.clear()
+    with caplog.at_level("WARNING"), im.backend("auto"), warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        estimator = im.estimator(
+            source, dest, measure=measure, approach="shrink", base="e", **extra
+        )
+        estimator.global_val()
+    assert estimator.backend_used == "python"
+    assert native_spy.calls == []
+    assert any(
+        "does not support label dtype" in record.getMessage()
+        for record in caplog.records
+    )
+    with im.backend("rust"), pytest.raises(UnsupportedBackendOperationError):
+        im.estimator(
+            source, dest, measure=measure, approach="shrink", base="e", **extra
         ).global_val()
     assert native_spy.calls == []

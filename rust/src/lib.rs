@@ -5,8 +5,8 @@
 //!
 //! Python owns public validation, descriptor preparation, warnings and
 //! logarithmic-unit conversion. The core owns estimator calculations. Native
-//! entries receive typed array/group descriptors or flat caller-owned buffers;
-//! NumPy is deliberately not a Rust dependency.
+//! entries receive typed array/group descriptors; NumPy is deliberately not a
+//! Rust dependency.
 
 use pyo3::prelude::*;
 

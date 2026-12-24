@@ -36,7 +36,11 @@ def is_supported_base(base) -> bool:
         return False
     try:
         if isinstance(base, int):
-            return base > 0 and base != 1
+            if base <= 0 or base == 1:
+                return False
+            # Preserve fallback for Python integers that cannot be represented
+            # as a finite float (matching float(base) conversion in Python).
+            return bool(isfinite(float(base)))
         return bool(isfinite(base) and base > 0 and base != 1)
     except (TypeError, ValueError, OverflowError):
         return False

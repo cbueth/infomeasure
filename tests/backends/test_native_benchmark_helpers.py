@@ -338,6 +338,323 @@ def test_build_cmi_direct_uses_descriptor_abi(
         assert call[-1] == 1.0
 
 
+class _RecordingTransferDirectNative:
+    def __init__(self):
+        self.calls = []
+
+    def te_discrete_mle_global(self, source_wire, dest_wire, src_hist, dest_hist, step):
+        self.calls.append(
+            ("te_global", source_wire, dest_wire, src_hist, dest_hist, step)
+        )
+        return 1.5
+
+    def te_discrete_mle_local(
+        self, source_wire, dest_wire, src_hist, dest_hist, step, address, scale
+    ):
+        self.calls.append(
+            (
+                "te_local",
+                source_wire,
+                dest_wire,
+                src_hist,
+                dest_hist,
+                step,
+                address,
+                scale,
+            )
+        )
+        return 2.5
+
+    def te_discrete_ansb_global(
+        self, source_wire, dest_wire, src_hist, dest_hist, step
+    ):
+        self.calls.append(
+            ("te_ansb", source_wire, dest_wire, src_hist, dest_hist, step)
+        )
+        return 3.5, [(8, 4, 2, 1)] * 4
+
+    def te_discrete_chao_wang_jost_global(
+        self, source_wire, dest_wire, src_hist, dest_hist, step
+    ):
+        self.calls.append(("te_cwj", source_wire, dest_wire, src_hist, dest_hist, step))
+        return 4.5, [(8, 4, 0, 0)] * 4
+
+    def te_discrete_bayes_global(
+        self,
+        source_wire,
+        dest_wire,
+        src_hist,
+        dest_hist,
+        step,
+        alpha_kind,
+        alpha_value,
+        k_override,
+    ):
+        self.calls.append(
+            (
+                "te_bayes",
+                source_wire,
+                dest_wire,
+                src_hist,
+                dest_hist,
+                step,
+                alpha_kind,
+                alpha_value,
+                k_override,
+            )
+        )
+        return 5.5
+
+    def cte_discrete_mle_global(
+        self,
+        source_wire,
+        dest_wire,
+        cond_wire,
+        src_hist,
+        dest_hist,
+        cond_hist,
+        step,
+    ):
+        self.calls.append(
+            (
+                "cte_global",
+                source_wire,
+                dest_wire,
+                cond_wire,
+                src_hist,
+                dest_hist,
+                cond_hist,
+                step,
+            )
+        )
+        return 6.5
+
+    def cte_discrete_mle_local(
+        self,
+        source_wire,
+        dest_wire,
+        cond_wire,
+        src_hist,
+        dest_hist,
+        cond_hist,
+        step,
+        address,
+        scale,
+    ):
+        self.calls.append(
+            (
+                "cte_local",
+                source_wire,
+                dest_wire,
+                cond_wire,
+                src_hist,
+                dest_hist,
+                cond_hist,
+                step,
+                address,
+                scale,
+            )
+        )
+        return 7.5
+
+
+def _assert_te_direct_calls(native, source_wire, dest_wire, expected_calls):
+    assert tuple(call[0] for call in native.calls) == expected_calls
+    for call in native.calls:
+        assert call[1] == source_wire
+        assert call[2] == dest_wire
+        assert call[3:6] == (2, 3, 2)
+    local_calls = [call for call in native.calls if call[0].endswith("_local")]
+    for call in local_calls:
+        assert call[-2] != 0
+        assert call[-1] == 1.0
+
+
+@pytest.mark.parametrize(
+    "intent,expected_result,expected_calls,expected_size_count",
+    [
+        ("global", 1.5, ("te_global",), 0),
+        ("local", 2.5, ("te_local",), 1),
+        ("local_first", 2.5, ("te_local",), 1),
+        ("global_then_local", 1.5, ("te_global", "te_local"), 1),
+    ],
+)
+def test_build_te_direct_uses_descriptor_abi_and_prop_time(
+    benchmark,
+    monkeypatch,
+    intent,
+    expected_result,
+    expected_calls,
+    expected_size_count,
+):
+    source = benchmark.np.arange(24, dtype=benchmark.np.int32)
+    dest = benchmark.np.arange(24, dtype=benchmark.np.int64) % 3
+    case = benchmark.BenchmarkCase(
+        measure="transfer_entropy",
+        approach="mle",
+        intent=intent,
+        n=len(source),
+        dtype="int32",
+        alphabet=3,
+        te_params=(
+            ("prop_time", 2),
+            ("src_hist_len", 2),
+            ("dest_hist_len", 3),
+            ("step_size", 2),
+        ),
+    )
+    native = _RecordingTransferDirectNative()
+    sizes = []
+    original_empty = benchmark.np.empty
+
+    def recording_empty(shape, *args, **kwargs):
+        sizes.append(int(shape))
+        return original_empty(shape, *args, **kwargs)
+
+    monkeypatch.setattr(benchmark.np, "empty", recording_empty)
+    direct = benchmark.build_direct_callable(native, case, [source, dest])
+
+    assert direct() == pytest.approx(expected_result)
+    effective_source, effective_dest = benchmark._te_arrays_after_prop_time(
+        [source, dest], case
+    )
+    source_wire = benchmark._descriptor_group(effective_source)
+    dest_wire = benchmark._descriptor_group(effective_dest)
+    expected_local_length = (len(effective_source) - 3 * 2 + 2 - 1) // 2
+    _assert_te_direct_calls(native, source_wire, dest_wire, expected_calls)
+    assert sizes == [expected_local_length] * expected_size_count
+
+
+@pytest.mark.parametrize(
+    "approach,kwargs,expected_name,expected_tail",
+    [
+        ("ansb", {"undersampled": 10.0}, "te_ansb", (1, 1, 1)),
+        ("chao_wang_jost", {}, "te_cwj", (1, 1, 1)),
+        (
+            "bayes",
+            {"alpha": "jeffrey", "K": 7},
+            "te_bayes",
+            (1, 1, 1, "jeffrey", 0.0, 7),
+        ),
+    ],
+)
+def test_build_te_direct_tuple_unwrap_and_bayes_parameters(
+    benchmark, approach, kwargs, expected_name, expected_tail
+):
+    source = benchmark.np.array([0, 1, 0, 1, 1, 0, 0, 1], dtype=benchmark.np.int32)
+    dest = benchmark.np.array([0, 0, 1, 1, 0, 1, 0, 1], dtype=benchmark.np.int64)
+    case = benchmark.BenchmarkCase(
+        measure="transfer_entropy",
+        approach=approach,
+        intent="global",
+        n=len(source),
+        dtype="int32",
+        alphabet=2,
+        kwargs=tuple(kwargs.items()),
+        te_params=(("src_hist_len", 1), ("dest_hist_len", 1), ("step_size", 1)),
+    )
+    native = _RecordingTransferDirectNative()
+    direct = benchmark.build_direct_callable(native, case, [source, dest])
+
+    assert direct() == pytest.approx(
+        {"te_ansb": 3.5, "te_cwj": 4.5, "te_bayes": 5.5}[expected_name]
+    )
+    assert len(native.calls) == 1
+    call = native.calls[0]
+    assert call[0] == expected_name
+    assert call[3:] == expected_tail
+
+
+def _assert_cte_direct_calls(native, wires, expected_calls):
+    assert tuple(call[0] for call in native.calls) == expected_calls
+    for call in native.calls:
+        assert call[1:4] == wires
+        assert call[4:8] == (2, 2, 3, 2)
+    local_calls = [call for call in native.calls if call[0].endswith("_local")]
+    for call in local_calls:
+        assert call[-2] != 0
+        assert call[-1] == 1.0
+
+
+@pytest.mark.parametrize(
+    "intent,expected_result,expected_calls,expected_size_count",
+    [
+        ("global", 6.5, ("cte_global",), 0),
+        ("local", 7.5, ("cte_local",), 1),
+        ("local_first", 7.5, ("cte_local",), 1),
+        ("global_then_local", 6.5, ("cte_global", "cte_local"), 1),
+    ],
+)
+def test_build_cte_direct_uses_descriptor_abi_and_local_prefix(
+    benchmark,
+    monkeypatch,
+    intent,
+    expected_result,
+    expected_calls,
+    expected_size_count,
+):
+    source = benchmark.np.array([0, 1, 0, 1, 1, 0, 0, 1] * 3, dtype=benchmark.np.int32)
+    dest = benchmark.np.array([0, 0, 1, 1, 0, 1, 0, 1] * 3, dtype=benchmark.np.int64)
+    cond = benchmark.np.array([0, 0, 0, 0, 1, 1, 1, 1] * 3, dtype=benchmark.np.int64)
+    case = benchmark.BenchmarkCase(
+        measure="conditional_transfer_entropy",
+        approach="mle",
+        intent=intent,
+        n=len(source),
+        dtype="int32",
+        alphabet=2,
+        te_params=(
+            ("src_hist_len", 2),
+            ("dest_hist_len", 2),
+            ("cond_hist_len", 3),
+            ("step_size", 2),
+        ),
+    )
+    native = _RecordingTransferDirectNative()
+    sizes = []
+    original_empty = benchmark.np.empty
+
+    def recording_empty(shape, *args, **kwargs):
+        sizes.append(int(shape))
+        return original_empty(shape, *args, **kwargs)
+
+    monkeypatch.setattr(benchmark.np, "empty", recording_empty)
+    direct = benchmark.build_direct_callable(native, case, [source, dest, cond])
+
+    assert direct() == pytest.approx(expected_result)
+    wires = tuple(benchmark._descriptor_group(item) for item in (source, dest, cond))
+    expected_local_length = ((len(source) - 3 * 2) + 2 - 1) // 2
+    _assert_cte_direct_calls(native, wires, expected_calls)
+    assert sizes == [expected_local_length] * expected_size_count
+
+
+def test_build_cte_direct_rejects_prop_time_and_joint_unsupported_dimensions(benchmark):
+    source = benchmark.np.array([0, 1, 0, 1], dtype=benchmark.np.int32)
+    dest = benchmark.np.array([0, 0, 1, 1], dtype=benchmark.np.int64)
+    cond = benchmark.np.array([0, 0, 0, 0], dtype=benchmark.np.int64)
+    base = dict(
+        measure="conditional_transfer_entropy",
+        approach="mle",
+        intent="global",
+        n=len(source),
+        dtype="int32",
+        alphabet=2,
+    )
+    with_prop = benchmark.BenchmarkCase(**base, te_params=(("prop_time", 1),))
+    with pytest.raises(benchmark.DirectBaselineUnavailable, match="prop_time/offset"):
+        benchmark.build_direct_callable(
+            _RecordingTransferDirectNative(), with_prop, [source, dest, cond]
+        )
+    matrix_cond = benchmark.np.array([[0, 0], [0, 0], [1, 1], [1, 1]])
+    direct_case = benchmark.BenchmarkCase(**base)
+    with pytest.raises(benchmark.DirectBaselineUnavailable, match="one-dimensional"):
+        benchmark.build_direct_callable(
+            _RecordingTransferDirectNative(),
+            direct_case,
+            [source, dest, matrix_cond],
+        )
+
+
 def test_loglog_slope_fits_power_law_flat_and_invalid_points(benchmark):
     power_law = [
         (1.0, 3.0),
@@ -444,9 +761,20 @@ def test_case_matrix_includes_required_scenarios_and_aliases(benchmark):
             "entropy",
             "mutual_information",
             "conditional_mutual_information",
+            *benchmark.TRANSFER_MEASURES,
             *benchmark.PLANNED_MEASURES,
         )
     )
+    assert not any(case.to_meta()["planned"] for case in full)
+    assert {case.measure for case in smoke} == set(benchmark.MEASURES)
+    assert {
+        case.approach for case in smoke if case.measure == "transfer_entropy"
+    } == set(benchmark.ENTROPY_APPROACHES)
+    assert {
+        case.approach
+        for case in smoke
+        if case.measure == "conditional_transfer_entropy"
+    } == set(benchmark.ENTROPY_APPROACHES)
     assert {case.dtype for case in full} >= set(benchmark.DTYPE_SCENARIOS)
     assert benchmark.HIGH_CARDINALITY_ALPHABET in {case.alphabet for case in full}
     assert all(
@@ -461,6 +789,37 @@ def test_case_matrix_includes_required_scenarios_and_aliases(benchmark):
     assert any(case.arity == 4 for case in full)
     assert any(case.te_params for case in full)
     assert all(case.case_id().count("|n=") == 1 for case in full)
+
+
+def _matching_cases(cases, measure, approach, warning_case):
+    return [
+        case
+        for case in cases
+        if case.measure == measure
+        and case.approach == approach
+        and case.warning_case == warning_case
+    ]
+
+
+@pytest.mark.parametrize(
+    "measure", ["transfer_entropy", "conditional_transfer_entropy"]
+)
+@pytest.mark.parametrize(
+    "approach, kwargs, warning_case",
+    [
+        ("chao_wang_jost", {}, "cwj_no_singletons_doubletons"),
+        ("ansb", {"undersampled": 0.1}, "ansb_undersampled"),
+    ],
+)
+def test_smoke_cases_include_te_cte_warning_metadata(
+    benchmark, measure, approach, kwargs, warning_case
+):
+    matching = _matching_cases(
+        benchmark.build_cases("smoke"), measure, approach, warning_case
+    )
+    assert len(matching) == 1
+    assert matching[0].kwargs_dict == kwargs
+    assert matching[0].input_count == (2 if measure == "transfer_entropy" else 3)
 
 
 def test_filter_cases_supports_aliases_and_size_limits(benchmark):
@@ -653,3 +1012,55 @@ def test_benchmark_quick_stats_shrink_matches_python(
     assert comparison["global_values_match"] is True
     assert comparison["local_lengths_match"] is expected_local_lengths_match
     assert comparison["local_values_match"] is expected_local_values_match
+
+
+@pytest.mark.parametrize(
+    "measure", ["transfer_entropy", "conditional_transfer_entropy"]
+)
+@pytest.mark.parametrize(
+    "intent,expected_local_lengths,expected_local_values",
+    [
+        ("global", None, None),
+        ("local_first", True, True),
+        ("global_then_local", True, True),
+    ],
+)
+def test_benchmark_quick_stats_te_cte_matches_python(
+    benchmark,
+    require_native,
+    measure,
+    intent,
+    expected_local_lengths,
+    expected_local_values,
+):
+    import infomeasure as im
+
+    case = benchmark.BenchmarkCase(
+        measure=measure,
+        approach="shrink",
+        intent=intent,
+        n=256,
+        dtype="int64",
+        alphabet=4,
+    )
+    result = benchmark.run_case(
+        case,
+        im_module=im,
+        native=require_native,
+        capabilities=frozenset(require_native.CAPABILITIES),
+        native_backend="rust",
+        warmup=0,
+        repeats=1,
+        min_repeat_seconds=0.0,
+        max_batch=1,
+        gc_control=False,
+        quick_stats=True,
+        use_direct=True,
+        seed=benchmark.DEFAULT_SEED,
+        skip_exceptions=(),
+    )
+    assert result["status"] == "ok"
+    comparison = result["quick_stats"]["comparison"]
+    assert comparison["global_values_match"] is True
+    assert comparison["local_lengths_match"] is expected_local_lengths
+    assert comparison["local_values_match"] is expected_local_values
