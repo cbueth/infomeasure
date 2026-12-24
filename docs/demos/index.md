@@ -32,6 +32,15 @@ See how different approaches perform on large datasets.
 +++
 {ref}`See demo »<time_performance>`
 :::
+
+:::{grid-item-card} {material-regular}`cloud;2em` Climate Conditional MI
+:link: climate_conditional_mi_demo
+:link-type: ref
+Estimate conditional mutual information for **seasonal climate data**\
+with several estimators and compare with a Gaussian baseline.
++++
+{ref}`See demo »<climate_conditional_mi_demo>`
+:::
 ::::
 
 
@@ -43,4 +52,5 @@ See how different approaches perform on large datasets.
    gaussian_data
    Schreiber_Article
    Time_Performance
+   climate_conditional_mi
 ```
