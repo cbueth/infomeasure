@@ -53,10 +53,17 @@ CMI is symmetric under the same condition $Z$, $I(X;Y \mid Z) = I(Y;X \mid Z)$.
 ```
 
 This package also allows the user to calculate the {ref}`Local Values` of CMI.
+Statistical testing and the block bootstrap are available for two-variable CMI
+estimators, see {ref}`hypothesis testing`; multi-variable CMI calculations with more
+than two data variables are supported, but their statistical tests are not supported.
 
 ## Multidimensional Conditioning
 Only one conditional RV is allowed, a workaround is using joint variables as conditions.
 For continuous estimators, one can join the data into a high-dimensional space by stacking the variables into a single array.
+For the kernel estimator, each data variable and the conditioning variable may also be
+passed as a 2D array with multiple columns; each variable is evaluated together with the
+complete conditioning column block in the generalized formula above. All data and
+conditioning arrays must have the same number of rows.
 For discrete estimators, one can pass multiple RVs as a tuple:
 
 ```python

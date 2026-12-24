@@ -88,7 +88,7 @@ est.effective_val()
 Like this, {ref}`effective_te` can be accessed.
 {ref}`Local Transfer Entropy` is not supported for the Renyi and Tsallis TE.
 
-{ref}`hypothesis testing` can be conducted, with either a permutation test or bootstrapping.
+{ref}`hypothesis testing` can be conducted, with a permutation test, bootstrap, or block bootstrap for autocorrelated time series.
 
 ```{code-cell}
 stat_test = est.statistical_test(n_tests=50, method="permutation_test")
