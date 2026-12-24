@@ -193,7 +193,7 @@ class KernelCMIEstimator(BaseKernelMIEstimator, ConditionalMutualInformationEsti
 
     .. math::
 
-        I(X_1, \ldots, X_k | Z) = -\sum p(x_1, \ldots, x_k, z) \log
+        I(X_1; \ldots; X_k | Z) = -\sum p(x_1, \ldots, x_k, z) \log
             \left( \frac{p(x_1, \ldots, x_k, z) p(z)}
             {\prod_{i=1}^{k} p(x_i, z)} \right)
 
