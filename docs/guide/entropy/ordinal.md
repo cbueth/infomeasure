@@ -92,6 +92,14 @@ print(f"Distribution: {est.dist_dict}")
 print(f"Probabilities sum to: {sum(est.dist_dict.values()):.1f}")
 ```
 
+With the Rust backend, after calculation, `dist_dict` and `patterns` are
+materialized lazily on first explicit attribute access using the Python
+reference implementation; normal native calculations do not perform Python
+symbolization. Before calculation `patterns` is `None` and accessing `dist_dict`
+raises `AttributeError`. Non-finite continuous inputs (NaN or infinity) are not
+supported by the native ordinal binding and raise a clear error; use the Python
+backend for such data.
+
 The estimator is implemented in the {py:class}`OrdinalEntropyEstimator <infomeasure.estimators.entropy.ordinal.OrdinalEntropyEstimator>` class,
 which is part of the {py:mod}`im.measures.entropy <infomeasure.estimators.entropy>` module.
 

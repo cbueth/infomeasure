@@ -11,11 +11,13 @@
 use pyo3::prelude::*;
 
 mod common;
+mod continuous;
 mod descriptor;
 mod discrete_cross_entropy;
 mod discrete_entropy;
 mod discrete_mi_cmi;
 mod discrete_te_cte;
+mod ordinal_entropy;
 mod output;
 mod raw_buffer;
 mod stats;
@@ -30,6 +32,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     capabilities.extend_from_slice(discrete_cross_entropy::CAPABILITIES);
     capabilities.extend_from_slice(discrete_mi_cmi::CAPABILITIES);
     capabilities.extend_from_slice(discrete_te_cte::CAPABILITIES);
+    capabilities.extend_from_slice(ordinal_entropy::CAPABILITIES);
 
     module.add("BINDING_API_VERSION", BINDING_API_VERSION)?;
     module.add("CORE_VERSION", CORE_VERSION)?;
@@ -38,6 +41,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     discrete_cross_entropy::register(module)?;
     discrete_mi_cmi::register(module)?;
     discrete_te_cte::register(module)?;
+    ordinal_entropy::register(module)?;
     stats::register(module)?;
     Ok(())
 }

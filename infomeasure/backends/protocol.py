@@ -19,7 +19,8 @@ this operation (so another operation or Python may handle it) or a
 ``DescriptorRejection`` for an unsupported descriptor input. Descriptor
 rejections are handled pre-call: explicit ``rust`` raises the clear unsupported
 reason and ``auto`` emits any Python-owned fallback warning before using
-Python.
+Python. Hard rejections (unsupported numeric layouts for continuous inputs)
+raise under both ``auto`` and explicit ``rust``.
 
 The shared runner chooses the requested entry point, converts natural-log
 results using Python's log-base convention, and wraps local computation in a
@@ -152,7 +153,7 @@ def validate_native_tuple(result, size: int, entry_point: str, fields):
 
 
 def _descriptor_rejection(selected_backend: str, rejection: DescriptorRejection):
-    if selected_backend == "rust":
+    if rejection.hard or selected_backend == "rust":
         raise UnsupportedBackendOperationError(rejection.reason)
     if selected_backend == "auto" and rejection.warning:
         logger.warning(rejection.warning)

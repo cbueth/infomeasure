@@ -2,6 +2,7 @@
 
 from numpy import sum as np_sum, concatenate, ndarray
 
+from ..backends import backend
 from ..estimators.entropy import (
     RenyiEntropyEstimator,
     TsallisEntropyEstimator,
@@ -13,6 +14,24 @@ from ..estimators.entropy import (
     ShrinkEntropyEstimator,
 )
 from ..estimators.functional import get_estimator_class
+
+
+def _distribution_jsd(estimator_class, data, kwargs):
+    estimators = tuple(estimator_class(var, **kwargs) for var in data)
+    marginal = sum(estimator.global_val() for estimator in estimators) / len(data)
+    # the distributions have some matching and some unique keys, create a new dict
+    # with the sum of the values of union of keys
+    dists = [estimator.dist_dict for estimator in estimators]
+    # dict(
+    #   m_i: (p(x_i) + q(x_i) + ... + r(x_i)) / n
+    # )
+    dists = {
+        key: sum(dist.get(key, 0) for dist in dists) / len(dists)
+        for key in set().union(*dists)
+    }
+    mixture = list(dists.values())
+    mixture = -np_sum(mixture * estimators[0]._log_base(mixture))
+    return mixture - marginal
 
 
 def jensen_shannon_divergence(*data, approach: str | None = None, **kwargs):
@@ -72,30 +91,21 @@ def jensen_shannon_divergence(*data, approach: str | None = None, **kwargs):
             "The Jensen-Shannon Divergence is not supported for the "
             f"{estimator_class.__name__} estimator."
         )
+    if issubclass(estimator_class, OrdinalEntropyEstimator):
+        # Ordinal JSD relies on the estimator's permutation distribution dict,
+        # which the direct native result intentionally does not materialize in
+        # Python. Keep composite ordinal JSD on the Python reference branch.
+        with backend("python"):
+            return _distribution_jsd(estimator_class, data, kwargs)
     if issubclass(
         estimator_class,
         (
-            OrdinalEntropyEstimator,
             BayesEntropyEstimator,
             DiscreteEntropyEstimator,
             ShrinkEntropyEstimator,
         ),
     ):
-        estimators = tuple(estimator_class(var, **kwargs) for var in data)
-        marginal = sum(estimator.global_val() for estimator in estimators) / len(data)
-        # the distributions have some matching and some unique keys, create a new dict
-        # with the sum of the values of union of keys
-        dists = [estimator.dist_dict for estimator in estimators]
-        # dict(
-        #   m_i: (p(x_i) + q(x_i) + ... + r(x_i)) / n
-        # )
-        dists = {
-            key: sum(dist.get(key, 0) for dist in dists) / len(dists)
-            for key in set().union(*dists)
-        }
-        mixture = list(dists.values())
-        mixture = -np_sum(mixture * estimators[0]._log_base(mixture))
-        return mixture - marginal
+        return _distribution_jsd(estimator_class, data, kwargs)
     if issubclass(estimator_class, KernelEntropyEstimator):
         # The mixture distribution is the union of the data, as the kernel density
         # estimation is applied afterward.

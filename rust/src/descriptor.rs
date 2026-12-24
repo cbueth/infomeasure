@@ -346,6 +346,37 @@ impl RawDescriptor {
         }
     }
 
+    /// Read one element as `f64`, converting every supported numeric dtype
+    /// (bool, signed/unsigned integers, f32, f64). Integer values outside the
+    /// exact `f64` integer range (>2^53) may be rounded; ordinal calculations
+    /// preserve exact integer values through their `i128` symbolization path.
+    /// Only valid after `validate`.
+    #[inline]
+    pub(crate) unsafe fn read_f64(&self, row: usize, col: usize) -> f64 {
+        match self.dtype {
+            NumericDType::Bool => f64::from(u8::from(
+                unsafe { self.element_ptr::<u8>(row, col).read() } != 0,
+            )),
+            NumericDType::I8 => unsafe { f64::from(self.element_ptr::<i8>(row, col).read()) },
+            NumericDType::I16 => unsafe { f64::from(self.element_ptr::<i16>(row, col).read()) },
+            NumericDType::I32 => unsafe { f64::from(self.element_ptr::<i32>(row, col).read()) },
+            NumericDType::I64 => unsafe { self.element_ptr::<i64>(row, col).read() as f64 },
+            NumericDType::U8 => unsafe { f64::from(self.element_ptr::<u8>(row, col).read()) },
+            NumericDType::U16 => unsafe { f64::from(self.element_ptr::<u16>(row, col).read()) },
+            NumericDType::U32 => unsafe { f64::from(self.element_ptr::<u32>(row, col).read()) },
+            NumericDType::U64 => unsafe { self.element_ptr::<u64>(row, col).read() as f64 },
+            NumericDType::F32 => unsafe { f64::from(self.element_ptr::<f32>(row, col).read()) },
+            NumericDType::F64 => unsafe { self.element_ptr::<f64>(row, col).read() },
+        }
+    }
+
+    /// Whether this descriptor is a one-dimensional array or single-column
+    /// component (`cols == 1`, with either standalone or joint col stride).
+    pub(crate) fn is_1d_column(&self) -> bool {
+        self.cols == 1
+            && (self.col_stride == 0 || self.col_stride == self.dtype.itemsize() as isize)
+    }
+
     /// Read a narrow discrete label exactly as `i32`.
     #[inline]
     pub(crate) unsafe fn read_i32_exact(&self, row: usize, col: usize) -> i32 {
