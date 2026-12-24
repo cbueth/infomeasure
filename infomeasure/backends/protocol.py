@@ -11,7 +11,8 @@ An adapter declares an operation with:
 
 * a prepare callback: O(1) validation plus compact typed descriptors,
 * a global-only invocation callback (required),
-* an optional local invocation callback receiving the Python-decided scale.
+* an optional local invocation callback receiving the Python-decided scale and
+  returning already-scaled locals plus the scaled global value.
 
 ``prepare`` returns ``NOT_APPLICABLE`` when the request is not applicable to
 this operation (so another operation or Python may handle it) or a
@@ -23,18 +24,18 @@ Python.
 The shared runner chooses the requested entry point, converts natural-log
 results using Python's log-base convention, and wraps local computation in a
 lazy loader so a later ``local_vals()`` call does not re-prepare inputs or
-switch backends. Operations opting into native local scaling pass the
-Python-decided scale to the binding, which writes already-scaled locals and
-returns the scaled global in one pass; protocol never rescales or averages
-those locals in Python. The native global preserves Python's
-``mean(natural locals) * scale`` operation order, with compensated summation
-allowed to differ from NumPy's pairwise mean by a few ulp.
+switch backends. Local entry points receive the Python-decided scale, write
+already-scaled locals, and return the scaled global in one pass; protocol
+never rescales or averages those locals in Python. The native global
+preserves Python's ``mean(natural locals) * scale`` operation order, with
+compensated summation allowed to differ from NumPy's pairwise mean by a few
+ulp.
 """
 
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from numpy import mean, ndarray
+from numpy import ndarray
 
 from ..utils.config import logger
 from ..utils.exceptions import UnsupportedBackendOperationError
@@ -42,7 +43,6 @@ from . import common
 from .common import (
     entropy_scale,
     scale_zero_base_scalar,
-    scale_zero_base_values,
     unsupported,
 )
 from .descriptors import DescriptorRejection
@@ -104,11 +104,6 @@ class NativeOperation:
     predicate: Callable[[Any], bool] | None = None
     validate: Callable[[Any], str | None] | None = None
     local_unavailable_error: Callable[[], BaseException] | None = None
-    # True when invoke_local passes ``scale`` to the binding and receives
-    # already-scaled locals plus the scaled global. False applies Python
-    # scaling. With derive_global=False a local loader returns ``None`` as its
-    # global value.
-    scaled_locals: bool = False
 
     @property
     def required_global_capability(self) -> str:
@@ -147,35 +142,6 @@ def _validate_local_array(local_values):
         )
 
 
-def _scale_local(
-    local_nats: ndarray,
-    native_global,
-    scale: float,
-    *,
-    derive_global: bool = True,
-):
-    _validate_local_array(local_nats)
-    if scale == 0.0:
-        local_values = scale_zero_base_values(local_nats)
-        if native_global is not None:
-            global_value = scale_zero_base_scalar(native_global)
-        elif derive_global:
-            global_value = float(mean(local_values))
-        else:
-            global_value = None
-        return global_value, local_values
-    local_values = local_nats * scale
-    if native_global is not None:
-        global_value = float(native_global) * scale
-    elif derive_global:
-        # Local-first requests derive the global value from the same locals
-        # instead of invoking the global entry point again.
-        global_value = float(mean(local_nats)) * scale
-    else:
-        global_value = None
-    return global_value, local_values
-
-
 def validate_native_tuple(result, size: int, entry_point: str, fields):
     """Validate a documented native diagnostic tuple return contract."""
     if not isinstance(result, tuple) or len(result) != size:
@@ -193,39 +159,23 @@ def _descriptor_rejection(selected_backend: str, rejection: DescriptorRejection)
     return None
 
 
-def _invoke_local(operation: NativeOperation, native, prepared, estimator, scale=1.0):
-    if operation.scaled_locals:
-        local_result = operation.invoke_local(native, prepared, estimator, scale)
-    else:
-        local_result = operation.invoke_local(native, prepared, estimator)
+def _invoke_local(operation: NativeOperation, native, prepared, estimator, scale):
+    local_result = operation.invoke_local(native, prepared, estimator, scale)
     if not isinstance(local_result, LocalResult):
         raise RuntimeError("Native local entry point must return a LocalResult object.")
     return local_result
 
 
-def _finish_local_result(
-    operation: NativeOperation,
-    local_result: LocalResult,
-    scale: float,
-    *,
-    derive_global: bool,
-):
+def _finish_local_result(local_result: LocalResult, *, derive_global: bool):
     local_values = local_result.local_values
-    if operation.scaled_locals:
-        _validate_local_array(local_values)
-        if not derive_global:
-            return None, local_values
-        if local_result.global_value is None:
-            raise RuntimeError(
-                "Native scaled-local entry point must return the scaled global value."
-            )
-        return float(local_result.global_value), local_values
-    return _scale_local(
-        local_values,
-        local_result.global_value,
-        scale,
-        derive_global=derive_global,
-    )
+    _validate_local_array(local_values)
+    if not derive_global:
+        return None, local_values
+    if local_result.global_value is None:
+        raise RuntimeError(
+            "Native local entry point must return the scaled global value."
+        )
+    return float(local_result.global_value), local_values
 
 
 def _unavailable_result(operation: NativeOperation, global_value: float):
@@ -291,7 +241,7 @@ def _run_operation(
     if mode == "local":
         local_result = _invoke_local(operation, native, prepared, estimator, scale)
         global_value, local_values = _finish_local_result(
-            operation, local_result, scale, derive_global=True
+            local_result, derive_global=True
         )
         return BackendResult(
             global_value,
@@ -322,7 +272,7 @@ def _run_operation(
     def local_loader():
         local_result = _invoke_local(operation, native, prepared, estimator, scale)
         local_global, local_values = _finish_local_result(
-            operation, local_result, scale, derive_global=False
+            local_result, derive_global=False
         )
         return LocalResult(local_values, local_global)
 

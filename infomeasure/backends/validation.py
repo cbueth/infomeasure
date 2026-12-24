@@ -53,41 +53,30 @@ def validate_supported_base(base, *, measure: str) -> str | None:
     return None
 
 
-def count_override(value, *, max_value=None):
-    """Validate an optional non-negative integer override."""
+def count_override(value):
+    """Validate an optional non-negative usize-sized integer override."""
     if value is None:
         return None
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         return NotImplemented
-    if max_value is not None and value > max_value:
+    if value > USIZE_MAX:
         return NotImplemented
     return value
 
 
-def bayes_alpha_kind(
-    alpha,
-    *,
-    numeric_as_float=True,
-    case_mismatch_error=False,
-    overflow_to_none=False,
-):
+def bayes_alpha_kind(alpha, *, numeric_as_float=True):
     """Parse a Bayes concentration parameter into a native kind/value pair."""
     if isinstance(alpha, (int, float)):
         if not numeric_as_float:
             return "value", alpha
-        try:
-            return "value", float(alpha)
-        except OverflowError:
-            if overflow_to_none:
-                return None
-            raise
+        return "value", float(alpha)
     if isinstance(alpha, str):
         lowered = alpha.lower()
         if lowered in ("jeffrey", "laplace", "sch-grass"):
             return lowered, 0.0
         if alpha == "min-max":
             return "min-max", 0.0
-        if case_mismatch_error and lowered == "min-max":
+        if lowered == "min-max":
             raise ValueError(_CASE_MISMATCH_ALPHA_ERROR.format(alpha, alpha))
     raise ValueError(_GENERAL_ALPHA_ERROR.format(alpha))
 
@@ -127,21 +116,19 @@ def validate_bayes_parameters(
     parses ``alpha`` first.
     """
     if count_first:
-        k_override = count_override(k_param, max_value=USIZE_MAX)
+        k_override = count_override(k_param)
         if k_override is NotImplemented:
             return None, f"Native Bayes {measure} requires a non-negative integer K."
         alpha_kind, alpha_value = bayes_alpha_kind(
             alpha,
             numeric_as_float=numeric_as_float,
-            case_mismatch_error=True,
         )
     else:
         alpha_kind, alpha_value = bayes_alpha_kind(
             alpha,
             numeric_as_float=numeric_as_float,
-            case_mismatch_error=True,
         )
-        k_override = count_override(k_param, max_value=USIZE_MAX)
+        k_override = count_override(k_param)
         if k_override is NotImplemented:
             return None, f"Native Bayes {measure} requires a non-negative integer K."
 
@@ -191,7 +178,7 @@ def validate_bayes_parameters(
 
 def validate_ansb_parameters(k_value, threshold, *, measure: str = "entropy"):
     """Validate ANSB ``K``/``undersampled`` parameters for any family."""
-    k_override = count_override(k_value, max_value=USIZE_MAX)
+    k_override = count_override(k_value)
     if (
         k_override is NotImplemented
         or k_override == 0

@@ -429,7 +429,6 @@ def _register_mi_cmi_operation(approach, estimator_type, cmi):
             global_capability=names.global_capability,
             local_capability=names.local_capability if with_local else None,
             validate=validate,
-            scaled_locals=with_local,
         )
     )
 
