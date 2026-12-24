@@ -489,6 +489,81 @@ def test_benchmark_cli_output_file_and_text_summary(
     assert "native_vs_python=" in output
 
 
+@pytest.mark.parametrize(
+    "extra_args,expected_fragments",
+    [
+        (("--max-n", "256"), ("dtype=float64|n=256",)),
+        (
+            ("--dtype", "float64"),
+            ("dtype=float64|n=256", "dtype=float64|n=1024"),
+        ),
+    ],
+    ids=["dtype-omitted", "max-n-omitted"],
+)
+def test_benchmark_cli_list_cases_optional_filter_branches(
+    benchmark, capsys, extra_args, expected_fragments
+):
+    status = benchmark.main(
+        [
+            "--suite",
+            "smoke",
+            "--list-cases",
+            "--measure",
+            "h",
+            "--intent",
+            "global",
+            "--order",
+            "3",
+            *extra_args,
+        ]
+    )
+    output = capsys.readouterr().out
+    assert status == 0
+    assert all(fragment in output for fragment in expected_fragments)
+
+
+def _fake_skipped_run_case(case, **kwargs):
+    return {
+        "case_id": case.case_id(),
+        "case": case.to_meta(),
+        "status": "skipped",
+        "reason": "fake skipped result",
+    }
+
+
+def test_benchmark_cli_text_summary_non_ok_result(benchmark, monkeypatch, capsys):
+    monkeypatch.setattr(benchmark, "run_case", _fake_skipped_run_case)
+    status = benchmark.main(
+        [
+            "--suite",
+            "smoke",
+            "--measure",
+            "h",
+            "--intent",
+            "global",
+            "--dtype",
+            "float64",
+            "--order",
+            "3",
+            "--max-n",
+            "256",
+            "--repeats",
+            "1",
+            "--warmup",
+            "0",
+            "--min-repeat-ms",
+            "0",
+            "--max-batch",
+            "1",
+            "--no-direct",
+        ]
+    )
+    output = capsys.readouterr().out
+    assert status == 0
+    assert "1 cases: skipped=1" in output
+    assert "native_vs_python=" not in output
+
+
 def test_benchmark_cli_list_cases_and_json_smoke(benchmark, capsys):
     status = benchmark.main(
         [
