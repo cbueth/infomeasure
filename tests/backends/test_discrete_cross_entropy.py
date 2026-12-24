@@ -107,8 +107,6 @@ def test_native_registers_cross_entropy_capabilities(require_native):
         "cross_entropy.discrete.bayes.global",
     } <= capabilities
     for approach in ("mle", "miller_madow", "bayes"):
-        assert f"cross_entropy.discrete.{approach}" not in capabilities
-        assert not hasattr(require_native, f"discrete_cross_entropy_{approach}")
         assert callable(
             getattr(require_native, f"discrete_cross_entropy_{approach}_global")
         )

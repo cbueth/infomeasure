@@ -12,7 +12,7 @@
 //! The core owns history/step embedding and the entropy-summation
 //! calculation. Python keeps `prop_time`/offset view slicing, validation,
 //! warnings, caching and statistical/resampling ownership. ANSB/CWJ metadata
-//! is returned as compact `(n, k, f1, f2)` statistics for the four legacy
+//! is returned as compact `(n, k, f1, f2)` statistics for the four
 //! entropy spaces so Python can emit warnings without Rust warning logic.
 
 use infomeasure::estimators::approaches::discrete::ansb::AnsbEntropy;
@@ -200,8 +200,8 @@ fn stats_tuples(stats: &[SpaceStats]) -> Vec<SpaceStatsTuple> {
     stats.iter().map(|space| space.tuple()).collect()
 }
 
-/// Compact statistics for the four legacy TE entropy spaces, in Python's
-/// legacy warning order:
+/// Compact statistics for the four TE entropy spaces, in Python's
+/// warning order:
 /// 1. `(dest history, dest future)`
 /// 2. `(src history, dest history)`
 /// 3. `(src history, dest history, dest future)`
@@ -235,8 +235,8 @@ fn te_space_stats(
     ]
 }
 
-/// Compact statistics for the four legacy CTE entropy spaces, in Python's
-/// legacy warning order:
+/// Compact statistics for the four CTE entropy spaces, in Python's
+/// warning order:
 /// 1. `(dest history, dest future, condition history)`
 /// 2. `(src history, dest history, condition history)`
 /// 3. `(src history, dest history, dest future, condition history)`

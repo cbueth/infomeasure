@@ -1,10 +1,10 @@
 """Structural performance and acceptance tests for native discrete paths.
 
-These tests are intentionally fast and structural.  They verify the migrated
-descriptor operations (discrete entropy, cross-entropy, MI/CMI and TE/CTE)
-without making wall-clock assertions: no Python O(n) preparation calls, no
-eager local computation, lazy/cached global-local intents, and zero-copy
-descriptors.
+These tests are intentionally fast and structural.  They verify the
+descriptor-based native operations (discrete entropy, cross-entropy, MI/CMI
+and TE/CTE) without making wall-clock assertions: no Python O(n) preparation
+calls, no eager local computation, lazy/cached global-local intents, and
+zero-copy descriptors.
 """
 
 from __future__ import annotations

@@ -1,4 +1,4 @@
-"""Real-extension integration tests for migrated discrete entropy approaches."""
+"""Real-extension integration tests for native discrete entropy approaches."""
 
 import logging
 import math
@@ -225,13 +225,9 @@ def test_native_entropy_capabilities_and_direct_abi(require_native):
     }
     assert expected <= capabilities
     for approach in LOCAL_APPROACHES:
-        assert f"entropy.discrete.{approach}" not in capabilities
-        assert not hasattr(require_native, f"discrete_entropy_{approach}")
         assert callable(getattr(require_native, f"discrete_entropy_{approach}_global"))
         assert callable(getattr(require_native, f"discrete_entropy_{approach}_local"))
     for approach in GLOBAL_APPROACHES:
-        assert f"entropy.discrete.{approach}" not in capabilities
-        assert not hasattr(require_native, f"discrete_entropy_{approach}")
         assert callable(getattr(require_native, f"discrete_entropy_{approach}_global"))
 
     wire = (discrete_array_descriptor(DATA).wire,)

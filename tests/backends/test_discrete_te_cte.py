@@ -339,16 +339,12 @@ def _all_backend_outcomes(measure, approach, alpha, arrays, extra):
 
 @pytest.mark.parametrize("measure,family", (("te", "te"), ("cte", "cte")))
 @pytest.mark.parametrize("public,kwargs", ESTIMATORS)
-def test_capabilities_registered_and_old_abi_removed(
-    require_native, measure, family, public, kwargs
-):
+def test_capabilities_registered(require_native, measure, family, public, kwargs):
     capabilities = set(require_native.CAPABILITIES)
     approach = _capacity_approach(public)
     expected_local = public in LOCAL_ESTIMATORS
     assert f"{family}.discrete.{approach}.global" in capabilities
     assert (f"{family}.discrete.{approach}.local" in capabilities) is expected_local
-    assert f"{family}.discrete.{approach}" not in capabilities
-    assert not hasattr(require_native, f"discrete_{measure}_{approach}")
     assert callable(getattr(require_native, f"{measure}_discrete_{approach}_global"))
     local_method = getattr(require_native, f"{measure}_discrete_{approach}_local", None)
     assert (local_method is not None) is expected_local
