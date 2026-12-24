@@ -188,7 +188,7 @@ def test_joint_and_cross_entropy_selection(require_native):
 
 def test_unsupported_estimator_and_config_fallback():
     Config.set("backend", "auto")
-    kwargs = {"approach": "ordinal", "embedding_dim": 2}
+    kwargs = {"approach": "nsb"}
     est = im.estimator([1, 2, 1, 3], measure="h", **kwargs)
     assert_allclose(est.global_val(), im.entropy([1, 2, 1, 3], **kwargs))
     assert est.backend_used == "python"

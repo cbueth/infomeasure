@@ -50,6 +50,13 @@ class OrdinalEntropyEstimator(EntropyEstimator):
     -----
     - The ordinality will be determined via :func:`numpy.argsort() <numpy.argsort>`.
     - If ``embedding_dim`` is set to 1, the entropy is always 0.
+    - With the Rust backend, after calculation, ``dist_dict`` and ``patterns``
+      are materialized lazily on first explicit attribute access using the
+      Python reference implementation; normal native calculations do not scan
+      or symbolize in Python. Before calculation ``patterns`` is ``None`` and
+      accessing ``dist_dict`` raises ``AttributeError``. Native ordinal
+      operations reject non-finite continuous inputs with a clear error; use
+      the Python backend for NaN/infinity data.
 
     Raises
     ------
@@ -112,7 +119,75 @@ class OrdinalEntropyEstimator(EntropyEstimator):
         self.embedding_dim = embedding_dim
         self.step_size = step_size
         self.stable = stable
-        self.patterns = None
+        self._patterns = None
+        self._dist_dict = None
+        self._metadata_computed = False
+
+    def _native_raw_inputs(self):
+        """Raw observation arrays for zero-copy native ordinal adapters."""
+        return self.data
+
+    def _raise_missing_dist_dict(self):
+        raise AttributeError(
+            f"'{type(self).__name__}' object has no attribute 'dist_dict'"
+        )
+
+    def _ensure_metadata(self):
+        """Materialize Python ``dist_dict``/``patterns`` metadata lazily.
+
+        Native calculations leave the public metadata unset; explicit attribute
+        access computes it with the Python reference implementation once and
+        caches it without touching native result state.
+        """
+        if self._metadata_computed or len(self.data) == 2:
+            return
+        if isinstance(self.data[0], tuple):
+            self._joint_entropy()
+        else:
+            self._simple_entropy()
+        self._metadata_computed = True
+
+    @property
+    def patterns(self):
+        """Permutation patterns or joint-space codes for each window.
+
+        Native calculations materialize this lazily on first explicit access
+        using the Python reference implementation.
+        """
+        if (
+            not self._metadata_computed
+            and len(self.data) != 2
+            and self.res_global is not None
+        ):
+            self._ensure_metadata()
+        return self._patterns
+
+    @patterns.setter
+    def patterns(self, value):
+        self._patterns = value
+        if value is not None:
+            self._metadata_computed = True
+
+    @property
+    def dist_dict(self):
+        """Distribution dictionary of permutation patterns/probabilities.
+
+        Not defined for cross-entropy. Native results materialize this lazily
+        on first explicit access using the Python reference implementation.
+        """
+        if len(self.data) == 2:
+            self._raise_missing_dist_dict()
+        if not self._metadata_computed:
+            if self.res_global is None:
+                self._raise_missing_dist_dict()
+            self._ensure_metadata()
+        return self._dist_dict
+
+    @dist_dict.setter
+    def dist_dict(self, value):
+        self._dist_dict = value
+        if value is not None:
+            self._metadata_computed = True
 
     @staticmethod
     def _estimate_probabilities_embedding_dim_2(time_series):

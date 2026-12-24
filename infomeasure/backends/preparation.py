@@ -9,12 +9,14 @@ from dataclasses import dataclass
 from .descriptors import (
     DescriptorRejection,
     NativeGroup,
+    continuous_variable_descriptor,
     discrete_variable_descriptor,
 )
 
 __all__ = [
     "DescriptorRejection",
     "PreparedVariable",
+    "prepare_continuous_variable",
     "prepare_variable",
     "prepare_variables",
 ]
@@ -42,6 +44,14 @@ class PreparedVariable:
 def prepare_variable(value) -> PreparedVariable | DescriptorRejection:
     """Prepare one discrete variable/group or return a pre-call rejection."""
     descriptor = discrete_variable_descriptor(value)
+    if isinstance(descriptor, DescriptorRejection):
+        return descriptor
+    return PreparedVariable(descriptor)
+
+
+def prepare_continuous_variable(value) -> PreparedVariable | DescriptorRejection:
+    """Prepare one continuous numeric variable/group or return a pre-call rejection."""
+    descriptor = continuous_variable_descriptor(value)
     if isinstance(descriptor, DescriptorRejection):
         return descriptor
     return PreparedVariable(descriptor)

@@ -19,11 +19,13 @@ def load_adapters():
         discrete_entropy,
         discrete_mi_cmi,
         discrete_te_cte,
+        ordinal_entropy,
     )
 
     # More specific operations must be registered before general ones. In
     # particular, cross-entropy shares estimator classes with simple entropy.
     discrete_cross_entropy.register()
+    ordinal_entropy.register()
     discrete_mi_cmi.register()
     discrete_te_cte.register()
     discrete_entropy.register()

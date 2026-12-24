@@ -186,7 +186,7 @@ where
     })
 }
 
-fn output_error(error: OutputError) -> PyErr {
+pub(crate) fn output_error(error: OutputError) -> PyErr {
     match error {
         OutputError::NullPointer
         | OutputError::MisalignedPointer { .. }

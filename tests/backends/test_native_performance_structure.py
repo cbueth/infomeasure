@@ -21,6 +21,7 @@ from infomeasure.backends import common
 from infomeasure.backends import discrete_entropy as entropy_adapter
 from infomeasure.backends import discrete_mi_cmi as mi_cmi_adapter
 from infomeasure.backends import discrete_te_cte as te_cte_adapter
+from infomeasure.backends import ordinal_entropy as ordinal_adapter
 from infomeasure.backends.descriptors import (
     DescriptorRejection,
     NativeArray,
@@ -339,10 +340,41 @@ def strict_prep_guard(monkeypatch, prep_guard):
 
         monkeypatch.setattr(np, "unique", fail("np.unique"))
         monkeypatch.setattr(np, "ascontiguousarray", fail("np.ascontiguousarray"))
+        from infomeasure.estimators.entropy import ordinal as ordinal_estimator_module
+
+        monkeypatch.setattr(
+            ordinal_estimator_module,
+            "symbolize_series",
+            fail("symbolize_series"),
+        )
+        monkeypatch.setattr(
+            ordinal_estimator_module,
+            "reduce_joint_space",
+            fail("reduce_joint_space"),
+        )
         monkeypatch.setattr(
             ordinal_utils,
             "reduce_joint_space",
             fail("reduce_joint_space"),
+        )
+        monkeypatch.setattr(
+            ordinal_utils,
+            "symbolize_series",
+            fail("symbolize_series"),
+        )
+        for bound_name in (
+            "apply_along_axis",
+            "argsort",
+            "as_strided",
+            "unique",
+            "column_stack",
+        ):
+            monkeypatch.setattr(ordinal_utils, bound_name, fail(bound_name))
+        monkeypatch.setattr(np, "copy", fail("np.copy"))
+        monkeypatch.setattr(
+            entropy_module.OrdinalEntropyEstimator,
+            "_extract_local_values",
+            fail("eager local computation"),
         )
         monkeypatch.setattr(
             estimator_base,
@@ -389,6 +421,7 @@ def forbid_local_allocation(monkeypatch):
     monkeypatch.setattr(entropy_adapter, "empty", fail)
     monkeypatch.setattr(mi_cmi_adapter, "empty", fail)
     monkeypatch.setattr(te_cte_adapter, "empty", fail)
+    monkeypatch.setattr(ordinal_adapter, "empty", fail)
 
 
 @pytest.mark.parametrize("approach,kwargs", ENTROPY_CASES)
@@ -1385,3 +1418,168 @@ def test_native_te_cte_fallback_paths_make_no_native_calls(
             source, dest, measure=measure, approach="shrink", base="e", **extra
         ).global_val()
     assert native_spy.calls == []
+
+
+# --- Ordinal continuous operations ----------------------------------------
+
+ORDINAL_DATA = np.array(
+    [1.0, 2.0, 3.0, 2.0, 1.0, 2.0, 3.0, 2.0, 1.0, 4.0, 2.0], dtype=np.float64
+)
+ORDINAL_CROSS_Q = np.array(
+    [2.0, 1.0, 1.0, 2.0, 1.0, 1.0, 2.0, 3.0, 2.0, 3.0, 1.0], dtype=np.float64
+)
+
+
+def _python_ordinal_local(data=ORDINAL_DATA, *, local=False, base="e", **kwargs):
+    with warnings.catch_warnings(), im.backend("python"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        estimator = im.estimator(
+            data,
+            measure="h",
+            approach="ordinal",
+            base=base,
+            **kwargs,
+        )
+        if local:
+            return estimator.local_vals()
+        return estimator.global_val()
+
+
+def test_native_ordinal_global_paths_avoid_prep_and_locals(
+    require_native,
+    native_spy,
+    strict_prep_guard,
+    forbid_local_allocation,
+):
+    expected = _python_ordinal_local(embedding_dim=3, stable=True)
+    guard = strict_prep_guard()
+    native_spy.reset()
+    with warnings.catch_warnings(), im.backend("rust"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        estimator = im.estimator(
+            ORDINAL_DATA, measure="h", approach="ordinal", embedding_dim=3, stable=True
+        )
+        value = estimator.global_val()
+    assert estimator.backend_used == "rust"
+    assert_allclose(value, expected)
+    assert estimator.res_local is None
+    assert native_spy.count_suffix("_global") == 1
+    assert native_spy.count_suffix("_local") == 0
+    assert guard.calls == []
+
+
+@pytest.mark.parametrize(
+    "intent,expected_global_calls,expected_local_calls",
+    [
+        ("local", 0, 1),
+        ("local_first", 0, 1),
+        ("global_then_local", 1, 1),
+    ],
+)
+def test_native_ordinal_local_intents_are_lazy_and_cached(
+    require_native,
+    native_spy,
+    strict_prep_guard,
+    intent,
+    expected_global_calls,
+    expected_local_calls,
+):
+    expected_global = _python_ordinal_local(embedding_dim=3, stable=True)
+    expected_local = _python_ordinal_local(local=True, embedding_dim=3, stable=True)
+    guard = strict_prep_guard()
+    native_spy.reset()
+    with warnings.catch_warnings(), im.backend("rust"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        estimator = im.estimator(
+            ORDINAL_DATA, measure="h", approach="ordinal", embedding_dim=3, stable=True
+        )
+        if intent == "global_then_local":
+            global_value = estimator.global_val()
+            local_values = estimator.local_vals()
+        else:
+            local_values = estimator.local_vals()
+            global_value = estimator.global_val()
+    assert estimator.backend_used == "rust"
+    assert_allclose(local_values, expected_local)
+    assert_allclose(global_value, expected_global)
+    assert native_spy.count_suffix("_global") == expected_global_calls
+    assert native_spy.count_suffix("_local") == expected_local_calls
+    assert guard.calls == []
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        np.array([1.0, 9.0, 2.0, 9.0, 1.0, 9.0, 3.0, 9.0, 2.0, 9.0, 1.0])[::2],
+        np.array([1, 9, 2, 9, 1, 9, 3, 9, 2, 9, 1], dtype=np.int32)[::2],
+    ],
+)
+def test_native_ordinal_strided_descriptor_paths_avoid_prep(
+    require_native, native_spy, strict_prep_guard, data
+):
+    expected = _python_ordinal_local(data, embedding_dim=3, stable=True, local=True)
+    guard = strict_prep_guard()
+    native_spy.reset()
+    with warnings.catch_warnings(), im.backend("rust"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        estimator = im.estimator(
+            data, measure="h", approach="ordinal", embedding_dim=3, stable=True
+        )
+        local_values = estimator.local_vals()
+    assert estimator.backend_used == "rust"
+    assert_allclose(local_values, expected)
+    assert native_spy.count_suffix("_local") == 1
+    assert native_spy.count_suffix("_global") == 0
+    assert guard.calls == []
+
+
+def test_native_ordinal_cross_paths_avoid_prep(
+    require_native, native_spy, strict_prep_guard
+):
+    with warnings.catch_warnings(), im.backend("python"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        expected = im.cross_entropy(
+            ORDINAL_DATA,
+            ORDINAL_CROSS_Q,
+            approach="ordinal",
+            embedding_dim=3,
+            stable=True,
+        )
+    guard = strict_prep_guard()
+    native_spy.reset()
+    with warnings.catch_warnings(), im.backend("rust"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        estimator = im.estimator(
+            ORDINAL_DATA,
+            ORDINAL_CROSS_Q,
+            measure="cross_entropy",
+            approach="ordinal",
+            embedding_dim=3,
+            stable=True,
+        )
+        value = estimator.global_val()
+    assert estimator.backend_used == "rust"
+    assert_allclose(value, expected)
+    assert native_spy.count_suffix("_global") == 1
+    assert native_spy.count_suffix("_local") == 0
+    assert guard.calls == []
+
+
+def test_structural_prep_guard_catches_reintroduced_python_symbolization(
+    strict_prep_guard,
+):
+    from infomeasure.estimators.entropy import ordinal as entropy_ordinal_module
+
+    guard = strict_prep_guard()
+    with pytest.raises(
+        AssertionError, match="unexpected Python preparation call: symbolize_series"
+    ):
+        entropy_ordinal_module.symbolize_series(ORDINAL_DATA, 3)
+    assert "symbolize_series" in guard.calls
+    guard.calls.clear()
+    with pytest.raises(
+        AssertionError, match="unexpected Python preparation call: apply_along_axis"
+    ):
+        ordinal_utils.apply_along_axis(lambda row: row, 1, np.zeros((2, 2)))
+    assert "apply_along_axis" in guard.calls
+    guard.calls.clear()

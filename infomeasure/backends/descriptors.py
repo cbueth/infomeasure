@@ -67,10 +67,16 @@ _LAYOUT_GUIDANCE = (
 
 @dataclass(frozen=True, slots=True)
 class DescriptorRejection:
-    """Pre-call unsupported descriptor with an optional Python-owned warning."""
+    """Pre-call unsupported descriptor with an optional Python-owned warning.
+
+    ``hard`` marks a rejection that must surface as an error under both auto
+    and explicit Rust selection instead of falling back to Python (for example
+    an unsupported numeric layout for a continuous estimator).
+    """
 
     reason: str
     warning: str | None = None
+    hard: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,7 +179,22 @@ def _unsupported_discrete_dtype(dtype) -> DescriptorRejection:
     return DescriptorRejection(reason, warning)
 
 
-def _non_native_byte_order(dtype, *, discrete: bool) -> DescriptorRejection:
+def _unsupported_continuous_dtype(dtype) -> DescriptorRejection:
+    reason = (
+        f"The native ordinal descriptor does not support dtype {dtype}. "
+        "Convert the data to a supported numeric dtype to use the Rust backend."
+    )
+    warning = (
+        f"The native ordinal descriptor does not support dtype {dtype}; "
+        "using the Python backend instead. Convert the data to a supported "
+        "numeric dtype to use the Rust backend."
+    )
+    return DescriptorRejection(reason, warning)
+
+
+def _non_native_byte_order(
+    dtype, *, discrete: bool, hard: bool = False
+) -> DescriptorRejection:
     if discrete:
         reason = (
             "The Rust discrete descriptor does not support non-native byte "
@@ -186,13 +207,26 @@ def _non_native_byte_order(dtype, *, discrete: bool) -> DescriptorRejection:
             "Convert the labels to native byte order to use the Rust backend."
         )
         return DescriptorRejection(reason, warning)
+    if hard:
+        return DescriptorRejection(
+            "The native continuous descriptor does not support non-native byte "
+            f"order for dtype {dtype}; {_LAYOUT_GUIDANCE}.",
+            hard=True,
+        )
     return DescriptorRejection(
         f"Unsupported non-native byte order for native descriptor dtype {dtype}."
     )
 
 
-def _layout_rejection(detail: str, *, discrete: bool) -> DescriptorRejection:
-    subject = "Rust discrete descriptor" if discrete else "native descriptor"
+def _layout_rejection(
+    detail: str, *, discrete: bool, hard: bool = False, continuous: bool = False
+) -> DescriptorRejection:
+    if discrete:
+        subject = "Rust discrete descriptor"
+    elif continuous:
+        subject = "native continuous descriptor"
+    else:
+        subject = "native descriptor"
     reason = f"The {subject} does not support {detail}; {_LAYOUT_GUIDANCE}."
     if discrete:
         warning = (
@@ -200,11 +234,22 @@ def _layout_rejection(detail: str, *, discrete: bool) -> DescriptorRejection:
             f"backend instead; {_LAYOUT_GUIDANCE}."
         )
         return DescriptorRejection(reason, warning)
-    return DescriptorRejection(reason)
+    return DescriptorRejection(reason, hard=hard)
+
+
+def _continuous_buffer_rejection(detail: str) -> DescriptorRejection:
+    return DescriptorRejection(
+        f"The native continuous descriptor cannot use {detail}; {_LAYOUT_GUIDANCE}.",
+        hard=True,
+    )
 
 
 def _describe_ndarray(
-    array, *, discrete: bool, joint_component: bool = False
+    array,
+    *,
+    discrete: bool,
+    joint_component: bool = False,
+    continuous: bool = False,
 ) -> NativeArray | DescriptorRejection:
     if not isinstance(array, ndarray):
         return DescriptorRejection("Native descriptors require a numpy ndarray input.")
@@ -213,30 +258,45 @@ def _describe_ndarray(
         return _layout_rejection(
             f"{ndim}D arrays (only 1D and C-contiguous 2D arrays are supported)",
             discrete=discrete,
+            hard=continuous,
+            continuous=continuous,
         )
     if ndim == 2 and not array.flags.c_contiguous:
         return _layout_rejection(
-            "non-contiguous multi-dimensional input", discrete=discrete
+            "non-contiguous multi-dimensional input",
+            discrete=discrete,
+            hard=continuous,
+            continuous=continuous,
         )
     if ndim == 0 or array.size == 0:
-        return DescriptorRejection("The data array must not be empty.")
+        return DescriptorRejection("The data array must not be empty.", hard=continuous)
 
     dtype = array.dtype
     code = dtype_code(dtype)
     if code is None:
         if discrete:
             return _unsupported_discrete_dtype(dtype)
+        if continuous:
+            return _unsupported_continuous_dtype(dtype)
         return DescriptorRejection(f"Unsupported native descriptor dtype {dtype}.")
     if code & FOREIGN_ENDIAN_FLAG:
-        return _non_native_byte_order(dtype, discrete=discrete)
+        return _non_native_byte_order(dtype, discrete=discrete, hard=continuous)
     if discrete and (code & ~FOREIGN_ENDIAN_FLAG) not in _DISCRETE_CODES:
         return _unsupported_discrete_dtype(dtype)
 
     address = int(array.ctypes.data)
     alignment = int(getattr(dtype, "alignment", dtype.itemsize))
     if address == 0:
+        if continuous:
+            return _continuous_buffer_rejection("a null data buffer pointer")
         return DescriptorRejection("The data buffer pointer must not be null.")
     if address % alignment:
+        detail = (
+            f"the {dtype} data buffer at address {address:#x} because it is not "
+            f"aligned to {alignment} bytes"
+        )
+        if continuous:
+            return _continuous_buffer_rejection(detail)
         return DescriptorRejection(
             f"The {dtype} data buffer at address {address:#x} is not aligned "
             f"to {alignment} bytes."
@@ -246,6 +306,12 @@ def _describe_ndarray(
         length = int(array.shape[0])
         row_stride = int(array.strides[0])
         if length > 1 and row_stride % alignment:
+            detail = (
+                f"the {dtype} data buffer stride {row_stride} because it is not "
+                f"aligned to {alignment} bytes"
+            )
+            if continuous:
+                return _continuous_buffer_rejection(detail)
             return DescriptorRejection(
                 f"The {dtype} data buffer stride {row_stride} is not aligned "
                 f"to {alignment} bytes."
@@ -265,7 +331,12 @@ def _describe_ndarray(
     row_stride = int(array.strides[0])
     col_stride = int(array.strides[1])
     if col_stride != itemsize or row_stride != cols * itemsize:
-        return _layout_rejection("2D input that is not C-contiguous", discrete=discrete)
+        return _layout_rejection(
+            "2D input that is not C-contiguous",
+            discrete=discrete,
+            hard=continuous,
+            continuous=continuous,
+        )
     return NativeArray(
         address=address,
         rows=rows,
@@ -280,6 +351,20 @@ def _describe_ndarray(
 def typed_array_descriptor(array) -> NativeArray | DescriptorRejection:
     """Build a generic typed descriptor for a 1D strided or C-contiguous 2D array."""
     return _describe_ndarray(array, discrete=False)
+
+
+def continuous_array_descriptor(array) -> NativeArray | DescriptorRejection:
+    """Build a continuous numeric descriptor with ordinal fallback/error policy.
+
+    Numeric inputs of every supported width (bool/integers/float32/float64) are
+    accepted. Strided 1D views use stride metadata; C-contiguous 2D numeric
+    arrays are described for future multi-dimensional continuous families, while
+    the current ordinal adapter accepts only 1D inputs. Non-numeric dtypes return
+    a fallback rejection with a Python-owned warning; unsupported numeric
+    layouts and foreign byte order return hard rejections that surface under
+    both auto and explicit Rust selection.
+    """
+    return _describe_ndarray(array, discrete=False, continuous=True)
 
 
 def discrete_array_descriptor(array) -> NativeArray | DescriptorRejection:
@@ -316,6 +401,40 @@ def discrete_variable_descriptor(value) -> NativeGroup | DescriptorRejection:
             )
         return NativeGroup(tuple(arrays), rows)
     descriptor = _describe_ndarray(value, discrete=True)
+    if isinstance(descriptor, DescriptorRejection):
+        return descriptor
+    return NativeGroup((descriptor,), descriptor.rows)
+
+
+def continuous_variable_descriptor(value) -> NativeGroup | DescriptorRejection:
+    """Describe one continuous numeric variable (single array or joint tuple).
+
+    Float and integer/bool dtypes are accepted and converted in Rust. Non-numeric
+    dtypes return a fallback rejection with a Python-owned warning; unsupported
+    numeric layouts/byte order return hard rejections.
+    """
+    if isinstance(value, tuple):
+        if not value:
+            return DescriptorRejection("A variable group requires at least one array.")
+        arrays: list[NativeArray] = []
+        single_component_group = len(value) == 1
+        for marginal in value:
+            descriptor = _describe_ndarray(
+                marginal,
+                discrete=False,
+                joint_component=single_component_group,
+                continuous=True,
+            )
+            if isinstance(descriptor, DescriptorRejection):
+                return descriptor
+            arrays.append(descriptor)
+        rows = arrays[0].rows
+        if any(array.rows != rows for array in arrays[1:]):
+            return DescriptorRejection(
+                "All arrays in a joint variable must have the same number of rows."
+            )
+        return NativeGroup(tuple(arrays), rows)
+    descriptor = _describe_ndarray(value, discrete=False, continuous=True)
     if isinstance(descriptor, DescriptorRejection):
         return descriptor
     return NativeGroup((descriptor,), descriptor.rows)
