@@ -2009,6 +2009,7 @@ def test_prepare_and_validation_helper_edges():
     assert te_adapter._array_rows(None) == 0
     assert te_adapter._array_rows(()) == 0
     assert te_adapter._array_rows((source,)) == 24
+    assert te_adapter._array_rows([1, 2, 3]) == 3
     assert te_adapter._raw_cond(SimpleNamespace(cond=cond)) is cond
     assert (
         te_adapter._raw_cond(SimpleNamespace(_native_cond_input=lambda: cond)) is cond
@@ -2053,6 +2054,43 @@ def test_prepare_and_validation_helper_edges():
     )
 
 
+def test_prepare_transfer_rejects_unequal_destination_rows():
+    source, dest, cond = _data(n=24)
+    estimator = SimpleNamespace(
+        base="e",
+        source=source,
+        dest=dest[:12],
+        src_hist_len=1,
+        dest_hist_len=1,
+        cond_hist_len=1,
+        step_size=1,
+        permute_src=False,
+        resample_src=False,
+    )
+    rejection = te_adapter._prepare_transfer(estimator, kind="te")
+    assert isinstance(rejection, DescriptorRejection)
+    assert "equally sized arrays" in rejection.reason
+
+
+def test_prepare_transfer_rejects_unequal_condition_rows():
+    source, dest, cond = _data(n=24)
+    estimator = SimpleNamespace(
+        base="e",
+        source=source,
+        dest=dest,
+        cond=cond[:12],
+        src_hist_len=1,
+        dest_hist_len=1,
+        cond_hist_len=1,
+        step_size=1,
+        permute_src=False,
+        resample_src=False,
+    )
+    rejection = te_adapter._prepare_transfer(estimator, kind="cte")
+    assert isinstance(rejection, DescriptorRejection)
+    assert "equally sized arrays" in rejection.reason
+
+
 def test_prepare_bayes_helpers_cover_overflow_and_invalid_values():
     source, dest, cond = _data(n=24)
     base = {
@@ -2092,6 +2130,97 @@ def test_prepare_bayes_helpers_cover_overflow_and_invalid_values():
     assert prepared.alpha_kind == "jeffrey"
     invalid_prepared = te_adapter._prepare_bayes_transfer(invalid, kind="te")
     assert invalid_prepared is te_adapter.NOT_APPLICABLE
+
+
+def _bayes_transfer_namespace(overrides):
+    source, dest, cond = _data(n=24)
+    values = {
+        "base": "e",
+        "source": source,
+        "dest": dest,
+        "cond": cond,
+        "src_hist_len": 1,
+        "dest_hist_len": 1,
+        "cond_hist_len": 1,
+        "step_size": 1,
+        "permute_src": False,
+        "resample_src": False,
+        "alpha": "jeffrey",
+        "K": None,
+    }
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+def test_prepare_bayes_transfer_defers_when_transfer_prepare_rejects():
+    estimator = _bayes_transfer_namespace({"base": 0})
+    assert (
+        te_adapter._prepare_bayes_transfer(estimator, kind="te")
+        is te_adapter.NOT_APPLICABLE
+    )
+
+
+@pytest.mark.parametrize(
+    "overrides,expected",
+    [
+        ({"base": 0}, "logarithmic bases"),
+        ({"permute_src": True}, "orchestrate"),
+        ({"resample_src": True}, "orchestrate"),
+        ({"src_hist_len": 2**100}, "64-bit"),
+    ],
+)
+def test_validate_bayes_transfer_preserves_transfer_rejections(overrides, expected):
+    estimator = _bayes_transfer_namespace(overrides)
+    assert expected in te_adapter._validate_bayes_transfer(estimator, kind="te")
+
+
+def test_validate_bayes_transfer_preserves_history_error():
+    estimator = _bayes_transfer_namespace(
+        {"source": array([0, 1]), "dest": array([0, 1]), "src_hist_len": 2}
+    )
+    with pytest.raises(ValueError, match="history demanded"):
+        te_adapter._validate_bayes_transfer(estimator, kind="te")
+
+
+@pytest.mark.parametrize("measure", MEASURES)
+def test_bayes_invalid_base_falls_back_and_rust_rejects(require_native, measure):
+    arrays = _arrays(measure, n=24)
+    cond = arrays[2] if measure == "cte" else None
+    extra = _extra(measure, cond)
+    kwargs = {"alpha": "jeffrey"}
+    python = _outcome(
+        lambda: im.estimator(
+            *arrays[:2],
+            measure=measure,
+            approach="bayes",
+            base=0,
+            **extra,
+            **kwargs,
+        ).global_val()
+    )
+    auto = _outcome(
+        lambda: _measure_with_backend(
+            "auto",
+            measure,
+            "bayes",
+            arrays,
+            base=0,
+            extra={**extra, **kwargs},
+        )
+    )
+    _assert_outcomes_equal(auto, python)
+    with (
+        im.backend("rust"),
+        pytest.raises(UnsupportedBackendOperationError, match="logarithmic bases"),
+    ):
+        im.estimator(
+            *arrays[:2],
+            measure=measure,
+            approach="bayes",
+            base=0,
+            **extra,
+            **kwargs,
+        ).global_val()
 
 
 def test_validate_space_statistics_accepts_valid_statistics():
