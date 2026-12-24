@@ -17,9 +17,10 @@ Statistical tests in `infomeasure` help answer the critical question: *Is the ob
 - **Quantifying uncertainty**: Providing confidence intervals and effect sizes
 - **Comparing different estimation methods**: Evaluating the statistical properties of various estimators
 
-The package implements two primary statistical testing approaches:
+The package implements three primary statistical testing approaches:
 1. **Permutation tests** (default): Non-parametric tests that shuffle data embeddings to break up temporal patterns
 2. **Bootstrap tests**: Resampling methods that generate null distributions through sampling with replacement
+3. **Block bootstrap tests**: Time-series-aware resampling of contiguous source blocks with replacement
 
 ## Theoretical Background
 
@@ -33,7 +34,7 @@ Statistical tests in `infomeasure` follow the classical hypothesis testing frame
 - **Null Distribution**: Distribution of the test statistic under the null hypothesis
 - **p-value**: Probability of observing a test statistic as extreme or more extreme than the observed value, assuming H₀ is true
 
-For both types of hypothesis tests, when using subsampled data, not the input data is shuffled or resampled, but the embedding itself.
+For all of these hypothesis tests, when using subsampled data, not the input data is shuffled or resampled, but the embedding itself.
 
 ### Permutation Tests
 
@@ -51,6 +52,16 @@ Bootstrap tests generate the null distribution through resampling with replaceme
 
 The bootstrap procedure involves resampling data points with replacement to create bootstrap samples, calculating the information measure for each bootstrap sample, and building the null distribution from these bootstrap statistics. This method provides insight into estimator variability, is particularly useful for small sample sizes, and can be combined with bias correction techniques to improve the accuracy of statistical inference.
 
+### Block Bootstrap Tests
+
+For autocorrelated time series, a plain permutation or bootstrap destroys the temporal structure of the source, which makes the null hypothesis "no coupling, and the source loses its own dynamics" rather than "no coupling, but the source keeps its own dynamics". The block bootstrap (`method="block_bootstrap"`) is a moving-block bootstrap: it resamples contiguous, non-wrapping blocks of `block_len` source samples with replacement, concatenates them and cuts the result to the original length. Each block start is drawn independently and uniformly from all valid positions, so sampled blocks can overlap or leave gaps. Short-range autocorrelation within each block is kept.
+
+```python
+result = est.statistical_test(n_tests=200, method="block_bootstrap", block_len=10)
+```
+
+`block_len` is required for this method and must be a positive integer. It is passed per call and is not stored in `Config`, even when `Config` sets `"block_bootstrap"` as the default method. A value of `1` behaves like the ordinary bootstrap. Choose `block_len` from the autocorrelation time of the source. For transfer and conditional transfer entropy, blocks are counted in rows of the embedded source history (not raw samples when `step_size > 1`). Values greater than or equal to the number of rows return the identity order, which makes the null distribution degenerate (equal to the observed value) and the test meaningless. In that case `p_value` is reported as `0.0` and `t_score` as `nan`, which looks like a significant result, so use a `block_len` smaller than the number of rows. Only the source is resampled. This is a null distribution, not a joint bootstrap or confidence interval for the measure. The same method is available for {func}`~infomeasure.estimators.mixins.EffectiveValueMixin.effective_val` with `effective_val(method="block_bootstrap", block_len=...)`.
+
 ## Statistical Test Results
 
 The {func}`~infomeasure.estimators.mixins.StatisticalTestingMixin.statistical_test` method returns a comprehensive {class}`~infomeasure.utils.data.StatisticalTestResult` object containing:
@@ -61,7 +72,7 @@ The result object provides essential statistical measures including the `p-value
 
 ### Additional Information
 
-The result also contains comprehensive metadata about the statistical test procedure. The `test_values` array holds all values from the resampling procedure, `n_tests` records the number of permutations or bootstrap samples performed, and `method` indicates the statistical test method used ("permutation_test" or "bootstrap").
+The result also contains comprehensive metadata about the statistical test procedure. The `test_values` array holds all values from the resampling procedure, `n_tests` records the number of resampling draws performed, and `method` indicates the statistical test method used ("permutation_test", "bootstrap" or "block_bootstrap").
 
 ### Advanced Analysis Methods
 
@@ -88,7 +99,7 @@ import infomeasure as im
 import numpy as np
 
 # Set default statistical test method
-im.Config.set("statistical_test_method", "permutation_test")  # or "bootstrap"
+im.Config.set("statistical_test_method", "permutation_test")  # or "bootstrap", "block_bootstrap"
 
 # Set default number of tests
 im.Config.set("statistical_test_n_tests", 1000)
@@ -196,7 +207,7 @@ print(f"Significance: {'Yes' if te_result_reverse.p_value < 0.05 else 'No'} (α 
 
 ## Supported Measures
 
-Statistical testing is available for mutual information, conditional mutual information, transfer entropy, and conditional transfer entropy estimators. All estimators support permutation tests and a bootstrap method with resampling. The tests evaluate independence hypotheses for mutual information measures and causal influence hypotheses for transfer entropy measures, requiring exactly two variables for mutual information and supporting effective value calculations for transfer entropy.
+Statistical testing is available for mutual information, conditional mutual information, transfer entropy, and conditional transfer entropy estimators. All estimators support permutation tests, the bootstrap with resampling, and the block bootstrap for time-series-aware resampling. The tests evaluate independence hypotheses for mutual information measures and causal influence hypotheses for transfer entropy measures, requiring exactly two data variables for mutual information and conditional mutual information statistical tests and supporting effective value calculations for transfer entropy. For conditional estimators, resampling only modifies the source history and keeps the condition fixed, so the test checks the additional coupling beyond the condition. Effective values for transfer entropy and conditional transfer entropy are computed as the observed value minus one resampled value using the selected method (and optional `block_len` for the block bootstrap).
 
 ## Error Handling and Limitations
 
@@ -206,6 +217,7 @@ Statistical testing is available for mutual information, conditional mutual info
 2. **Sample Size Dependency**: Very small samples may not provide reliable statistical inference
 3. **Multiple Comparisons**: Testing many relationships requires correction for multiple comparisons
 4. **Assumption Violations**: Permutation tests assume exchangeability under the null hypothesis
+5. **Block Bootstrap Length**: `block_len` must be chosen per call and is not stored in `Config`. A `block_len` at least as large as the number of embedded source rows returns the identity and makes the null distribution degenerate, reporting `p_value=0.0` and `t_score=nan`
 
 ### Performance Considerations
 

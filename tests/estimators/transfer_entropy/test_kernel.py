@@ -190,12 +190,12 @@ def test_kernel_te_parallelization(rng_int, workers, kernel):
 @pytest.mark.parametrize(
     "rng_int,method,p_te,p_cte",
     [
-        (1, "permutation_test", 0.38, 0.0),
-        (1, "bootstrap", 0.22, 0.0),
+        (1, "permutation_test", 0.38, 0.96),
+        (1, "bootstrap", 0.22, 0.94),
         (2, "permutation_test", 0.56, 0.0),
         (2, "bootstrap", 0.28, 0.0),
         (3, "permutation_test", 0.04, 0.0),
-        (4, "permutation_test", 0.1, 0.0),
+        (4, "permutation_test", 0.1, 0.5),
     ],
 )
 def test_kernel_te_statistical_test(rng_int, method, p_te, p_cte):
@@ -224,12 +224,12 @@ def test_kernel_te_statistical_test(rng_int, method, p_te, p_cte):
 @pytest.mark.parametrize(
     "rng_int,method,eff_te,eff_cte",
     [
-        (1, "permutation_test", -0.008253365863700513, 0.0),
-        (1, "bootstrap", 0.00917910410554823, 0.0),
-        (2, "permutation_test", 0.0015112862906176971, 0.0),
-        (2, "bootstrap", 0.01584592091947723, 0.0),
-        (3, "permutation_test", 0.007932745248854456, 0.0),
-        (4, "permutation_test", 0.007177102103546051, 0.0),
+        (1, "permutation_test", -0.008253365863700513, -0.11162139640072766),
+        (1, "bootstrap", 0.00917910410554823, -0.11162139640072766),
+        (2, "permutation_test", 0.0015112862906176971, -0.11962940440873568),
+        (2, "bootstrap", 0.01584592091947723, -0.11962940440873568),
+        (3, "permutation_test", 0.007932745248854456, -0.08008008008008008),
+        (4, "permutation_test", 0.007177102103546051, -0.08601082332693272),
     ],
 )
 def test_kernel_te_effective_val(rng_int, method, eff_te, eff_cte):

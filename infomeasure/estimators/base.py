@@ -797,18 +797,25 @@ class ConditionalMutualInformationEstimator(
             raise ValueError("Conditional data must be provided for CMI estimation.")
         if offset not in (None, 0):
             raise ValueError("Offset is not supported for CMI estimation.")
-        cond_length, cond = self._prepare_condition(cond)
-        if len(data[0]) != len(data[1]) or len(data[0]) != cond_length:
+        if len(data) < 2:
             raise ValueError(
-                "Data arrays must be of the same length, "
-                f"not {len(data[0])}, {len(data[1])}, and {cond_length}."
+                "At least two data arrays are required for CMI estimation."
             )
+        cond_length, cond = self._prepare_condition(cond)
+        data_lengths = [len(d) for d in data]
+        all_lengths = [*data_lengths, cond_length]
+        if any(length != all_lengths[0] for length in all_lengths[1:]):
+            if len(data) == 2:
+                details = f"{data_lengths[0]}, {data_lengths[1]}, and {cond_length}"
+            else:
+                details = ", ".join(str(length) for length in all_lengths)
+            raise ValueError(f"Data arrays must be of the same length, not {details}.")
         self.data = tuple(asarray(d) for d in data)
         self._set_cond(cond)
         # Normalize the data
         self.normalize = normalize
         if self.normalize and (
-            self.data[0].ndim != 1 or self.data[1].ndim != 1 or self.cond.ndim != 1
+            any(var.ndim != 1 for var in self.data) or self.cond.ndim != 1
         ):
             raise ValueError("Data arrays must be 1D for normalization.")
         if self.normalize:
@@ -1182,6 +1189,9 @@ class ConditionalTransferEntropyEstimator(
         self.dest_hist_len = dest_hist_len
         self.cond_hist_len = cond_hist_len
         self.step_size = step_size
+        # Permutation/Resample flags - used by statistical tests and slicing
+        self.permute_src = False
+        self.resample_src = False
         # Initialize Estimator ABC with the base
         super().__init__(base=base, **kwargs)
 
@@ -1255,6 +1265,8 @@ class ConditionalTransferEntropyEstimator(
             dest_hist_len=self.dest_hist_len,
             cond_hist_len=self.cond_hist_len,
             step_size=self.step_size,
+            permute_src=self.permute_src,
+            resample_src=self.resample_src,
         )
 
         est_cond_y_history_y_future = estimator(marginal_2_space_data, **kwargs)

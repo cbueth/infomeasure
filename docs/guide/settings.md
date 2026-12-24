@@ -55,16 +55,19 @@ This method returns a {class}`~infomeasure.utils.data.StatisticalTestResult` obj
 
 ### Statistical Test Methods
 
-Two statistical test methods are available:
+Three statistical test methods are available:
 - **Permutation test** (default): Uses permuted data to generate null distribution
 - **Bootstrap test**: Uses resampled data with repetition
+- **Block bootstrap**: Resamples contiguous, non-wrapping blocks of `block_len` source rows with replacement. Block starts are drawn independently and uniformly, so sampled blocks can overlap or leave gaps, preserving short-range autocorrelation
 
 The choice depends on your data characteristics and sample size. You can set the default method globally:
 
 ```{code-cell}
-im.Config.set("statistical_test_method", "permutation_test")  # or "bootstrap"
+im.Config.set("statistical_test_method", "permutation_test")  # or "bootstrap", "block_bootstrap"
 im.Config.get("statistical_test_method")
 ```
+
+For the block bootstrap, `block_len` is a required per-call argument to `statistical_test` (or `effective_val`) and is not stored in `Config`. Setting the default method to `"block_bootstrap"` still requires passing `block_len` on every call. For transfer and conditional transfer entropy, blocks are counted in rows of the embedded source history (not raw samples when `step_size > 1`). A `block_len` greater than or equal to the number of rows yields the identity resampling, so the null distribution is degenerate, the test is not meaningful, and `p_value=0.0` with `t_score=nan`.
 
 ### Default Number of Tests
 

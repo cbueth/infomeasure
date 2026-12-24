@@ -1,12 +1,14 @@
 """Explicit kernel mutual information estimator tests."""
 
 import pytest
-from numpy import ndarray, equal, allclose
+from numpy import allclose, ndarray, column_stack, mean
+import numpy as np
 
 from tests.conftest import (
     generate_autoregressive_series,
     generate_autoregressive_series_condition,
 )
+from infomeasure.estimators.entropy import KernelEntropyEstimator
 from infomeasure.estimators.mutual_information import (
     KernelMIEstimator,
     KernelCMIEstimator,
@@ -125,3 +127,96 @@ def test_kernel_mi_statistical_test(rng_int, method, p_mi, m_cmi):
     assert test.p_value == pytest.approx(p_mi)
     test = est_cmi.statistical_test(method=method, n_tests=50)
     assert test.p_value == pytest.approx(m_cmi)
+
+
+@pytest.mark.parametrize("kernel", KERNELS)
+@pytest.mark.parametrize("n_vars", [2, 3])
+def test_kernel_cmi_multivariate_blocks_match_generalized_formula(kernel, n_vars):
+    """Multivariate variables/conditions use per-variable column blocks."""
+    rng = np.random.default_rng(1234)
+    n_samples = 80
+    shared = rng.normal(size=(n_samples, 2))
+    variables = [
+        shared + rng.normal(scale=0.4, size=(n_samples, 2)) for _ in range(n_vars)
+    ]
+    cond = -0.5 * shared + rng.normal(scale=0.5, size=(n_samples, 2))
+    kwargs = {"bandwidth": 0.7, "kernel": kernel, "base": 2}
+    est = KernelCMIEstimator(*variables, cond=cond, **kwargs)
+    value = est.result()
+
+    cond_h = KernelEntropyEstimator(cond, **kwargs).result()
+    marginals_h = sum(
+        KernelEntropyEstimator(column_stack((var, cond)), **kwargs).result()
+        for var in variables
+    )
+    joint_h = KernelEntropyEstimator(
+        column_stack((*variables, cond)), **kwargs
+    ).result()
+    expected = marginals_h - joint_h - cond_h
+    assert value == pytest.approx(expected, abs=1e-10)
+    local = est.local_vals()
+    assert local.shape == (n_samples,)
+    assert mean(local) == pytest.approx(value, abs=1e-10)
+
+
+def test_kernel_cmi_validates_all_data_lengths():
+    x = np.zeros((10, 2), dtype=float)
+    y = np.zeros((10, 2), dtype=float)
+    z = np.zeros((9, 2), dtype=float)
+    cond = np.zeros((10, 2), dtype=float)
+    with pytest.raises(ValueError, match="Data arrays must be of the same length"):
+        KernelCMIEstimator(x, y, z, cond=cond, bandwidth=1.0, kernel="box")
+
+
+@pytest.mark.parametrize("kernel", KERNELS)
+def test_kernel_cmi_multivariate_condition_length_validation(kernel):
+    x = np.zeros((10, 2), dtype=float)
+    y = np.zeros((10, 2), dtype=float)
+    cond = np.zeros((9, 2), dtype=float)
+    with pytest.raises(ValueError, match="Data arrays must be of the same length"):
+        KernelCMIEstimator(x, y, cond=cond, bandwidth=1.0, kernel=kernel)
+
+
+def test_kernel_cmi_requires_at_least_two_data_arrays():
+    cond = np.arange(5, dtype=float)
+    with pytest.raises(
+        ValueError,
+        match="At least two data arrays are required for CMI estimation.",
+    ):
+        KernelCMIEstimator(cond=cond, bandwidth=1.0, kernel="box")
+    with pytest.raises(
+        ValueError,
+        match="At least two data arrays are required for CMI estimation.",
+    ):
+        KernelCMIEstimator(
+            np.arange(5, dtype=float), cond=cond, bandwidth=1.0, kernel="box"
+        )
+
+
+@pytest.mark.parametrize(
+    "method,block_len",
+    [
+        ("permutation_test", None),
+        ("bootstrap", None),
+        ("block_bootstrap", 4),
+    ],
+)
+def test_kernel_cmi_multivariate_statistical_test(method, block_len):
+    rng = np.random.default_rng(4321)
+    n_samples = 80
+    shared = rng.normal(size=(n_samples, 2))
+    x = shared + rng.normal(scale=0.4, size=(n_samples, 2))
+    y = shared + rng.normal(scale=0.4, size=(n_samples, 2))
+    cond = -0.5 * shared + rng.normal(scale=0.5, size=(n_samples, 2))
+    est = KernelCMIEstimator(
+        x, y, cond=cond, bandwidth=0.7, kernel="box", base=2, seed=8
+    )
+    original_data = est.data
+    result = est.statistical_test(n_tests=5, method=method, block_len=block_len)
+    assert est.data is original_data
+    assert result.method == method
+    assert result.n_tests == 5
+    assert result.test_values.shape == (5,)
+    assert result.observed_value == pytest.approx(est.global_val())
+    assert 0 <= result.p_value <= 1
+    assert np.ptp(result.test_values) > 0

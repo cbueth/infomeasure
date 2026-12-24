@@ -193,12 +193,12 @@ def test_renyi_te_statistical_test(rng_int, method, p_te, p_cte):
 @pytest.mark.parametrize(
     "rng_int,method,eff_te,eff_cte",
     [
-        (1, "permutation_test", 0.15379927286749506, 0.0),
-        (1, "bootstrap", 0.161452619631973, 0.0),
-        (2, "permutation_test", 0.06279044408929124, 0.0),
-        (2, "bootstrap", 0.09545814052331991, 0.0),
-        (3, "permutation_test", 0.095582966279391, 0.0),
-        (4, "permutation_test", 0.1138150515118923, 0.0),
+        (1, "permutation_test", 0.15379927286749506, -1.0944011719193725),
+        (1, "bootstrap", 0.161452619631973, -1.0085295889273027),
+        (2, "permutation_test", 0.06279044408929124, -1.1944839577291724),
+        (2, "bootstrap", 0.09545814052331991, -1.196479917225254),
+        (3, "permutation_test", 0.095582966279391, -1.0625276718056824),
+        (4, "permutation_test", 0.1138150515118923, -1.0758773219964652),
     ],
 )
 def test_renyi_te_effective_val(rng_int, method, eff_te, eff_cte):

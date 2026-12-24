@@ -491,6 +491,22 @@ def test_cmi_functional_too_few_vars(n_vars, default_rng, cmi_approach):
         )
 
 
+@pytest.mark.parametrize("n_vars", [0, 1])
+def test_cmi_alias_functional_too_few_vars(n_vars, default_rng, cmi_approach):
+    """The cmi alias preserves the functional too-few-variables error."""
+    approach_str, needed_kwargs = cmi_approach
+    with pytest.raises(
+        ValueError,
+        match="CMI requires at least two variables as arguments",
+    ):
+        im.cmi(
+            *(default_rng.integers(0, 2, size=10) for _ in range(n_vars)),
+            cond=default_rng.integers(0, 2, size=10),
+            approach=approach_str,
+            **needed_kwargs,
+        )
+
+
 def test_cmi_functional_no_condition(cmi_approach, default_rng):
     """Test that an error is raised when no condition variable is provided."""
     approach_str, needed_kwargs = cmi_approach

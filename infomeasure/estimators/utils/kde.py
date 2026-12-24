@@ -5,10 +5,12 @@ from multiprocessing import Pool, cpu_count
 from numpy import (
     argsort,
     array_split,
+    asarray,
     concatenate,
     cov,
     dot,
     inf,
+    isfinite,
     issubdtype,
     number,
 )
@@ -18,6 +20,33 @@ from scipy.spatial import KDTree
 from scipy.stats import gaussian_kde
 
 from ...utils.config import logger
+
+_EMPTY_DATA_ERROR = "kernel estimator requires non-empty data"
+_EMPTY_QUERY_ERROR = "query points must not be empty"
+
+
+def _gaussian_rank_zero_error(eigen_threshold: float) -> ValueError:
+    return ValueError(
+        "Gaussian covariance has effective rank zero "
+        f"(all eigenvalues <= {eigen_threshold:g}), "
+        "data are constant or degenerate"
+    )
+
+
+def _gaussian_too_few_samples_error(n_samples: int) -> ValueError:
+    return ValueError(f"Gaussian kernel requires at least 2 samples, got {n_samples}")
+
+
+def _validate_sample_count(data) -> None:
+    """Reject empty sample sets for both kernels."""
+    if data.shape[1] == 0:
+        raise ValueError(_EMPTY_DATA_ERROR)
+
+
+def _validate_query_points(at) -> None:
+    """Reject empty query sets for both kernels."""
+    if at.shape[1] == 0:
+        raise ValueError(_EMPTY_QUERY_ERROR)
 
 
 def kde_probability_density_function(
@@ -46,14 +75,15 @@ def kde_probability_density_function(
     Returns
     -------
     ndarray[float]
-        KDE at the given point(s).
+        One-dimensional KDE density array with one value per query point.
+        The result is never squeezed to a scalar for zero or one query point.
 
     Raises
     ------
     ValueError
-        If the kernel type is not supported
-    ValueError
-        If the bandwidth is not a positive number.
+        If the kernel type is not supported, the bandwidth is not a positive
+        number, the data is empty, the query points are empty, or the Gaussian
+        kernel gets too few samples or constant/rank-zero data.
     """
     logger.debug(
         f"Called kde_probability_density_function with "
@@ -62,11 +92,16 @@ def kde_probability_density_function(
     if not issubdtype(type(bandwidth), number) or bandwidth <= 0:
         raise ValueError("The bandwidth must be a positive number.")
 
+    if data.shape[0] == 0:
+        raise ValueError(_EMPTY_DATA_ERROR)
     if at is None:
         at = data
-    elif data.shape[1] != at.shape[1]:
+    else:
         # make sure ``data`` and ``at`` share the same dimensionality
-        raise ValueError("The data and at must have the same number of dimensions.")
+        if data.shape[1] != at.shape[1]:
+            raise ValueError("The data and at must have the same number of dimensions.")
+        if at.shape[0] == 0:
+            raise ValueError(_EMPTY_QUERY_ERROR)
 
     if kernel == "gaussian":
         if workers == -1:
@@ -94,8 +129,8 @@ def kde_probability_density_function(
         )
         densities = counts / (N * volume)
 
-        # Squeeze the densities array to remove any single-dimensional entries
-        return densities.squeeze()
+        # Keep densities as a 1D array, including zero or one query point.
+        return asarray(densities).reshape(-1)
     # Another approach to box kernel density estimation
     else:  # TODO: Add more kernel types as needed
         raise ValueError(f"Unsupported kernel type: {kernel}. Use 'gaussian' or 'box'.")
@@ -128,8 +163,22 @@ def gaussian_kernel_densities(
     -------
     densities : ndarray, shape (n,)
         Estimated density values at data points.
+
+    Raises
+    ------
+    ValueError
+        If the data or query points are empty, fewer than two samples are
+        provided, or the covariance has effective rank zero (for example
+        constant data or a single univariate value).
     """
     logger.debug(f"Calculating Gaussian KDE with bandwidth {bandwidth}...")
+    n_samples = data.shape[1]
+    _validate_sample_count(data)
+    if n_samples < 2:
+        raise _gaussian_too_few_samples_error(n_samples)
+    if at is not None:
+        _validate_query_points(at)
+
     if data.shape[0] > 1:  # Multivariate case
         # Calculate covariance matrix
         covariance_matrix = cov(data)
@@ -139,7 +188,9 @@ def gaussian_kernel_densities(
         values_sorted = values[sorted_indices]
         vectors_sorted = vectors[:, sorted_indices]
         # Get the number of eigenvalues greater than the threshold
-        num_non_zero_eigenvalues = np_sum(values_sorted > eigen_threshold)
+        num_non_zero_eigenvalues = int(np_sum(values_sorted > eigen_threshold))
+        if num_non_zero_eigenvalues == 0:
+            raise _gaussian_rank_zero_error(eigen_threshold)
         # Check projection necessary
         if num_non_zero_eigenvalues < data.shape[0]:
             logger.debug(
@@ -157,6 +208,10 @@ def gaussian_kernel_densities(
                 bandwidth,
                 workers,
             )
+    else:  # Univariate case
+        variance = float(cov(data))
+        if not isfinite(variance) or variance <= eigen_threshold:
+            raise _gaussian_rank_zero_error(eigen_threshold)
 
     at = data if at is None else at
     return parallel_kde_evaluate(data, at, bandwidth, workers)
@@ -166,7 +221,7 @@ def query_chunk(params):
     """Evaluate KDE on a chunk of data."""
     full_data, query_data, bandwidth = params
     kde = gaussian_kde(full_data, bw_method=bandwidth)
-    return kde.evaluate(query_data).squeeze()
+    return asarray(kde.evaluate(query_data)).reshape(-1)
 
 
 def parallel_kde_evaluate(data, at, bandwidth, workers):
@@ -193,7 +248,7 @@ def parallel_kde_evaluate(data, at, bandwidth, workers):
     if workers == 1 or data.shape[1] < 20000:
         logger.debug(f"Evaluating kde on a single worker with query size {at.shape}.")
         kde = gaussian_kde(data, bw_method=bandwidth)
-        return kde.evaluate(at).squeeze()
+        return asarray(kde.evaluate(at)).reshape(-1)
 
     workers = min(workers, max(1, at.shape[1] // 8000))
     query_chunks = array_split(at, workers, axis=1)

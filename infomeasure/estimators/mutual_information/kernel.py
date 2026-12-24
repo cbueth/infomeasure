@@ -3,7 +3,6 @@
 from abc import ABC
 
 from numpy import column_stack, ndarray, prod
-from numpy import newaxis
 
 from ..base import (
     MutualInformationEstimator,
@@ -24,9 +23,11 @@ class BaseKernelMIEstimator(WorkersMixin, ABC):
     *data : array-like, shape (n_samples,)
         The data used to estimate the (conditional) mutual information.
         You can pass an arbitrary number of data arrays as positional arguments.
-        For conditional mutual information, only two data arrays are allowed.
+        Each data array may be 1D or multivariate with shape
+        (n_samples, n_features).
     cond : array-like, optional
         The conditional data used to estimate the conditional mutual information.
+        It may be 1D or multivariate with shape (n_samples, n_features).
     bandwidth : float | int
         The bandwidth for the kernel.
     kernel : str
@@ -63,9 +64,11 @@ class BaseKernelMIEstimator(WorkersMixin, ABC):
         *data : array-like, shape (n_samples,)
             The data used to estimate the (conditional) mutual information.
             You can pass an arbitrary number of data arrays as positional arguments.
-            For conditional mutual information, only two data arrays are allowed.
+            Each data array may be 1D or multivariate with shape
+            (n_samples, n_features).
         cond : array-like, optional
             The conditional data used to estimate the conditional mutual information.
+            It may be 1D or multivariate with shape (n_samples, n_features).
         bandwidth : float | int
             The bandwidth for the kernel.
         kernel : str
@@ -186,13 +189,27 @@ class KernelCMIEstimator(BaseKernelMIEstimator, ConditionalMutualInformationEsti
         I(X;Y|Z) = \sum_{i=1}^{n} p(x_i, y_i, z_i) \log
                    \left( \frac{p(z_i)p(x_i, y_i, z_i)}{p(x_i, z_i)p(y_i, z_i)} \right)
 
+    For more than two data variables the generalized formula is
+
+    .. math::
+
+        I(X_1; \ldots; X_k | Z) = -\sum p(x_1, \ldots, x_k, z) \log
+            \left( \frac{p(x_1, \ldots, x_k, z) p(z)}
+            {\prod_{i=1}^{k} p(x_i, z)} \right)
+
+    where each :math:`X_i` and :math:`Z` may be multivariate arrays. All data
+    and conditional arrays must have the same number of rows.
+
     Attributes
     ----------
     *data : array-like, shape (n_samples,)
         The data used to estimate the conditional mutual information.
         You can pass an arbitrary number of data arrays as positional arguments.
+        Each data array may be 1D or multivariate with shape
+        (n_samples, n_features).
     cond : array-like
         The conditional data used to estimate the conditional mutual information.
+        It may be 1D or multivariate with shape (n_samples, n_features).
     bandwidth : float | int
         The bandwidth for the kernel.
     kernel : str
@@ -215,12 +232,15 @@ class KernelCMIEstimator(BaseKernelMIEstimator, ConditionalMutualInformationEsti
         local_mi_values : array
             The mutual information between the two datasets.
         """
-        # Combine data into a joint dataset
+        # Combine data into a joint dataset: all data variables, then condition.
         joint_all = column_stack([*self.data, self.cond])
 
-        # Compute densities for all points in the joint dataset
+        # Compute densities for all points in the joint dataset.
         # densities.shape=(n_points, len(data) + 2)
-        # densities[i] = [p(x_i, y_i, ..., cond), p(x_i, cond), p(y_i, z_i), .., p(z_i)]
+        # densities[i] = [p(x_1, ..., x_k, cond), p(x_1, cond), ..., p(x_k, cond),
+        #                 p(cond)]
+        # Each variable and the condition may contain multiple columns. Use whole
+        # column blocks instead of single-column indices.
         densities = column_stack(
             [
                 kde_probability_density_function(
@@ -231,15 +251,15 @@ class KernelCMIEstimator(BaseKernelMIEstimator, ConditionalMutualInformationEsti
                 ),
                 *(
                     kde_probability_density_function(
-                        joint_all[:, [i, -1]],
+                        column_stack((var, self.cond)),
                         self.bandwidth,
                         kernel=self.kernel,
                         workers=self.n_workers,
                     )
-                    for i in range(len(self.data))
+                    for var in self.data
                 ),
                 kde_probability_density_function(
-                    joint_all[:, -1, newaxis],
+                    self.cond,
                     self.bandwidth,
                     kernel=self.kernel,
                     workers=self.n_workers,
@@ -247,8 +267,10 @@ class KernelCMIEstimator(BaseKernelMIEstimator, ConditionalMutualInformationEsti
             ]
         )
 
-        # Compute local mutual information values
+        # Compute local conditional mutual information values:
+        # log(p(x_1, ..., x_k, cond) * p(cond) /
+        #     prod_i p(x_i, cond)).
         local_mi_values = self._log_base(
             (densities[:, 0] * densities[:, -1]) / prod(densities[:, 1:-1], axis=1)
-        )  # p(x_i, y_i, ..., cond) * p(z_i) / (p(x_i, cond) * p(y_i, cond) * ...)
+        )
         return local_mi_values

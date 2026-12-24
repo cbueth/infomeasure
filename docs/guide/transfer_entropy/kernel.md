@@ -80,7 +80,7 @@ The {ref}`effective_te` method can be accessed like so:
 est.effective_val()
 ```
 
-{ref}`hypothesis testing` can also be conducted, with either a permutation test or bootstrapping.
+{ref}`hypothesis testing` can also be conducted, with a permutation test, bootstrap, or block bootstrap for autocorrelated time series.
 
 ```{code-cell}
 stat_test = est.statistical_test(n_tests=50, method="permutation_test")
