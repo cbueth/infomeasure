@@ -4,8 +4,11 @@ import numpy as np
 import pytest
 
 from infomeasure.estimators.utils.kde import (
+    _validate_query_points,
+    _validate_sample_count,
     gaussian_kernel_densities,
     kde_probability_density_function,
+    query_chunk,
 )
 
 KERNELS = ["box", "gaussian"]
@@ -107,3 +110,36 @@ def test_gaussian_kernel_densities_single_query_is_one_dimensional():
     density = gaussian_kernel_densities(data, 1.0, at=at, workers=1)
     assert density.shape == (1,)
     assert np.isfinite(density[0])
+
+
+def test_validate_sample_count_rejects_empty_data():
+    with pytest.raises(ValueError, match="kernel estimator requires non-empty data"):
+        _validate_sample_count(np.empty((2, 0)))
+
+
+def test_validate_query_points_rejects_empty_queries():
+    with pytest.raises(ValueError, match="query points must not be empty"):
+        _validate_query_points(np.empty((2, 0)))
+
+
+@pytest.mark.parametrize("kernel", KERNELS)
+def test_kde_rejects_mismatched_data_and_query_dimensions(kernel):
+    with pytest.raises(
+        ValueError,
+        match="The data and at must have the same number of dimensions.",
+    ):
+        kde_probability_density_function(
+            np.zeros((4, 2)),
+            1.0,
+            at=np.zeros((3, 3)),
+            kernel=kernel,
+        )
+
+
+def test_query_chunk_returns_one_dimensional_density():
+    full_data = np.array([[0.0, 1.0, 2.0]])
+    query_data = np.array([[0.5]])
+    density = query_chunk((full_data, query_data, 1.0))
+    assert density.shape == (1,)
+    assert np.isfinite(density[0])
+    assert density[0] > 0
