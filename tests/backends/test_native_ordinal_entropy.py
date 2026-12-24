@@ -1,9 +1,12 @@
 """Real-extension and protocol tests for native ordinal entropy operations."""
 
+from io import UnsupportedOperation
 import sys
+from types import SimpleNamespace
 import warnings
 
 import pytest
+from numpy.lib.stride_tricks import as_strided
 from numpy import (
     array,
     bool_,
@@ -29,7 +32,9 @@ from numpy.testing import assert_allclose
 
 import infomeasure as im
 from infomeasure.backends import common
+from infomeasure.backends import descriptors as descriptors_module
 from infomeasure.backends import ordinal_entropy as adapter
+from infomeasure.backends.models import NOT_APPLICABLE
 from infomeasure.backends.descriptors import (
     DescriptorRejection,
     NativeArray,
@@ -439,6 +444,82 @@ def test_continuous_variable_descriptor_rejects_row_mismatch():
     assert "same number of rows" in issue.reason
 
 
+@pytest.mark.parametrize(
+    "bad_component,reason_fragment,warning_fragment",
+    [
+        (
+            array(["a", "b", "a", "b"], dtype="<U1"),
+            "does not support dtype",
+            "using the Python backend instead",
+        ),
+        (
+            array(["a", "b", "a", "b"], dtype=object),
+            "does not support dtype",
+            "using the Python backend instead",
+        ),
+        (
+            array([1.0, 2.0], dtype=float64),
+            "same number of rows",
+            "",
+        ),
+    ],
+    ids=["string", "object", "length-mismatch"],
+)
+def test_continuous_variable_descriptor_rejects_tuple_component_cases(
+    bad_component, reason_fragment, warning_fragment
+):
+    issue = continuous_variable_descriptor((DATA, bad_component))
+    assert isinstance(issue, DescriptorRejection)
+    assert issue.hard is False
+    assert reason_fragment in issue.reason
+    assert warning_fragment in (issue.warning or "")
+
+
+def test_continuous_descriptor_unaligned_pointer_and_stride_rejections_pure():
+    raw = bytearray(64)
+    base = frombuffer(raw, dtype=uint8).ctypes.data
+    offset = next(index for index in (1, 2, 3) if (base + index) % 4 != 0)
+    unaligned = frombuffer(raw, dtype=int32, offset=offset, count=6)
+    unaligned[:] = [1, 2, 1, 2, 1, 2]
+    pointer_issue = continuous_array_descriptor(unaligned)
+    assert isinstance(pointer_issue, DescriptorRejection)
+    assert pointer_issue.hard is True
+    assert "not aligned" in pointer_issue.reason
+    _assert_layout_message(pointer_issue.reason)
+
+    base_values = array([1, 2, 3, 4, 5, 6], dtype=int16)
+    strided = as_strided(base_values, shape=(4,), strides=(3,))
+    stride_issue = continuous_array_descriptor(strided)
+    assert isinstance(stride_issue, DescriptorRejection)
+    assert stride_issue.hard is True
+    assert "stride 3" in stride_issue.reason
+    assert "not aligned" in stride_issue.reason
+    _assert_layout_message(stride_issue.reason)
+
+
+@pytest.mark.parametrize(
+    "builder", [continuous_array_descriptor, continuous_variable_descriptor]
+)
+def test_continuous_descriptor_null_pointer_rejection_pure(monkeypatch, builder):
+    class _NullPointerArray:
+        ndim = 1
+        flags = SimpleNamespace(c_contiguous=True)
+        size = 2
+        dtype = array([1.0, 2.0]).dtype
+        ctypes = SimpleNamespace(data=0)
+        strides = (8,)
+        shape = (2,)
+
+    monkeypatch.setattr(
+        descriptors_module, "ndarray", (array([1.0]).__class__, _NullPointerArray)
+    )
+    issue = builder(_NullPointerArray())
+    assert isinstance(issue, DescriptorRejection)
+    assert issue.hard is True
+    assert "null data buffer pointer" in issue.reason
+    _assert_layout_message(issue.reason)
+
+
 def test_continuous_descriptor_supports_c_contiguous_2d_for_future_families():
     matrix = array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]], dtype=float64)
     descriptor = continuous_array_descriptor(matrix)
@@ -810,6 +891,26 @@ def test_native_ordinal_lazy_metadata_attributes_parity(require_native, data, or
     assert_allclose(native_estimator.res_global, python_global)
     _assert_metadata_parity(python_estimator, native_estimator)
     assert native_estimator.backend_used == "rust"
+
+
+def test_native_ordinal_lazy_dist_dict_first_on_native_result(require_native):
+    with warnings.catch_warnings(), im.backend("python"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        python_estimator = im.estimator(
+            TIES, measure="h", approach="ordinal", embedding_dim=3, stable=True
+        )
+        python_global = python_estimator.global_val()
+    estimator = _native_estimator(TIES, embedding_dim=3, stable=True)
+    assert estimator._metadata_computed is False
+    assert_allclose(estimator.global_val(), python_global)
+    assert estimator._metadata_computed is False
+    native_dist = estimator.dist_dict
+    assert estimator._metadata_computed is True
+    assert _normalize_dist(native_dist) == pytest.approx(
+        _normalize_dist(python_estimator.dist_dict)
+    )
+    _assert_metadata_parity(python_estimator, estimator)
+    assert estimator.backend_used == "rust"
 
 
 def test_native_ordinal_cross_metadata_attributes_match_python(require_native):
@@ -1192,8 +1293,30 @@ def test_native_ordinal_cross_nonnumeric_fallback_and_rust_error(
 def test_native_ordinal_metadata_pre_calculation_access_semantics():
     estimator = im.estimator(TIES, measure="h", approach="ordinal", embedding_dim=3)
     assert estimator.patterns is None
+    estimator.patterns = None
+    estimator.dist_dict = None
+    assert estimator._metadata_computed is False
     with pytest.raises(AttributeError):
         _ = estimator.dist_dict
+
+    cross_estimator = im.estimator(
+        TIES,
+        Q_DATA,
+        measure="cross_entropy",
+        approach="ordinal",
+        embedding_dim=2,
+    )
+    cross_estimator._ensure_metadata()
+    assert cross_estimator._metadata_computed is False
+    assert cross_estimator.patterns is None
+
+    with warnings.catch_warnings(), im.backend("python"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        computed = im.estimator(TIES, measure="h", approach="ordinal", embedding_dim=2)
+        computed.global_val()
+    assert computed._metadata_computed is True
+    computed._ensure_metadata()
+    assert computed._metadata_computed is True
 
 
 @pytest.mark.parametrize("backend", ["auto", "rust"])
@@ -1259,6 +1382,13 @@ def test_native_ordinal_order_above_20_policy(require_native, caplog):
         im.entropy(data, approach="ordinal", embedding_dim=21, stable=True)
     with im.backend("auto"), pytest.raises(ValueError, match="uint64"):
         im.entropy((data, data), approach="ordinal", embedding_dim=21)
+    with im.backend("auto"), pytest.raises(ValueError, match="uint64"):
+        im.entropy(data, data, approach="ordinal", embedding_dim=21)
+    with (
+        im.backend("rust"),
+        pytest.raises(UnsupportedBackendOperationError, match="embedding_dim <= 20"),
+    ):
+        im.entropy(data, data, approach="ordinal", embedding_dim=21)
 
 
 @pytest.mark.parametrize("order", [17, 20])
@@ -1508,6 +1638,88 @@ def test_adapter_helpers_cover_edge_predicates_and_policy():
     bad_cross.data = (DATA, array([1.0]))
     with pytest.raises(ValueError, match="apply_along_axis"):
         adapter._prepare_ordinal_cross_entropy(bad_cross)
+
+
+@pytest.mark.parametrize(
+    "attrs,message",
+    [
+        ({"embedding_dim": -1, "step_size": 1}, "non-negative integer"),
+        ({"embedding_dim": "x", "step_size": 1}, "non-negative integer"),
+        ({"embedding_dim": 0, "step_size": 1}, "positive integer"),
+        ({"embedding_dim": 2, "step_size": 0}, "step_size must be a positive"),
+        ({"embedding_dim": 2, "step_size": 1.0}, "step_size must be a positive"),
+    ],
+)
+def test_adapter_ordinal_parameters_defensive_validation(attrs, message):
+    estimator = SimpleNamespace(stable=False, **attrs)
+    with pytest.raises(ValueError, match=message):
+        adapter._ordinal_parameters(estimator)
+
+
+def test_adapter_data_validation_defensive_edges():
+    with pytest.raises(TypeError):
+        adapter._validate_entropy_data((DATA, array([[1.0, 2.0]])))
+    with pytest.raises(TypeError):
+        adapter._validate_entropy_data(array([[1.0, 2.0]]))
+    with pytest.raises(ValueError, match="same length"):
+        adapter._validate_entropy_data((DATA, DATA[:3]))
+    with pytest.raises(ValueError, match="Cross-entropy only accepts 1D"):
+        adapter._validate_cross_data((DATA,), DATA)
+    with pytest.raises(TypeError):
+        adapter._validate_cross_data(array([[1.0, 2.0]]), DATA)
+    valid_joint, length = adapter._validate_entropy_data((DATA, Q_DATA))
+    assert valid_joint is True
+    assert length == len(DATA)
+
+
+def test_adapter_prepare_not_applicable_and_cross_policy_paths():
+    class Dummy:
+        base = "e"
+        embedding_dim = 2
+        step_size = 1
+        stable = False
+        data = (DATA,)
+        _native_raw_inputs = lambda self: self.data
+
+    no_raw = Dummy()
+    no_raw._native_raw_inputs = lambda: None
+    assert adapter._prepare_ordinal_entropy(no_raw) is NOT_APPLICABLE
+    assert adapter._prepare_ordinal_cross_entropy(no_raw) is NOT_APPLICABLE
+
+    wrong_entropy = Dummy()
+    wrong_entropy.data = (DATA, Q_DATA)
+    assert adapter._prepare_ordinal_entropy(wrong_entropy) is NOT_APPLICABLE
+
+    wrong_cross = Dummy()
+    wrong_cross.data = (DATA,)
+    assert adapter._prepare_ordinal_cross_entropy(wrong_cross) is NOT_APPLICABLE
+
+    short_p = Dummy()
+    short_p.data = (array([1.0]), DATA)
+    with pytest.raises(ValueError, match="too large"):
+        adapter._prepare_ordinal_cross_entropy(short_p)
+
+    hard_cross = Dummy()
+    hard_cross.data = (DATA, array([1, 2, 1, 2], dtype=FOREIGN_INT32))
+    issue = adapter._prepare_ordinal_cross_entropy(hard_cross)
+    assert isinstance(issue, DescriptorRejection)
+    assert issue.hard is True
+    _assert_layout_message(issue.reason)
+
+    large_cross = Dummy()
+    large_cross.embedding_dim = 21
+    large_cross.data = (
+        array(range(30), dtype=float64),
+        array(range(30), dtype=float64),
+    )
+    issue = adapter._prepare_ordinal_cross_entropy(large_cross)
+    assert isinstance(issue, DescriptorRejection)
+    assert issue.hard is False
+    assert "embedding_dim <= 20" in issue.reason
+
+    error = adapter._cross_local_error()
+    assert isinstance(error, UnsupportedOperation)
+    assert "cross-entropy" in str(error)
 
 
 def test_functional_estimator_forwards_ordinal_step_size_and_errors(require_native):

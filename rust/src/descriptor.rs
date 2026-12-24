@@ -599,6 +599,48 @@ mod tests {
     }
 
     #[test]
+    fn read_f64_covers_every_numeric_dtype_arm() {
+        fn read<T: Copy>(values: &[T], dtype: NumericDType, expected: &[f64]) {
+            let descriptor = RawDescriptor::new(
+                values.as_ptr() as usize,
+                values.len(),
+                1,
+                dtype,
+                std::mem::size_of::<T>() as isize,
+                0,
+            );
+            descriptor.validate().expect("valid descriptor");
+            let actual: Vec<f64> = (0..values.len())
+                .map(|row| unsafe { descriptor.read_f64(row, 0) })
+                .collect();
+            assert_eq!(actual, expected);
+        }
+        read(&[true, false], NumericDType::Bool, &[1.0, 0.0]);
+        read(&[-2i8, 3], NumericDType::I8, &[-2.0, 3.0]);
+        read(&[-300i16, 400], NumericDType::I16, &[-300.0, 400.0]);
+        read(&[-70_000i32, 5], NumericDType::I32, &[-70_000.0, 5.0]);
+        read(
+            &[-(1i64 << 40), 9],
+            NumericDType::I64,
+            &[-1_099_511_627_776.0, 9.0],
+        );
+        read(&[0u8, 255], NumericDType::U8, &[0.0, 255.0]);
+        read(&[0u16, 65_535], NumericDType::U16, &[0.0, 65_535.0]);
+        read(
+            &[0u32, 4_294_967_295],
+            NumericDType::U32,
+            &[0.0, 4_294_967_295.0],
+        );
+        read(
+            &[0u64, 1u64 << 63],
+            NumericDType::U64,
+            &[0.0, 9_223_372_036_854_775_808.0],
+        );
+        read(&[-1.5f32, 2.25], NumericDType::F32, &[-1.5, 2.25]);
+        read(&[-3.5f64, 4.75], NumericDType::F64, &[-3.5, 4.75]);
+    }
+
+    #[test]
     fn descriptor_validation_rejects_bad_pointers_strides_and_spans() {
         assert_eq!(
             RawDescriptor::new(8, 0, 1, NumericDType::I64, 8, 0).validate(),

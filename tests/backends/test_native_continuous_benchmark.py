@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 from pathlib import Path
 import sys
@@ -153,6 +154,91 @@ def test_direct_callable_requires_advertised_capability_and_method(benchmark):
         benchmark._make_direct_callable(native, local_case, arrays)
 
 
+def test_make_values_rejects_unknown_dtype_and_short_window(benchmark):
+    with pytest.raises(ValueError, match="Unknown dtype scenario"):
+        benchmark._make_values(8, 8, "mystery", 1)
+    case = benchmark.BenchmarkCase(
+        measure="entropy", approach="ordinal", intent="global", n=2, order=4
+    )
+    with pytest.raises(ValueError, match="do not fit"):
+        benchmark.make_arrays(case)
+
+
+def test_evaluate_estimator_rejects_unknown_intent(benchmark):
+    with pytest.raises(ValueError, match="Unknown intent"):
+        benchmark._evaluate_estimator(SimpleNamespace(), "mystery")
+
+
+def test_json_safe_handles_nonfinite_and_numpy_scalars(benchmark):
+    result = benchmark._json_safe(
+        {
+            "nan": float("nan"),
+            "inf": float("inf"),
+            "np_float": np.float64(1.5),
+            "np_int": np.int64(2),
+            "sequence": [np.float32(np.nan), 3.0],
+        }
+    )
+    assert result == {
+        "nan": None,
+        "inf": None,
+        "np_float": 1.5,
+        "np_int": 2,
+        "sequence": [None, 3.0],
+    }
+
+
+def test_time_callable_warmup_and_batch_summary(benchmark):
+    summary = benchmark.time_callable(
+        lambda: None,
+        warmup=1,
+        repeats=1,
+        min_repeat_seconds=0.0,
+        max_batch=1,
+    )
+    assert summary["repeats"] == 1
+    assert summary["batch"] == 1
+    assert summary["median_s"] >= 0.0
+
+
+@pytest.mark.parametrize(
+    "measure,intent,capabilities,methods,missing_method",
+    [
+        (
+            "entropy",
+            "global",
+            ("entropy.ordinal.global",),
+            {},
+            "ordinal_entropy_global",
+        ),
+        (
+            "entropy",
+            "local",
+            ("entropy.ordinal.global", "entropy.ordinal.local"),
+            {"ordinal_entropy_global": lambda *args: 1.0},
+            "ordinal_entropy_local",
+        ),
+        (
+            "cross_entropy",
+            "global",
+            ("cross_entropy.ordinal.global",),
+            {},
+            "ordinal_cross_entropy_global",
+        ),
+    ],
+)
+def test_direct_callable_reports_missing_method(
+    benchmark, measure, intent, capabilities, methods, missing_method
+):
+    case = benchmark.BenchmarkCase(
+        measure=measure, approach="ordinal", intent=intent, n=8
+    )
+    arrays = benchmark.make_arrays(case)
+    native = SimpleNamespace(CAPABILITIES=capabilities, **methods)
+    with pytest.raises(benchmark.DirectBaselineUnavailable, match=missing_method):
+        benchmark._make_direct_callable(native, case, arrays)
+
+
 def test_quick_stats_compares_native_and_python_locals(benchmark, require_native):
     case = benchmark.BenchmarkCase(
         measure="entropy",
@@ -255,6 +341,152 @@ def test_run_case_loads_native_when_native_and_capabilities_omitted(
     assert result["status"] == "ok", result
     assert result["quick_stats"]["comparison"]["global_values_match"] is True
     assert result["quick_stats"]["comparison"]["native_backend_used"] == "rust"
+
+
+def test_run_case_skips_when_native_is_not_installed(benchmark, monkeypatch):
+    import infomeasure.backends.native as native_module
+
+    monkeypatch.setattr(native_module, "load_native", lambda: None)
+    case = benchmark.BenchmarkCase(
+        measure="entropy",
+        approach="ordinal",
+        intent="global",
+        n=8,
+        order=2,
+        step_size=1,
+        stable=True,
+    )
+    result = benchmark.run_case(case, native=None, capabilities=None)
+    assert result["status"] == "skipped"
+    assert result["reason"] == "native extension is not installed"
+
+
+def test_run_case_skips_missing_capabilities(benchmark):
+    case = benchmark.BenchmarkCase(
+        measure="entropy",
+        approach="ordinal",
+        intent="global",
+        n=8,
+        order=2,
+        step_size=1,
+        stable=True,
+    )
+    result = benchmark.run_case(
+        case,
+        native=SimpleNamespace(CAPABILITIES=()),
+        capabilities=None,
+    )
+    assert result["status"] == "skipped"
+    assert "missing capabilities" in result["reason"]
+
+
+@pytest.mark.parametrize(
+    "skip_exceptions,expected_status,result_key",
+    [((ValueError,), "skipped", "reason"), ((), "error", "error")],
+)
+def test_run_case_skip_exceptions_and_error_status(
+    benchmark, skip_exceptions, expected_status, result_key
+):
+    case = benchmark.BenchmarkCase(
+        measure="entropy",
+        approach="unknown-approach",
+        intent="global",
+        n=8,
+        order=2,
+        step_size=1,
+        stable=True,
+    )
+    fake_native = SimpleNamespace(CAPABILITIES=("entropy.ordinal.global",))
+    result = benchmark.run_case(
+        case,
+        native=fake_native,
+        capabilities=None,
+        native_backend="python",
+        warmup=0,
+        repeats=1,
+        min_repeat_seconds=0.0,
+        max_batch=1,
+        use_direct=False,
+        skip_exceptions=skip_exceptions,
+    )
+    assert result["status"] == expected_status
+    assert "ValueError" in result[result_key]
+
+
+def test_run_case_direct_baseline_unavailable_is_skipped(benchmark):
+    case = benchmark.BenchmarkCase(
+        measure="entropy",
+        approach="ordinal",
+        intent="global",
+        n=8,
+        order=2,
+        step_size=1,
+        stable=True,
+    )
+    fake_native = SimpleNamespace(CAPABILITIES=("entropy.ordinal.global",))
+    result = benchmark.run_case(
+        case,
+        native=fake_native,
+        capabilities=None,
+        native_backend="python",
+        warmup=0,
+        repeats=1,
+        min_repeat_seconds=0.0,
+        max_batch=1,
+        use_direct=True,
+    )
+    assert result["status"] == "ok"
+    direct = result["baselines"]["binding_direct"]
+    assert direct["status"] == "skipped"
+    assert "ordinal_entropy_global" in direct["reason"]
+
+
+def test_build_cases_skips_orders_larger_than_dataset_sizes(benchmark):
+    cases = benchmark._build_cases("smoke", orders=(2000,), measures=("entropy",))
+    assert cases
+    assert all(case.order != 2000 for case in cases)
+    assert all(case.local_length >= 1 for case in cases)
+
+
+def test_benchmark_cli_output_file_and_text_summary(
+    benchmark, require_native, tmp_path, capsys
+):
+    output_path = tmp_path / "continuous.json"
+    status = benchmark.main(
+        [
+            "--suite",
+            "smoke",
+            "--measure",
+            "h",
+            "--intent",
+            "global",
+            "--dtype",
+            "float64",
+            "--order",
+            "3",
+            "--max-n",
+            "256",
+            "--repeats",
+            "1",
+            "--warmup",
+            "0",
+            "--min-repeat-ms",
+            "0",
+            "--max-batch",
+            "1",
+            "--no-direct",
+            "--output",
+            str(output_path),
+        ]
+    )
+    output = capsys.readouterr().out
+    assert status == 0
+    assert output_path.exists()
+    report = json.loads(output_path.read_text())
+    assert report["schema_version"] == 1
+    assert report["results"][0]["status"] == "ok"
+    assert "cases: ok=1" in output
+    assert "native_vs_python=" in output
 
 
 def test_benchmark_cli_list_cases_and_json_smoke(benchmark, capsys):

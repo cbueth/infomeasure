@@ -482,3 +482,49 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(ordinal_cross_entropy_global, module)?)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_integer_symbolization_preserves_2p53_distinctions() {
+        let a = 1i128 << 53;
+        let b = a + 1;
+        let values = [a, b, b, a];
+        let raw = symbolize_raw(
+            &ContinuousSeries::Integers(values.to_vec()),
+            2,
+            1,
+            true,
+            true,
+        );
+        assert_eq!(raw, vec![0, 1, 1]);
+        let generic = symbolize_raw(
+            &ContinuousSeries::Integers(vec![a, b, a, b]),
+            4,
+            1,
+            true,
+            false,
+        );
+        assert_eq!(generic, vec![2]);
+        let float_fast = symbolize_raw(
+            &ContinuousSeries::Floats(vec![1.0, 2.0, 2.0, 1.0]),
+            2,
+            1,
+            true,
+            true,
+        );
+        assert_eq!(float_fast, vec![0, 1, 1]);
+    }
+
+    #[test]
+    fn float_scalar_nan_comparison_branches_are_total() {
+        assert_eq!(1.5_f64.cmp_ordinal(f64::NAN), Ordering::Less);
+        assert_eq!(f64::NAN.cmp_ordinal(1.5), Ordering::Greater);
+        assert_eq!(f64::NAN.cmp_ordinal(f64::NAN), Ordering::Equal);
+        assert_eq!(1.0_f64.cmp_ordinal(2.0), Ordering::Less);
+        assert!(1.0_f64.lt_bool(2.0));
+        assert_eq!(3_i128.cmp_ordinal(2), Ordering::Greater);
+    }
+}
