@@ -232,7 +232,7 @@ def _validate_bayes_transfer(estimator, *, kind: str) -> str | None:
 
 
 def _prepare_transfer(estimator, *, kind: str):
-    """O(1) descriptor preparation; ``NOT_APPLICABLE`` defers to Python."""
+    """O(1) descriptor preparation; ``NOT_APPLICABLE`` means Python handles it."""
     if not is_supported_base(estimator.base):
         return NOT_APPLICABLE
     src_hist, dest_hist, cond_hist, step = _history_parameters(estimator, kind)

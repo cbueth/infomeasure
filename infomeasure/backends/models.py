@@ -1,10 +1,9 @@
 """Backend result types and internal request/handle protocol.
 
-The public :class:`BackendResult` keeps its original three fields so existing
-adapters and callers continue to work unchanged.  The optional fields are used
-by the lazy result protocol: an adapter can return a global-only result with a
-``local_loader`` and a ``local_state`` describing how later local-value
-requests must be handled.
+The public :class:`BackendResult` keeps its original three fields and carries
+optional lazy-result metadata used by the shared native protocol: adapters can
+return a global-only result with a ``local_loader`` and a ``local_state``
+describing how later local-value requests must be handled.
 """
 
 from dataclasses import dataclass
@@ -29,16 +28,13 @@ class LocalResult:
     global_value: float | None = None
 
 
-# Internal adapter outcomes.  ``NOT_APPLICABLE`` lets a request-aware adapter
-# defer to the next adapter (typically the legacy implementation) before any
-# native call starts.  ``NATIVE_UNAVAILABLE`` lets legacy adapters still run
-# their own validation/fallback path while preserving the historical
-# BackendUnavailableError if no legacy adapter can handle the request.
+# Internal adapter outcome. ``NOT_APPLICABLE`` means the registered native
+# operation does not apply to this request (missing capability, unsupported
+# parameters or descriptor), so the dispatcher may try another operation or let
+# Python calculate the result. No native call has started when it is returned.
 NOT_APPLICABLE = object()
-NATIVE_UNAVAILABLE = object()
 
 LocalState = Literal[
-    "legacy",
     "lazy",
     "unavailable_estimator",
     "unavailable_backend",
@@ -52,8 +48,7 @@ class BackendResult:
     global_value: float | None
     local_values: ndarray | None
     backend: str
-    # The fields below are optional protocol metadata.  Their defaults keep
-    # legacy adapters (which only supply the first three fields) untouched.
+    # Optional protocol metadata for lazy/unavailable local-value handling.
     local_loader: Callable[[], LocalResult] | None = None
-    local_state: LocalState = "legacy"
+    local_state: LocalState = "lazy"
     local_unavailable_error: Callable[[], BaseException] | None = None

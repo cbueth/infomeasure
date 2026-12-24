@@ -223,7 +223,7 @@ def _validate_bayes_cmi(estimator):
 
 
 def _prepare_mi_series(estimator, cmi):
-    """O(1) descriptor preparation; ``NOT_APPLICABLE`` defers to Python."""
+    """O(1) descriptor preparation; ``NOT_APPLICABLE`` means Python handles it."""
     if not is_supported_base(estimator.base):
         return NOT_APPLICABLE
     raw = _raw_data_arrays(estimator)
@@ -332,7 +332,7 @@ def _mi_ansb_global(cmi):
     """Run MI/CMI ANSB with Python-owned warning/undefined handling.
 
     Native contract: returns ``(global_nats, k_values)`` with one unique-count
-    entry per legacy entropy space (marginal series and joint for MI;
+    entry per entropy space (marginal series and joint for MI;
     ``(X, Z)``, ``(Y, Z)``, ``(X, Y, Z)`` and ``Z`` for CMI). The native call
     is safe when any space has no coincidences (returns NaN), so the core
     warning latch stays untouched and Python owns all warnings.
@@ -361,7 +361,7 @@ def _mi_chao_wang_jost_global(cmi):
     """Run MI/CMI CWJ with native warning-metadata contract.
 
     Native contract: returns ``(global_nats, group_stats)`` with one
-    ``(f1, f2)`` singleton/doubleton pair per legacy entropy space; Python
+    ``(f1, f2)`` singleton/doubleton pair per entropy space; Python
     owns the warning text.
     """
     method = (

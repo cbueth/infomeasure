@@ -1,4 +1,4 @@
-"""Real-extension integration tests for migrated discrete entropy/cross ABI."""
+"""Real-extension integration tests for native discrete entropy and cross-entropy ABI."""
 
 import sys
 
@@ -70,10 +70,6 @@ def test_native_mle_capabilities_and_direct_abi(require_native):
         "entropy.discrete.mle.local",
         "cross_entropy.discrete.mle.global",
     } <= capabilities
-    assert "entropy.discrete.mle" not in capabilities
-    assert "cross_entropy.discrete.mle" not in capabilities
-    assert not hasattr(require_native, "discrete_entropy_mle")
-    assert not hasattr(require_native, "discrete_cross_entropy_mle")
 
     p = array([1, 2, 1], dtype=int64)
     q = array([3, 4], dtype=int64)
@@ -299,7 +295,7 @@ def test_native_mle_unaligned_input_falls_back_to_python(require_native):
         im.estimator(data, measure="h", approach="discrete").global_val()
 
 
-def test_native_migrated_approaches_do_not_advertise_old_flat_abi(
+def test_native_entropy_and_cross_entropy_approaches_advertise_descriptor_entry_points(
     require_native,
 ):
     capabilities = set(require_native.CAPABILITIES)
@@ -312,22 +308,16 @@ def test_native_migrated_approaches_do_not_advertise_old_flat_abi(
         "ansb",
     )
     for approach in local_entropy:
-        assert f"entropy.discrete.{approach}" not in capabilities
         assert f"entropy.discrete.{approach}.global" in capabilities
         assert f"entropy.discrete.{approach}.local" in capabilities
-        assert not hasattr(require_native, f"discrete_entropy_{approach}")
         assert callable(getattr(require_native, f"discrete_entropy_{approach}_global"))
         assert callable(getattr(require_native, f"discrete_entropy_{approach}_local"))
     for approach in global_entropy:
-        assert f"entropy.discrete.{approach}" not in capabilities
         assert f"entropy.discrete.{approach}.global" in capabilities
         assert f"entropy.discrete.{approach}.local" not in capabilities
-        assert not hasattr(require_native, f"discrete_entropy_{approach}")
         assert callable(getattr(require_native, f"discrete_entropy_{approach}_global"))
     for approach in ("miller_madow", "bayes"):
-        assert f"cross_entropy.discrete.{approach}" not in capabilities
         assert f"cross_entropy.discrete.{approach}.global" in capabilities
-        assert not hasattr(require_native, f"discrete_cross_entropy_{approach}")
         assert callable(
             getattr(require_native, f"discrete_cross_entropy_{approach}_global")
         )

@@ -87,7 +87,6 @@ class PrepSpy:
     def __init__(self, monkeypatch):
         self.discrete_from_data = 0
         self.lazy_resolve = 0
-        self.factorize = 0
         self.unique = 0
 
         original_from_data = DiscreteData.from_data
@@ -106,14 +105,6 @@ class PrepSpy:
 
         monkeypatch.setattr(LazyDiscreteData, "resolve", counted_resolve)
 
-        original_factorize = common.factorize_discrete
-
-        def counted_factorize(*args, **kwargs):
-            self.factorize += 1
-            return original_factorize(*args, **kwargs)
-
-        monkeypatch.setattr(common, "factorize_discrete", counted_factorize)
-
         original_unique = data_module.unique
 
         def counted_unique(*args, **kwargs):
@@ -125,7 +116,6 @@ class PrepSpy:
     def assert_clean(self):
         assert self.discrete_from_data == 0
         assert self.lazy_resolve == 0
-        assert self.factorize == 0
         assert self.unique == 0
 
 
@@ -266,7 +256,6 @@ def test_python_backend_behavior_remains_exactly_reference(monkeypatch, native):
     # Python path materializes exactly once on calculation.
     assert spy.discrete_from_data == 1
     assert spy.lazy_resolve == 1
-    assert spy.factorize == 0
 
 
 def test_mle_entropy_unsupported_inputs_fall_back_to_python(native):
@@ -389,44 +378,43 @@ def test_protocol_missing_native_does_not_prepare_before_extension_check(
     assert calls["prepare"] == 0
 
 
-def test_flat_mle_native_api_is_not_used(monkeypatch):
-    class FlatMleNative:
-        CAPABILITIES = ("entropy.discrete.mle", "cross_entropy.discrete.mle")
+def test_protocol_validate_runs_before_missing_native_check(monkeypatch):
+    calls = {"validate": 0, "prepare": 0}
 
-        @staticmethod
-        def discrete_entropy_mle(*_args, **_kwargs):
-            raise AssertionError("unexpected flat MLE entropy call")
+    class ValidatedDiscrete(DiscreteHEstimator):
+        def _simple_entropy(self):
+            return 0.0
 
-        @staticmethod
-        def discrete_cross_entropy_mle(*_args, **_kwargs):
-            raise AssertionError("unexpected flat MLE cross-entropy call")
+    def validate(estimator):
+        calls["validate"] += 1
+        return "validation reason"
 
-    monkeypatch.setattr(common, "load_native", lambda: FlatMleNative())
-    expected_global, expected_local = _python_reference()
-    expected_cross = im.cross_entropy(P_CROSS, Q_CROSS, approach="discrete")
+    def prepare(estimator):
+        calls["prepare"] += 1
+        return "prepared"
+
+    register_operation(
+        NativeOperation(
+            estimator_type=ValidatedDiscrete,
+            capability="test.validated",
+            prepare=prepare,
+            invoke_global=lambda native, prepared, estimator: 1.0,
+            global_capability="test.validated.global",
+            validate=validate,
+        )
+    )
+    monkeypatch.setattr(common, "load_native", lambda: None)
 
     with im.backend("auto"):
-        est = im.estimator(DATA, measure="h", approach="discrete")
-        assert_allclose(est.global_val(), expected_global)
-        assert_allclose(est.local_vals(), expected_local)
-        cross = im.estimator(
-            P_CROSS, Q_CROSS, measure="cross_entropy", approach="discrete"
-        )
-        assert cross.global_val() == pytest.approx(expected_cross)
-    assert est.backend_used == cross.backend_used == "python"
-
+        est = ValidatedDiscrete(DATA)
+        assert est.global_val() == 0.0
+    assert est.backend_used == "python"
     with (
         im.backend("rust"),
-        pytest.raises(UnsupportedBackendOperationError),
+        pytest.raises(UnsupportedBackendOperationError, match="validation reason"),
     ):
-        im.estimator(DATA, measure="h", approach="discrete").global_val()
-    with (
-        im.backend("rust"),
-        pytest.raises(UnsupportedBackendOperationError),
-    ):
-        im.estimator(
-            P_CROSS, Q_CROSS, measure="cross_entropy", approach="discrete"
-        ).global_val()
+        ValidatedDiscrete(DATA).global_val()
+    assert calls == {"validate": 2, "prepare": 0}
 
 
 def test_new_binding_missing_cross_capability_auto_vs_rust(monkeypatch):
@@ -671,13 +659,18 @@ def test_base_zero_nonfinite_scaling_preserved():
     assert math.isinf(_scale_global(float("inf"), 0.0))
     assert _scale_global(float("-inf"), 0.0) == float("-inf")
     assert _scale_global(3.0, 0.0) == 0.0
-    legacy_nan = common.convert_result(float("nan"), None, 0)
-    assert isnan(legacy_nan.global_value)
-    assert common.convert_result(3.0, None, 0).global_value == 0.0
-    legacy_local = common.convert_result(float("nan"), array([1.0, float("nan")]), 0)
-    assert isnan(legacy_local.global_value)
-    assert legacy_local.local_values[0] == 0.0
-    assert isnan(legacy_local.local_values[1])
+    assert isnan(common.scale_zero_base_scalar(float("nan")))
+    assert math.isinf(common.scale_zero_base_scalar(float("inf")))
+    assert common.scale_zero_base_scalar(3.0) == 0.0
+    local_values = common.scale_zero_base_values(array([1.0, float("nan")]))
+    assert local_values[0] == 0.0
+    assert isnan(local_values[1])
+    global_value, local_values = protocol_module._scale_local(
+        array([1.0, float("nan")]), float("nan"), 0.0
+    )
+    assert isnan(global_value)
+    assert local_values[0] == 0.0
+    assert isnan(local_values[1])
 
 
 def test_ansb_entropy_protocol_values_warnings_and_undefined_base_zero(
@@ -1388,11 +1381,11 @@ def test_protocol_unavailable_local_never_calls_python_extraction(monkeypatch):
     assert est.res_local is None
 
 
-def test_legacy_global_result_still_uses_python_local_extraction(monkeypatch):
+def test_python_fallback_global_result_uses_python_local_extraction(monkeypatch):
     calls = {"extract": 0}
     local_values = array([0.25, 0.25])
 
-    class LegacyLocalDiscrete(DiscreteHEstimator):
+    class PythonFallbackDiscrete(DiscreteHEstimator):
         def _simple_entropy(self):
             return 0.25
 
@@ -1400,48 +1393,17 @@ def test_legacy_global_result_still_uses_python_local_extraction(monkeypatch):
             calls["extract"] += 1
             return local_values
 
-    registry.register_adapter(
-        LegacyLocalDiscrete,
-        lambda estimator, selected_backend: BackendResult(0.25, None, "rust"),
-    )
-
     class Native:
         CAPABILITIES = ()
 
     monkeypatch.setattr(common, "load_native", lambda: Native())
-    with im.backend("rust"):
-        est = LegacyLocalDiscrete(DATA)
+    with im.backend("auto"):
+        est = PythonFallbackDiscrete(DATA)
         assert est.global_val() == 0.25
         assert est.local_vals() is local_values
+    assert est.backend_used == "python"
     assert calls["extract"] == 1
     assert est.res_local is local_values
-
-
-def test_protocol_adapter_is_not_shadowed_by_legacy_none(monkeypatch):
-    class OrderedDiscrete(DiscreteHEstimator):
-        def _simple_entropy(self):
-            return 0.0
-
-    # Registered first so a naive ordering would let None shadow the protocol.
-    registry.register_adapter(OrderedDiscrete, lambda estimator, selected_backend: None)
-    register_operation(
-        NativeOperation(
-            estimator_type=OrderedDiscrete,
-            capability="test.ordered",
-            prepare=lambda estimator: "prepared",
-            invoke_global=lambda native, prepared, estimator: 3.0,
-            global_capability="test.ordered.global",
-        )
-    )
-
-    class Native:
-        CAPABILITIES = ("test.ordered.global",)
-
-    monkeypatch.setattr(common, "load_native", lambda: Native())
-    with im.backend("rust"):
-        est = OrderedDiscrete(DATA)
-        assert est.global_val() == 3.0
-    assert est.backend_used == "rust"
 
 
 @dataclass(frozen=True)
@@ -1589,6 +1551,8 @@ def test_local_capability_gap_after_global_never_retries_python(monkeypatch):
 def test_base_derive_global_and_install_result_state():
     assert Estimator._derive_global(array([1.0, 3.0]), 5.0) == 5.0
     assert Estimator._derive_global(array([1.0, 3.0])) == 2.0
+
+    assert BackendResult(1.0, None, "rust").local_state == "lazy"
 
     est = DiscreteEntropyEstimator(DATA)
     est._install_backend_result(
@@ -1774,6 +1738,24 @@ def test_protocol_helper_edges(monkeypatch):
         )
         is NOT_APPLICABLE
     )
+
+    monkeypatch.setattr(common, "load_native", lambda: None)
+    assert (
+        protocol_module._run_operation(
+            no_global_op,
+            SimpleNamespace(base="e"),
+            "auto",
+            ResultRequest.GLOBAL,
+        )
+        is None
+    )
+    with pytest.raises(BackendUnavailableError, match="not installed"):
+        protocol_module._run_operation(
+            no_global_op,
+            SimpleNamespace(base="e"),
+            "rust",
+            ResultRequest.GLOBAL,
+        )
 
 
 def test_entropy_protocol_helper_edges(native):
@@ -1961,4 +1943,4 @@ def test_lazy_discrete_data_direct_helpers_and_registry_lookup():
     with pytest.raises(ValueError, match="must not be empty"):
         LazyDiscreteData(array([], dtype=int64))
 
-    assert registry.adapter_for(object()) is None
+    assert list(registry.adapters_for(object())) == []

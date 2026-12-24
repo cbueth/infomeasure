@@ -106,8 +106,6 @@ TRANSFER_MEASURES = (
     "transfer_entropy",
     "conditional_transfer_entropy",
 )
-# Kept empty: all discrete measure families now use the descriptor ABI.
-PLANNED_MEASURES = ()
 MEASURES = (
     "entropy",
     "cross_entropy",
@@ -301,7 +299,6 @@ class BenchmarkCase:
             "te_params": self.te_params_dict,
             "arity": self.arity,
             "warning_case": self.warning_case,
-            "planned": self.measure in PLANNED_MEASURES,
         }
 
 

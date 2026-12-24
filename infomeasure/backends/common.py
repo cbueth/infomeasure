@@ -1,11 +1,10 @@
 """Shared helpers for native estimator adapters."""
 
-from numpy import ascontiguousarray, int32, log, unique, zeros
+from numpy import log, zeros
 from numpy import float64, isfinite, where
 
 from ..utils.config import logger
 from ..utils.exceptions import BackendUnavailableError
-from .models import BackendResult
 from .native import load_native, native_capabilities
 
 
@@ -46,44 +45,12 @@ def scale_zero_base_values(values):
     return where(isfinite(values), 0.0, values).astype(float64, copy=False)
 
 
-def convert_result(native_global, local_nats, base):
-    """Scale a native natural-log result into the Python estimator's base."""
-    scale = entropy_scale(base)
-    if scale == 0.0:
-        # Base 0 maps defined finite values to 0, while non-finite native
-        # results (e.g. undefined estimators) must be preserved.
-        local_values = (
-            None if local_nats is None else scale_zero_base_values(local_nats)
-        )
-        return BackendResult(
-            scale_zero_base_scalar(native_global), local_values, "rust"
-        )
-
-    local_values = None if local_nats is None else local_nats * scale
-    return BackendResult(float(native_global) * scale, local_values, "rust")
-
-
 def native_unavailable_error() -> BackendUnavailableError:
     """Return the standard missing-native-extension error."""
     return BackendUnavailableError(
         "The Rust backend is not installed. Install a native infomeasure "
         "wheel for this platform or select the Python backend."
     )
-
-
-def native_for(selected_backend: str, capability: str):
-    """Return the native extension if available and capable, else fall back or raise."""
-    native = load_native()
-    if native is None:
-        if selected_backend == "rust":
-            raise native_unavailable_error()
-        return None
-    if capability not in native_capabilities(native):
-        return unsupported(
-            selected_backend,
-            f"The installed native backend does not provide {capability}.",
-        )
-    return native
 
 
 def raw_discrete_inputs(estimator):
@@ -142,24 +109,3 @@ def warn_cwj_stats(stats) -> None:
 def warn_no_common_support() -> None:
     """Emit the cross-entropy warning for disjoint supports."""
     logger.warning("No common support between the two distributions.")
-
-
-def factorize_discrete(values, selected_backend: str):
-    """Return contiguous int32 observation codes, or ``None`` for fallback."""
-    if values is None:
-        return unsupported(
-            selected_backend,
-            "Native discrete estimator requires observations, not counts or probabilities.",
-        )
-    if values.ndim != 1 or len(values) == 0:
-        return unsupported(
-            selected_backend,
-            "Native discrete estimators require a non-empty one-dimensional array.",
-        )
-    _, inverse = unique(values, return_inverse=True)
-    if len(inverse) and int(inverse.max()) >= 2**31 - 1:
-        return unsupported(
-            selected_backend,
-            "Native discrete estimators require codes fitting in int32.",
-        )
-    return ascontiguousarray(inverse, dtype=int32)

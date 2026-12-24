@@ -182,7 +182,7 @@ def _capacity_approach(approach):
     return CAPABILITY_APPROACH.get(approach, approach)
 
 
-def test_capabilities_registered_and_old_abi_removed(require_native):
+def test_capabilities_registered(require_native):
     capabilities = set(require_native.CAPABILITIES)
     for public, _ in MI_APPROACHES:
         approach = _capacity_approach(public)
@@ -193,8 +193,6 @@ def test_capabilities_registered_and_old_abi_removed(require_native):
                 assert f"{family}.discrete.{approach}.local" in capabilities
             else:
                 assert f"{family}.discrete.{approach}.local" not in capabilities
-            assert f"{family}.discrete.{approach}" not in capabilities
-            assert not hasattr(require_native, f"{family}_discrete_{approach}")
             assert callable(
                 getattr(require_native, f"{family}_discrete_{approach}_global")
             )

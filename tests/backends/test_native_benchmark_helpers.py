@@ -762,10 +762,8 @@ def test_case_matrix_includes_required_scenarios_and_aliases(benchmark):
             "mutual_information",
             "conditional_mutual_information",
             *benchmark.TRANSFER_MEASURES,
-            *benchmark.PLANNED_MEASURES,
         )
     )
-    assert not any(case.to_meta()["planned"] for case in full)
     assert {case.measure for case in smoke} == set(benchmark.MEASURES)
     assert {
         case.approach for case in smoke if case.measure == "transfer_entropy"

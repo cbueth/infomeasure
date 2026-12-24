@@ -1,11 +1,11 @@
-"""Registry of native estimator adapters."""
+"""Registry of request-aware native estimator adapters."""
 
 _ADAPTERS = []
 _LOADED = False
 
 
 def register_adapter(estimator_type, adapter, predicate=None):
-    """Register an adapter for an estimator class and optional request predicate."""
+    """Register a request-aware adapter for an estimator class and predicate."""
     _ADAPTERS.append((estimator_type, predicate, adapter))
 
 
@@ -31,28 +31,9 @@ def load_adapters():
 
 
 def adapters_for(estimator):
-    """Yield all registered adapters matching this estimator in priority order.
-
-    Request-aware protocol adapters are always yielded before legacy adapters
-    for the same estimator.  This prevents a legacy adapter returning ``None``
-    (Python fallback) from silently shadowing a protocol adapter that may
-    either handle the request or explicitly defer to legacy via
-    ``NOT_APPLICABLE``.  Ordering within each group remains registration order.
-    """
-    protocol_adapters = []
-    legacy_adapters = []
+    """Yield registered adapters matching this estimator in registration order."""
     for estimator_type, predicate, adapter in _ADAPTERS:
         if type(estimator) is estimator_type and (
             predicate is None or predicate(estimator)
         ):
-            if getattr(adapter, "accepts_request", False):
-                protocol_adapters.append(adapter)
-            else:
-                legacy_adapters.append(adapter)
-    yield from protocol_adapters
-    yield from legacy_adapters
-
-
-def adapter_for(estimator):
-    """Return the first registered adapter matching this estimator request."""
-    return next(adapters_for(estimator), None)
+            yield adapter

@@ -108,7 +108,7 @@ class _PreparedAnsbEntropy(_PreparedEntropy):
 
 
 def _prepare_entropy_buffer(estimator):
-    """O(1) descriptor preparation; ``NOT_APPLICABLE`` defers to Python."""
+    """O(1) descriptor preparation; ``NOT_APPLICABLE`` means Python handles it."""
     raw = raw_discrete_inputs(estimator)
     if raw is None or len(raw) != 1:
         return NOT_APPLICABLE
