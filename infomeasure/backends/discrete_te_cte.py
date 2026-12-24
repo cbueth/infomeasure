@@ -465,7 +465,6 @@ def _register_transfer_operation(approach: str, estimator_type, kind: str):
             global_capability=names.global_capability,
             local_capability=names.local_capability if with_local else None,
             validate=validate,
-            scaled_locals=with_local,
         )
     )
 

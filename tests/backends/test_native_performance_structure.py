@@ -21,7 +21,6 @@ from infomeasure.backends import common
 from infomeasure.backends import discrete_entropy as entropy_adapter
 from infomeasure.backends import discrete_mi_cmi as mi_cmi_adapter
 from infomeasure.backends import discrete_te_cte as te_cte_adapter
-from infomeasure.backends import protocol as protocol_module
 from infomeasure.backends.descriptors import (
     DescriptorRejection,
     NativeArray,
@@ -392,17 +391,6 @@ def forbid_local_allocation(monkeypatch):
     monkeypatch.setattr(te_cte_adapter, "empty", fail)
 
 
-@pytest.fixture
-def forbid_python_local_scaling(monkeypatch):
-    def fail(*args, **kwargs):
-        raise AssertionError(
-            "unexpected Python mean/local scaling on native scaled locals"
-        )
-
-    monkeypatch.setattr(protocol_module, "_scale_local", fail)
-    monkeypatch.setattr(protocol_module, "mean", fail)
-
-
 @pytest.mark.parametrize("approach,kwargs", ENTROPY_CASES)
 def test_native_entropy_global_paths_avoid_prep_and_locals(
     require_native,
@@ -440,7 +428,6 @@ def test_native_local_entropy_intents_are_lazy_and_cached(
     require_native,
     native_spy,
     strict_prep_guard,
-    forbid_python_local_scaling,
     approach,
     kwargs,
     intent,
@@ -479,7 +466,6 @@ def test_native_local_first_derives_global_without_second_native_call(
     require_native,
     native_spy,
     strict_prep_guard,
-    forbid_python_local_scaling,
     approach,
     kwargs,
     base,
@@ -679,7 +665,6 @@ def test_native_strided_and_joint_descriptor_paths_avoid_prep(
     require_native,
     native_spy,
     strict_prep_guard,
-    forbid_python_local_scaling,
     data,
 ):
     expected_global = _python_entropy(data, "discrete")
@@ -785,7 +770,6 @@ def test_native_mi_cmi_local_intents_are_lazy_and_cached(
     require_native,
     native_spy,
     strict_prep_guard,
-    forbid_python_local_scaling,
     measure,
     approach,
     kwargs,
@@ -825,7 +809,6 @@ def test_native_mi_cmi_local_first_derives_global_without_second_native_call(
     require_native,
     native_spy,
     strict_prep_guard,
-    forbid_python_local_scaling,
     measure,
     approach,
     kwargs,
@@ -873,7 +856,6 @@ def test_native_mi_cmi_strided_mixed_and_wide_descriptor_paths_avoid_prep(
     require_native,
     native_spy,
     strict_prep_guard,
-    forbid_python_local_scaling,
     measure,
 ):
     arrays = (
@@ -1136,7 +1118,6 @@ def test_native_te_cte_local_intents_are_lazy_and_cached(
     require_native,
     native_spy,
     strict_prep_guard,
-    forbid_python_local_scaling,
     measure,
     approach,
     kwargs,
@@ -1183,7 +1164,6 @@ def test_native_te_cte_local_first_derives_global_without_second_native_call(
     require_native,
     native_spy,
     strict_prep_guard,
-    forbid_python_local_scaling,
     measure,
     approach,
     kwargs,
@@ -1334,7 +1314,6 @@ def test_native_te_cte_strided_mixed_and_wide_descriptor_paths_avoid_prep(
     require_native,
     native_spy,
     strict_prep_guard,
-    forbid_python_local_scaling,
     measure,
 ):
     arrays = (

@@ -325,6 +325,5 @@ def register():
                 predicate=_is_single_entropy,
                 validate=spec.validate,
                 local_unavailable_error=spec.local_unavailable_error,
-                scaled_locals=True,
             )
         )

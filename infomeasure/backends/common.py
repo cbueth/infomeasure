@@ -1,7 +1,6 @@
 """Shared helpers for native estimator adapters."""
 
-from numpy import log, zeros
-from numpy import float64, isfinite, where
+from numpy import isfinite, log
 
 from ..utils.config import logger
 from ..utils.exceptions import BackendUnavailableError
@@ -36,13 +35,6 @@ def scale_zero_base_scalar(value) -> float:
     """Map finite values to 0 for base 0 while preserving NaN/infinity."""
     value = float(value)
     return 0.0 if isfinite(value) else value
-
-
-def scale_zero_base_values(values):
-    """Map finite local values to 0 for base 0 while preserving NaN/infinity."""
-    if isfinite(values).all():
-        return zeros(len(values), dtype=float64)
-    return where(isfinite(values), 0.0, values).astype(float64, copy=False)
 
 
 def native_unavailable_error() -> BackendUnavailableError:
