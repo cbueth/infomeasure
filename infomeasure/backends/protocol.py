@@ -14,7 +14,7 @@ An adapter declares an operation with:
 * an optional local invocation callback receiving the Python-decided scale.
 
 ``prepare`` returns ``NOT_APPLICABLE`` when the request is not applicable to
-this adapter (so another adapter / Python fallback may handle it) or a
+this operation (so another operation or Python may handle it) or a
 ``DescriptorRejection`` for an unsupported descriptor input. Descriptor
 rejections are handled pre-call: explicit ``rust`` raises the clear unsupported
 reason and ``auto`` emits any Python-owned fallback warning before using
@@ -47,7 +47,6 @@ from .common import (
 )
 from .descriptors import DescriptorRejection
 from .models import (
-    NATIVE_UNAVAILABLE,
     NOT_APPLICABLE,
     BackendResult,
     LocalResult,
@@ -123,13 +122,11 @@ class NativeOperation:
 
 
 def register_operation(operation: NativeOperation):
-    """Register a protocol-v2 operation; returns the request-aware adapter."""
+    """Register a request-aware operation; returns the adapter."""
 
     def adapter(estimator, selected_backend, request):
         return _run_operation(operation, estimator, selected_backend, request)
 
-    adapter.accepts_request = True
-    adapter.operation = operation
     register_adapter(operation.estimator_type, adapter, operation.predicate)
     return adapter
 
@@ -254,16 +251,18 @@ def _run_operation(
 
     native = common.load_native()
     if native is None:
-        # Do not prepare here: let registered adapters preserve their exact
-        # missing-extension / unsupported-input ordering.
-        return NATIVE_UNAVAILABLE
+        # Do not prepare here: validation above owns unsupported-input errors,
+        # and the extension check happens before any descriptor preparation.
+        if selected_backend == "rust":
+            raise common.native_unavailable_error()
+        return None
     capabilities = common.native_capabilities(native)
 
     has_local_entry = operation.required_local_capability is not None
     if request is ResultRequest.LOCAL:
         if has_local_entry:
             if operation.required_local_capability not in capabilities:
-                # Missing local entry: defer before any native call starts.
+                # Missing local entry: not applicable before any native call starts.
                 return NOT_APPLICABLE
             mode = "local"
         else:
@@ -282,7 +281,7 @@ def _run_operation(
     if isinstance(prepared, DescriptorRejection):
         return _descriptor_rejection(selected_backend, prepared)
     if prepared is None or prepared is NOT_APPLICABLE:
-        # Unsupported descriptor inputs defer to remaining registered adapters.
+        # Unsupported descriptor inputs are not applicable to this operation.
         return NOT_APPLICABLE
 
     # Python owns log-base validation and conversion; validate before the
@@ -294,7 +293,12 @@ def _run_operation(
         global_value, local_values = _finish_local_result(
             operation, local_result, scale, derive_global=True
         )
-        return BackendResult(global_value, local_values, "rust")
+        return BackendResult(
+            global_value,
+            local_values,
+            "rust",
+            local_state="lazy",
+        )
 
     if operation.invoke_global is None:
         return unsupported(

@@ -39,12 +39,12 @@ class _LocalHandle:
     """Protocol-owned lazy-local transition state on an estimator instance."""
 
     loader: Callable[[], LocalResult] | None = None
-    state: LocalState = "legacy"
+    state: LocalState = "lazy"
     unavailable_error: Callable[[], BaseException] | None = None
 
     def reset(self) -> None:
         self.loader = None
-        self.state = "legacy"
+        self.state = "lazy"
         self.unavailable_error = None
 
     def install(self, result: BackendResult) -> None:
@@ -101,8 +101,7 @@ class Estimator(Generic[EstimatorType], ABC):
         self.res_local = None
         self.base = base
         self.backend_used = None
-        # Protocol-v2 handle state.  Legacy results use ``local_state`` "legacy"
-        # and keep the historical Python extraction behavior.
+        # Handle state for lazy/unavailable local-value results.
         self._local = _LocalHandle()
 
     def _native_raw_inputs(self):
@@ -158,26 +157,20 @@ class Estimator(Generic[EstimatorType], ABC):
         return float(np_mean(local_values))
 
     def _install_backend_result(self, backend_result: BackendResult) -> None:
-        """Store a backend result, preserving legacy result semantics exactly."""
+        """Store a protocol backend result and update lazy-local state."""
         self.backend_used = backend_result.backend
         self._local.install(backend_result)
 
-        if backend_result.local_state == "legacy":
-            # Historical behavior: adapters own both fields, including resetting
-            # local values to ``None`` on recalculation.
+        self.res_local = backend_result.local_values
+        if backend_result.global_value is not None:
             self.res_global = backend_result.global_value
-            self.res_local = backend_result.local_values
+        elif self.res_local is not None:
+            # Local-first result without an explicit global value.
+            self.res_global = self._derive_global(
+                self.res_local, backend_result.global_value
+            )
         else:
-            self.res_local = backend_result.local_values
-            if backend_result.global_value is not None:
-                self.res_global = backend_result.global_value
-            elif self.res_local is not None:
-                # Local-first result without an explicit native global value.
-                self.res_global = self._derive_global(
-                    self.res_local, backend_result.global_value
-                )
-            else:
-                self.res_global = None
+            self.res_global = None
 
         if self.res_local is not None:
             logger.debug(
@@ -261,7 +254,7 @@ class Estimator(Generic[EstimatorType], ABC):
         self._local.complete()
 
     def _extract_local_values_fallback(self) -> None:
-        """Preserve Python/legacy local extraction and unavailable errors."""
+        """Preserve Python fallback local extraction and unavailable errors."""
         if self._local.state == "unavailable_estimator":
             # A protocol-native result declared that this estimator has no
             # local values.  Raise the exact estimator-specific error without
@@ -282,8 +275,9 @@ class Estimator(Generic[EstimatorType], ABC):
                 self._load_local_values()
                 return
         if self.res_global is not None and self.res_local is None:
-            # Legitimate legacy behavior: legacy adapters without protocol
-            # local metadata still use the estimator's Python extraction path.
+            # Genuine Python fallback: estimators that only calculate the global
+            # value use their Python local-extraction path when locals are
+            # requested.
             try:
                 values = self._extract_local_values()
             except NotImplementedError:

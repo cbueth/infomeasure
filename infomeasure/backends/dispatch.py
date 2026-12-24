@@ -5,8 +5,7 @@ from contextvars import ContextVar
 
 from ..utils.config import Config
 from ..utils.exceptions import UnsupportedBackendOperationError
-from .common import native_unavailable_error
-from .models import NATIVE_UNAVAILABLE, NOT_APPLICABLE, ResultRequest
+from .models import NOT_APPLICABLE, ResultRequest
 from .registry import adapters_for, load_adapters
 
 _VALID_BACKENDS = ("python", "rust", "auto")
@@ -41,33 +40,23 @@ def backend(backend: str):
 def calculate_with_backend(estimator, request: ResultRequest = ResultRequest.GLOBAL):
     """Return a native result, or ``None`` when Python should calculate.
 
-    ``request`` is the internal caller intent.  Legacy adapters accept only
-    ``(estimator, selected_backend)`` and are called exactly as before; adapters
-    created through the lazy-result protocol accept the extra intent argument.
+    ``request`` is the internal caller intent (global or local values).
+    Registered request-aware operations are tried in priority order; an
+    operation may return ``NOT_APPLICABLE`` to let the next operation or Python
+    handle the request.
     """
     selected_backend = resolve_backend()
     if selected_backend == "python":
         return None
 
     load_adapters()
-    native_unavailable = False
     for adapter in adapters_for(estimator):
-        if getattr(adapter, "accepts_request", False):
-            result = adapter(estimator, selected_backend, request)
-        else:
-            result = adapter(estimator, selected_backend)
-        if result is NATIVE_UNAVAILABLE:
-            native_unavailable = True
-            continue
+        result = adapter(estimator, selected_backend, request)
         if result is NOT_APPLICABLE:
-            # The operation lacks the requested capability or cannot represent
-            # this input, so try the next adapter registered for the estimator.
             continue
         return result
 
     if selected_backend == "rust":
-        if native_unavailable:
-            raise native_unavailable_error()
         raise UnsupportedBackendOperationError(
             f"The Rust backend does not support {type(estimator).__name__}."
         )
