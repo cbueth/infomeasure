@@ -4,6 +4,7 @@
 __version__ = "0.6.4"
 
 from .utils import Config
+from .backends import backend
 from .estimators.functional import (
     entropy,
     cross_entropy,
@@ -28,6 +29,7 @@ __all__ = [
     "__version__",
     "__author__",
     "Config",
+    "backend",
     "entropy",
     "cross_entropy",
     "mutual_information",

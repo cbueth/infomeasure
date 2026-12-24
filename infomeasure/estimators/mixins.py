@@ -16,12 +16,13 @@ from numpy import (
 from numpy.random import default_rng
 
 from infomeasure import Config
-from infomeasure.utils.config import logger
-from infomeasure.utils.data import StatisticalTestResult
+from infomeasure.backends import backend
 from infomeasure.estimators.utils.surrogates import (
     block_bootstrap_indices,
     validate_block_len,
 )
+from infomeasure.utils.config import logger
+from infomeasure.utils.data import StatisticalTestResult
 
 
 class RandomGeneratorMixin:
@@ -123,7 +124,7 @@ class StatisticalTestingMixin(RandomGeneratorMixin):
             Default is the value set in the configuration.
         block_len : int, optional
             Block length for ``method="block_bootstrap"``. Required for that
-            method and ignored otherwise; it is a per-call argument and is not
+            method and ignored otherwise. It is a per-call argument and is not
             stored in :class:`~infomeasure.utils.config.Config`. Must be a
             positive integer. For transfer and conditional transfer entropy,
             blocks are counted in rows of the embedded source history (not raw
@@ -146,71 +147,101 @@ class StatisticalTestingMixin(RandomGeneratorMixin):
             If the chosen method is unknown.
         io.UnsupportedOperation
             If the statistical test is not supported for the estimator type.
-        """
-        method, n_tests, test_values = self._statistical_test(
-            method, n_tests, block_len
-        )
-        # Make a test result
-        return self._statistical_test_result(
-            observed_value=self.global_val(),
-            test_values=test_values,
-            n_tests=n_tests,
-            method=method,
-        )
 
-    def _statistical_test(self, method, n_tests, block_len=None):
-        # Set defaults
-        if n_tests is None:
-            n_tests = Config.get("statistical_test_n_tests")
-        if method is None:
-            method = Config.get("statistical_test_method")
-        logger.debug(
-            "Calculating statistical test "
-            f"of the measure {self.__class__.__name__} "
-            f"using the {method} method with {n_tests} tests."
-        )
-        # Validate inputs
-        if not issubdtype(type(n_tests), integer) or n_tests < 1:
-            raise ValueError(
-                "Number of tests must be a positive integer, "
-                f"not {n_tests} ({type(n_tests)})."
+        Notes
+        -----
+        Statistical tests always run on the Python backend. Cached Python
+        observed values are reused without consuming additional RNG. A fresh or
+        Rust-cached estimator is evaluated on the Python path without changing
+        its cache; for fresh stochastic estimators, repeated calls therefore
+        recompute the noisy observed value from the advancing RNG stream.
+        """
+        with backend("python"):
+            method, n_tests, test_values = self._statistical_test(
+                method, n_tests, block_len=block_len, min_tests=2
             )
-        if method == "block_bootstrap":
-            if block_len is None:
+            observed_value = self._python_observed_value()
+            # Make a test result
+            return self._statistical_test_result(
+                observed_value=observed_value,
+                test_values=test_values,
+                n_tests=n_tests,
+                method=method,
+            )
+
+    def _python_observed_value(self):
+        """Return the observed value on Python without mutating caches.
+
+        A cached Python result is reused so stochastic estimators do not consume
+        extra noise RNG or change their cached global/local values. Cached native
+        (Rust) results and uncached estimators are recomputed through the Python
+        calculation path, with the original cache restored afterwards.
+        """
+        if self.backend_used == "python" and self.res_global is not None:
+            return self.res_global
+        cached = (self.res_global, self.res_local, self.backend_used)
+        try:
+            self.calculate()
+            return self.res_global
+        finally:
+            self.res_global, self.res_local, self.backend_used = cached
+
+    def _statistical_test(self, method, n_tests, block_len=None, min_tests=1):
+        with backend("python"):
+            # Set defaults
+            if n_tests is None:
+                n_tests = Config.get("statistical_test_n_tests")
+            if method is None:
+                method = Config.get("statistical_test_method")
+            logger.debug(
+                "Calculating statistical test "
+                f"of the measure {self.__class__.__name__} "
+                f"using the {method} method with {n_tests} tests."
+            )
+            # Validate inputs
+            if not issubdtype(type(n_tests), integer) or n_tests < 1:
                 raise ValueError(
-                    "block_len is required for the block_bootstrap method; "
-                    "pass it per call (Config only stores the default method)."
+                    "Number of tests must be a positive integer, "
+                    f"not {n_tests} ({type(n_tests)})."
                 )
-            block_len = validate_block_len(block_len)
-        class_names = [cls.__name__ for cls in self.__class__.__mro__]
-        if any(
-            name in class_names
-            for name in [
-                "MutualInformationEstimator",
-                "ConditionalMutualInformationEstimator",
-            ]
-        ):
-            if len(self.data) != 2:
-                raise UnsupportedOperation(
-                    "Statistical test on mutual information is only supported "
-                    "for two variables."
+            if method == "block_bootstrap":
+                if block_len is None:
+                    raise ValueError(
+                        "block_len is required for the block_bootstrap method. "
+                        "Pass it per call (Config only stores the default method)."
+                    )
+                block_len = validate_block_len(block_len)
+            class_names = [cls.__name__ for cls in self.__class__.__mro__]
+            if any(
+                name in class_names
+                for name in [
+                    "MutualInformationEstimator",
+                    "ConditionalMutualInformationEstimator",
+                ]
+            ):
+                if len(self.data) != 2:
+                    raise UnsupportedOperation(
+                        "Statistical test on mutual information is only supported "
+                        "for two variables."
+                    )
+                test_method = self._test_mi
+            elif any(
+                name in class_names
+                for name in [
+                    "TransferEntropyEstimator",
+                    "ConditionalTransferEntropyEstimator",
+                ]
+            ):
+                test_method = self._test_te
+            else:
+                raise NotImplementedError(
+                    "Statistical test is not implemented for this estimator."
                 )
-            test_method = self._test_mi
-        elif any(
-            name in class_names
-            for name in [
-                "TransferEntropyEstimator",
-                "ConditionalTransferEntropyEstimator",
-            ]
-        ):
-            test_method = self._test_te
-        else:
-            raise NotImplementedError(
-                "Statistical test is not implemented for this estimator."
-            )
-        # Generate test values and calculate comprehensive result
-        test_values = test_method(n_tests, method, block_len)
-        return method, n_tests, test_values
+            if n_tests < min_tests:
+                raise ValueError("Not enough test values for statistical test.")
+            # Generate test values and calculate comprehensive result
+            test_values = test_method(n_tests, method, block_len)
+            return method, n_tests, test_values
 
     @staticmethod
     def _statistical_test_result(
@@ -228,7 +259,7 @@ class StatisticalTestingMixin(RandomGeneratorMixin):
         observed_value : float
             The observed value.
         test_values : array-like
-            The test values from permutation/bootstrap/block-bootstrap resampling.
+            The test values from permutation/bootstrap/block-bootstrap sampling.
         n_tests : int
             Number of resampling draws performed.
         method : str
@@ -492,10 +523,12 @@ class DiscreteMIMixin:
                 "Make sure it is properly symbolized or discretized "
                 "for the mutual information estimation."
             )
-        if hasattr(self, "cond") and self.cond.dtype.kind == "f":
+        getter = getattr(self, "_conditional_float_dtype", None)
+        float_dtype = getter() if getter is not None else None
+        if float_dtype is not None:
             logger.warning(
                 "The conditional data looks like a float array ("
-                f"{self.cond.dtype}). "
+                f"{float_dtype}). "
                 "Make sure it is properly symbolized or discretized "
                 "for the conditional mutual information estimation."
             )
@@ -561,10 +594,12 @@ class DiscreteTEMixin:
                 "for the transfer entropy estimation."
             )
 
-        if hasattr(self, "cond") and self.cond.dtype.kind == "f":
+        getter = getattr(self, "_conditional_float_dtype", None)
+        float_dtype = getter() if getter is not None else None
+        if float_dtype is not None:
             logger.warning(
                 "The conditional data looks like a float array ("
-                f"{self.cond.dtype}). "
+                f"{float_dtype}). "
                 "Make sure the data is properly symbolized or discretized "
                 "for the conditional transfer entropy estimation."
             )
@@ -604,9 +639,9 @@ class EffectiveValueMixin(StatisticalTestingMixin):
             Resampling method, see :meth:`statistical_test`.
         block_len : int, optional
             Block length, required for ``method="block_bootstrap"``. Passed per
-            call; it is not stored in :class:`~infomeasure.utils.config.Config`.
+            call. It is not stored in :class:`~infomeasure.utils.config.Config`.
             For transfer and conditional transfer entropy, blocks are counted in
-            rows of the embedded source history; values greater than or equal to
+            rows of the embedded source history. Values greater than or equal to
             the number of rows yield the identity (a degenerate null with
             ``p_value=0.0`` and ``t_score=nan`` in ``statistical_test``).
 
@@ -615,10 +650,11 @@ class EffectiveValueMixin(StatisticalTestingMixin):
         effective : float
             The effective value.
         """
-        _, _, test_values = self._statistical_test(
-            n_tests=1, method=method, block_len=block_len
-        )
-        return self.global_val() - test_values[0]
+        with backend("python"):
+            _, _, test_values = self._statistical_test(
+                n_tests=1, method=method, block_len=block_len
+            )
+            return self._python_observed_value() - test_values[0]
 
 
 class WorkersMixin:
@@ -626,12 +662,17 @@ class WorkersMixin:
 
     Attributes
     ----------
-        n_workers : int, optional
-            The number of workers to use. Default is 1.
+        n_workers : int
+            Resolved number of workers to use. Default is 1.
             -1: Use as many workers as CPU cores available.
+        _requested_workers : int
+            Original ``workers`` value as requested by the caller before
+            resolving ``-1`` to the CPU count. Used by binding adapters to
+            distinguish omitted/default, explicit counts, and all-CPU requests.
     """
 
     def __init__(self, *args, workers=1, **kwargs):
+        self._requested_workers = workers
         if workers == -1:
             from multiprocessing import cpu_count
 

@@ -2,6 +2,9 @@
 .idea/*
 .vscode/*
 
+# Rust build output for native backend
+rust/target/
+
 ### macOS ###
 # General
 .DS_Store
