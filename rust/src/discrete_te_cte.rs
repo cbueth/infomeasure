@@ -92,9 +92,6 @@ fn validate_te_window(
     dest_hist_len: i64,
     step_size: i64,
 ) -> PyResult<(usize, usize, usize)> {
-    if src_hist_len <= 0 || dest_hist_len <= 0 || step_size <= 0 {
-        return Err(PyValueError::new_err(TE_POSITIVE_MESSAGE));
-    }
     let src_hist = positive(src_hist_len, TE_POSITIVE_MESSAGE)?;
     let dest_hist = positive(dest_hist_len, TE_POSITIVE_MESSAGE)?;
     let step = positive(step_size, TE_POSITIVE_MESSAGE)?;
@@ -112,9 +109,6 @@ fn validate_cte_window(
     cond_hist_len: i64,
     step_size: i64,
 ) -> PyResult<(usize, usize, usize, usize)> {
-    if src_hist_len <= 0 || dest_hist_len <= 0 || cond_hist_len <= 0 || step_size <= 0 {
-        return Err(PyValueError::new_err(CTE_POSITIVE_MESSAGE));
-    }
     let src_hist = positive(src_hist_len, CTE_POSITIVE_MESSAGE)?;
     let dest_hist = positive(dest_hist_len, CTE_POSITIVE_MESSAGE)?;
     let cond_hist = positive(cond_hist_len, CTE_POSITIVE_MESSAGE)?;
