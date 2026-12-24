@@ -124,7 +124,7 @@ class StatisticalTestingMixin(RandomGeneratorMixin):
             Default is the value set in the configuration.
         block_len : int, optional
             Block length for ``method="block_bootstrap"``. Required for that
-            method and ignored otherwise; it is a per-call argument and is not
+            method and ignored otherwise. It is a per-call argument and is not
             stored in :class:`~infomeasure.utils.config.Config`. Must be a
             positive integer. For transfer and conditional transfer entropy,
             blocks are counted in rows of the embedded source history (not raw
@@ -207,8 +207,8 @@ class StatisticalTestingMixin(RandomGeneratorMixin):
             if method == "block_bootstrap":
                 if block_len is None:
                     raise ValueError(
-                        "block_len is required for the block_bootstrap method; "
-                        "pass it per call (Config only stores the default method)."
+                        "block_len is required for the block_bootstrap method. "
+                        "Pass it per call (Config only stores the default method)."
                     )
                 block_len = validate_block_len(block_len)
             class_names = [cls.__name__ for cls in self.__class__.__mro__]
@@ -639,9 +639,9 @@ class EffectiveValueMixin(StatisticalTestingMixin):
             Resampling method, see :meth:`statistical_test`.
         block_len : int, optional
             Block length, required for ``method="block_bootstrap"``. Passed per
-            call; it is not stored in :class:`~infomeasure.utils.config.Config`.
+            call. It is not stored in :class:`~infomeasure.utils.config.Config`.
             For transfer and conditional transfer entropy, blocks are counted in
-            rows of the embedded source history; values greater than or equal to
+            rows of the embedded source history. Values greater than or equal to
             the number of rows yield the identity (a degenerate null with
             ``p_value=0.0`` and ``t_score=nan`` in ``statistical_test``).
 

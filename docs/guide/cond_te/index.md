@@ -40,7 +40,7 @@ $$
 
 This package also allows the user to calculate the {ref}`Local Values`.
 Conditional transfer entropy also supports {ref}`hypothesis testing` and the
-{ref}`effective_te` (effective CTE) via `effective_val`; the source history is
+{ref}`effective_te` (effective CTE) via `effective_val`. The source history is
 resampled while the destination and condition remain fixed.
 
 ## Multidimensional Conditioning

@@ -193,7 +193,7 @@ class KernelCMIEstimator(BaseKernelMIEstimator, ConditionalMutualInformationEsti
 
     .. math::
 
-        I(X_1; \ldots; X_k | Z) = -\sum p(x_1, \ldots, x_k, z) \log
+        I(X_1, \ldots, X_k | Z) = -\sum p(x_1, \ldots, x_k, z) \log
             \left( \frac{p(x_1, \ldots, x_k, z) p(z)}
             {\prod_{i=1}^{k} p(x_i, z)} \right)
 
@@ -239,7 +239,7 @@ class KernelCMIEstimator(BaseKernelMIEstimator, ConditionalMutualInformationEsti
         # densities.shape=(n_points, len(data) + 2)
         # densities[i] = [p(x_1, ..., x_k, cond), p(x_1, cond), ..., p(x_k, cond),
         #                 p(cond)]
-        # Each variable and the condition may contain multiple columns; use whole
+        # Each variable and the condition may contain multiple columns. Use whole
         # column blocks instead of single-column indices.
         densities = column_stack(
             [

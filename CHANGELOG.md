@@ -1,15 +1,5 @@
 # Changelog
 
-## Unreleased
-
-### Bug Fixes
-
-* kernel estimators keep density results as 1D arrays (no `.squeeze()`) and raise clear `ValueError`s for empty data, empty query points, Gaussian data with fewer than two samples, and Gaussian covariance with effective rank zero (constant or below the `eigen_threshold`); the box kernel supports a single sample
-* kernel CMI supports arbitrary numbers of data variables (at least two), multivariate data variables, and multivariate conditions with per-variable column blocks and matching-row validation
-* CTE statistical tests and effective values now forward source-history resampling to the slicing code, support block bootstrap, and restore resampling state on errors
-* ordinal MI/CMI statistical tests re-symbolize the current (resampled) data and condition so surrogate test values are not degenerate
-* `WorkersMixin` preserves the caller's requested worker count in `_requested_workers` before resolving `-1` to the CPU count
-
 ## [0.6.4](https://github.com/cbueth/infomeasure/compare/v0.6.3...v0.6.4) (2026-12-18)
 
 

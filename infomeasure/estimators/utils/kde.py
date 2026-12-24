@@ -28,7 +28,7 @@ _EMPTY_QUERY_ERROR = "query points must not be empty"
 def _gaussian_rank_zero_error(eigen_threshold: float) -> ValueError:
     return ValueError(
         "Gaussian covariance has effective rank zero "
-        f"(all eigenvalues <= {eigen_threshold:g}); "
+        f"(all eigenvalues <= {eigen_threshold:g}), "
         "data are constant or degenerate"
     )
 
