@@ -970,3 +970,73 @@ def test_class_addressing_no_measure():
     """Test addressing the estimator wrapper without a measure."""
     with pytest.raises(ValueError, match="``measure`` is required."):
         im.estimator(approach="test")
+
+
+def test_estimator_step_size_only_forwarded_to_ordinal_estimators():
+    data = np.array([1, 2, 1, 3, 1, 2, 2, 3], dtype=np.int64)
+    other = np.array([2, 1, 3, 1, 2, 2, 3, 1], dtype=np.int64)
+    discrete = im.estimator(data, measure="h", approach="discrete", step_size=2)
+    assert discrete.global_val() == pytest.approx(im.entropy(data, approach="discrete"))
+    discrete_mi = im.estimator(
+        data, other, measure="mi", approach="discrete", step_size=2
+    )
+    assert isinstance(discrete_mi.result(), float)
+    ordinal = im.estimator(
+        data,
+        measure="h",
+        approach="ordinal",
+        embedding_dim=2,
+        step_size=np.int64(2),
+    )
+    assert ordinal.step_size == 2
+    ordinal_default = im.estimator(
+        data,
+        measure="h",
+        approach="ordinal",
+        embedding_dim=2,
+        step_size=np.int64(1),
+    )
+    assert ordinal_default.step_size == 1
+    with pytest.raises(ValueError, match="step_size must be a positive integer"):
+        im.estimator(
+            data,
+            measure="h",
+            approach="ordinal",
+            embedding_dim=2,
+            step_size=1.0,
+        )
+    with pytest.raises(ValueError, match="step_size must be a positive integer"):
+        im.estimator(
+            data,
+            measure="h",
+            approach="ordinal",
+            embedding_dim=2,
+            step_size=True,
+        )
+
+
+def test_estimator_step_size_forwarded_to_ordinal_mi_and_cmi():
+    data = np.array([1.0, 2.0, 1.0, 3.0, 2.0, 1.0, 3.0, 2.0])
+    other = np.array([2.0, 1.0, 3.0, 1.0, 2.0, 3.0, 1.0, 2.0])
+    condition = np.array([1.0, 1.0, 2.0, 2.0, 1.0, 1.0, 2.0, 2.0])
+    mi = im.estimator(
+        data,
+        other,
+        measure="mi",
+        approach="ordinal",
+        embedding_dim=2,
+        step_size=2,
+    )
+    assert mi.step_size == 2
+    assert isinstance(mi.global_val(), float)
+    cmi = im.estimator(
+        data,
+        other,
+        cond=condition,
+        measure="cmi",
+        approach="ordinal",
+        embedding_dim=2,
+        step_size=2,
+    )
+    assert cmi.step_size == 2
+    assert isinstance(cmi.global_val(), float)

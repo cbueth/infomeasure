@@ -35,6 +35,7 @@ class PrepGuard:
             return wrapped
 
         from infomeasure.estimators.entropy import discrete as entropy_discrete
+        from infomeasure.estimators.entropy import ordinal as ordinal_estimator_module
         from infomeasure.estimators.utils import ordinal as ordinal_module
         from infomeasure.utils.data import DiscreteData, LazyDiscreteData
         import infomeasure.utils.data as data_module
@@ -50,8 +51,29 @@ class PrepGuard:
         )
         monkeypatch.setattr(np, "ascontiguousarray", fail("numpy.ascontiguousarray"))
         monkeypatch.setattr(
+            ordinal_estimator_module,
+            "symbolize_series",
+            fail("symbolize_series"),
+        )
+        monkeypatch.setattr(
+            ordinal_estimator_module,
+            "reduce_joint_space",
+            fail("reduce_joint_space"),
+        )
+        monkeypatch.setattr(
+            ordinal_module, "symbolize_series", fail("symbolize_series")
+        )
+        monkeypatch.setattr(
             ordinal_module, "reduce_joint_space", fail("reduce_joint_space")
         )
+        for bound_name in (
+            "apply_along_axis",
+            "argsort",
+            "as_strided",
+            "unique",
+            "column_stack",
+        ):
+            monkeypatch.setattr(ordinal_module, bound_name, fail(bound_name))
         monkeypatch.setattr(data_module, "unique", fail("numpy.unique"))
         monkeypatch.setattr(entropy_discrete, "unique", fail("numpy.unique"))
         monkeypatch.setattr(np, "unique", fail("numpy.unique"))

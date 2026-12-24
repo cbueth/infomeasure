@@ -371,6 +371,97 @@ def _space_singleton_stats(series, cond=None):
     )
 
 
+def _ordinal_permutation(values, order, step_size, start):
+    window = [values[start + index * step_size] for index in range(order)]
+    return tuple(sorted(range(order), key=lambda index: (window[index], index)))
+
+
+def _ordinal_lehmer(perm):
+    order = len(perm)
+    fact = [1]
+    for value in range(1, order):
+        fact.append(fact[-1] * value)
+    code = 0
+    for index in range(order):
+        greater = sum(
+            1 for other in range(index + 1, order) if perm[index] > perm[other]
+        )
+        code += greater * fact[order - 1 - index]
+    return code
+
+
+def _ordinal_codes(values, order, step_size, stable, *, simple):
+    n = len(values)
+    if order == 1:
+        return [0] * n
+    span = (order - 1) * step_size
+    windows = n - span
+    if simple and order == 2 and step_size == 1:
+        return [
+            0 if values[index] < values[index + 1] else 1 for index in range(windows)
+        ]
+    codes = []
+    for start in range(windows):
+        if simple and order == 3 and step_size == 1:
+            x0, x1, x2 = values[start], values[start + 1], values[start + 2]
+            gt1, gt2, gt3 = x0 < x1, x1 < x2, x0 < x2
+            mapping = {
+                (True, True, True): (0, 1, 2),
+                (True, False, True): (0, 2, 1),
+                (False, True, True): (1, 0, 2),
+                (True, False, False): (1, 2, 0),
+                (False, True, False): (2, 0, 1),
+                (False, False, False): (2, 1, 0),
+            }
+            perm = mapping.get(
+                (gt1, gt2, gt3),
+                _ordinal_permutation(values, order, step_size, start),
+            )
+        else:
+            perm = _ordinal_permutation(values, order, step_size, start)
+        codes.append(_ordinal_lehmer(perm))
+    return codes
+
+
+def _ordinal_entropy_nats(codes):
+    n = len(codes)
+    counts = _counts(codes)
+    return -sum((count / n) * math.log(count / n) for count in counts.values())
+
+
+def _ordinal_local_nats(codes):
+    n = len(codes)
+    counts = _counts(codes)
+    return [-math.log(counts[code] / n) for code in codes]
+
+
+def _ordinal_joint_codes(series, order, step_size, stable):
+    code_arrays = [
+        _ordinal_codes(values, order, step_size, stable, simple=False)
+        for values in series
+    ]
+    joint = []
+    mapping = {}
+    for row in zip(*code_arrays):
+        if row not in mapping:
+            mapping[row] = len(mapping)
+        joint.append(mapping[row])
+    return joint
+
+
+def _ordinal_cross_nats(p_codes, q_codes):
+    p_counts = _counts(p_codes)
+    q_counts = _counts(q_codes)
+    common = set(p_counts).intersection(q_counts)
+    if not common:
+        return 0.0, False
+    value = -sum(
+        (p_counts[label] / len(p_codes)) * math.log(q_counts[label] / len(q_codes))
+        for label in common
+    )
+    return value, True
+
+
 def _scaled_values(values, scale):
     if scale == 1.0:
         return list(values)
@@ -493,6 +584,9 @@ class FakeLazyNative(_FakeNativeBase):
         "cmi.discrete.chao_shen.global",
         "cmi.discrete.chao_wang_jost.global",
         "cmi.discrete.bayes.global",
+        "entropy.ordinal.global",
+        "entropy.ordinal.local",
+        "cross_entropy.ordinal.global",
     )
 
     def __init__(self):
@@ -530,6 +624,10 @@ class FakeLazyNative(_FakeNativeBase):
         self.cmi_cwj_calls = 0
         self.cmi_bayes_calls = 0
         self.cmi_bayes_args = None
+        self.ordinal_global_calls = 0
+        self.ordinal_local_calls = 0
+        self.ordinal_cross_global_calls = 0
+        self.ordinal_args = None
         self.local_scales = []
 
     # --- Descriptor entropy API ---
@@ -812,3 +910,49 @@ class FakeLazyNative(_FakeNativeBase):
         self.cmi_bayes_calls += 1
         self.cmi_bayes_args = (alpha_kind, alpha_value, k_override)
         return 2.5
+
+    # --- Ordinal continuous descriptor API ---
+    def _ordinal_series(self, group):
+        descriptors = self._group_descriptors(group)
+        return [self._group_rows(descriptor) for descriptor in descriptors]
+
+    def ordinal_entropy_global(self, data, order, step_size, stable):
+        self.ordinal_global_calls += 1
+        self.ordinal_args = (order, step_size, stable)
+        descriptors = self._group_descriptors(data)
+        simple = len(descriptors) == 1 and descriptors[0][5] == 0
+        if simple:
+            values = self._group_rows(descriptors[0])
+            codes = _ordinal_codes(values, order, step_size, stable, simple=True)
+        else:
+            series = self._ordinal_series(data)
+            codes = _ordinal_joint_codes(series, order, step_size, stable)
+        return _ordinal_entropy_nats(codes)
+
+    def ordinal_entropy_local(
+        self, data, order, step_size, stable, local_address, scale
+    ):
+        self.ordinal_local_calls += 1
+        self.ordinal_args = (order, step_size, stable)
+        descriptors = self._group_descriptors(data)
+        simple = len(descriptors) == 1 and descriptors[0][5] == 0
+        if not simple:
+            # Python joint local extraction fails on integer joint codes for
+            # every order; mirror the real binding contract.
+            raise TypeError("'numpy.int64' object is not iterable")
+        if order == 1:
+            raise TypeError("'int' object is not iterable")
+        values = self._group_rows(descriptors[0])
+        codes = _ordinal_codes(values, order, step_size, stable, simple=True)
+        return self._write_scaled_local(
+            local_address, _ordinal_local_nats(codes), scale
+        )
+
+    def ordinal_cross_entropy_global(self, p_data, q_data, order, step_size, stable):
+        self.ordinal_cross_global_calls += 1
+        self.ordinal_args = (order, step_size, stable)
+        p_values = self._ordinal_series(p_data)[0]
+        q_values = self._ordinal_series(q_data)[0]
+        p_codes = _ordinal_codes(p_values, order, step_size, stable, simple=False)
+        q_codes = _ordinal_codes(q_values, order, step_size, stable, simple=False)
+        return _ordinal_cross_nats(p_codes, q_codes)
