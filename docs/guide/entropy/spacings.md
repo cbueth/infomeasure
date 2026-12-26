@@ -78,18 +78,10 @@ import numpy as np
 rng = np.random.default_rng(42)
 data = rng.normal(loc=0, scale=1, size=500)
 
-im.entropy(data, approach="spacings")  # default: m_spacing
-im.entropy(data, approach="spacings", method="ebrahimi", m=10)
+im.entropy(data, approach="spacings"), im.entropy(data, approach="spacings", method="ebrahimi", m=10)
 ```
 
-The calculation is done in nats internally and converted to the configured logarithm
-base, like the other entropy estimators. Therefore `base=2` reports bits.
-
-```{code-cell}
-im.entropy(data, approach="spacings", method="van_es", base=2)
-```
-
-All variants can be compared directly. For `spacing1`, `m` is fixed to 1 and should be
+The variants can be compared directly. For `spacing1`, `m` is fixed to 1 and should be
 omitted.
 
 ```{code-cell}
@@ -104,7 +96,7 @@ for method in ["spacing1", "m_spacing", "van_es", "ebrahimi"]:
 - Only one-dimensional continuous entropy is supported. Joint/multivariate entropy and
   cross-entropy are not defined for spacings estimators and raise a
   {py:exc}`~infomeasure.utils.exceptions.TheoreticalInconsistencyError`.
-- If two or more samples produce a zero spacing, the estimate is `-inf`.
+- If two or more samples produce a zero spacing, the estimate is `-inf` and a warning is logged.
 - Local values are not available for this estimator and raise `UnsupportedOperation`.
 - The data must contain only finite values.
 
