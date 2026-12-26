@@ -1,4 +1,8 @@
-"""Tests for the spacings-family entropy estimators."""
+"""Tests for the spacings-family entropy estimators.
+
+The test cases and reference values were adapted by Carlson Büth (2026)
+from the reference MATLAB implementations by Erik G. Learned-Miller.
+"""
 
 from io import UnsupportedOperation
 

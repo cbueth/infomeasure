@@ -1,4 +1,10 @@
-"""Module for the spacings-family entropy estimators."""
+"""Module for the spacings-family entropy estimators.
+
+The reference implementations and formulas are adapted by Carlson Büth (2026)
+from the MATLAB implementations by Erik G. Learned-Miller (2026). For the overlapping
+m-spacing/RADICAL estimator, see Learned-Miller & Fisher (2003), "ICA Using
+Spacings Estimates of Entropy".
+"""
 
 from math import floor, sqrt
 
@@ -40,7 +46,8 @@ class SpacingsEntropyEstimator(EntropyEstimator):
     The spacings estimators estimate differential entropy directly from the
     gaps between sorted samples, without estimating a density. They are only
     defined for one-dimensional continuous variables and run in :math:`O(N \log N)`
-    time due to the sorting step.
+    time due to the sorting step. The implementation was adapted by Carlson Büth (2026) from the
+    reference MATLAB implementations by Erik G. Learned-Miller.
 
     Four variants are available via ``method``:
 

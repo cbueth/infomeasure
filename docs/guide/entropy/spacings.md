@@ -20,6 +20,9 @@ The method is rooted in Vasicek's sample entropy estimator
 {cite:t}`vanEsEstimatingFunctionalsRelated1992`,
 {cite:t}`ebrahimiTwoMeasuresSample1994`, and
 {cite:t}`learned-millerICAUsingSpacings2003`.
+The Python implementation was adapted by Carlson Büth (2026) from reference
+MATLAB implementations by Erik G. Learned-Miller, with the overlapping
+m-spacing/RADICAL variant following Learned-Miller and Fisher (2003).
 
 ```{admonition} Entropy only
 Spacings estimators are only available for **one-dimensional continuous entropy**
