@@ -1,5 +1,7 @@
 """Module for the spacings-family entropy estimators."""
 
+from math import floor, sqrt
+
 from numpy import (
     any as np_any,
     euler_gamma,
@@ -37,7 +39,7 @@ class SpacingsEntropyEstimator(EntropyEstimator):
     defined for one-dimensional continuous variables and run in :math:`O(N \log N)`
     time due to the sorting step.
 
-    Currently available via ``method``:
+    Two variants are available via ``method``:
 
     - ``"spacing1"``: fixed :math:`m=1`, bias-corrected form
       :cite:p:`beirlantNonparametricEntropyEstimation1997`,
@@ -49,6 +51,14 @@ class SpacingsEntropyEstimator(EntropyEstimator):
 
       where :math:`\gamma` is the Euler-Mascheroni constant.
 
+    - ``"m_spacing"`` (default): overlapping :math:`m_N`-spacing estimator used
+      by RADICAL :cite:p:`learned-millerICAUsingSpacings2003`,
+
+      .. math::
+
+          \hat{H}_{m} = \frac{1}{N-m} \sum_{i=1}^{N-m}
+          \log\left(\frac{N+1}{m}(X_{(i+m)} - X_{(i)})\right).
+
     If any spacing is zero, the estimate is ``-inf``.
 
     Parameters
@@ -57,10 +67,12 @@ class SpacingsEntropyEstimator(EntropyEstimator):
         One-dimensional continuous data. Only simple entropy is supported;
         joint/multivariate entropy and cross-entropy are not defined for
         spacings estimators.
-    method : str, default="spacing1"
-        Variant to use: ``"spacing1"``.
+    method : str, default="m_spacing"
+        Variant to use: ``"spacing1"`` or ``"m_spacing"``.
     m : int, optional
-        Spacing order. For ``"spacing1"`` it must be 1 or omitted.
+        Spacing order. For ``"spacing1"`` it must be 1 or omitted. For
+        ``"m_spacing"`` it defaults to :math:`\lfloor \sqrt{N} + 0.5 \rfloor`
+        if omitted and must satisfy ``m < N``.
     base : LogBaseType, default=Config.get("base")
         Logarithm base for the entropy calculation. Calculations are done in
         nats and converted at the end.
@@ -74,12 +86,12 @@ class SpacingsEntropyEstimator(EntropyEstimator):
         the input contains non-finite values.
     """
 
-    _METHODS = ("spacing1",)
+    _METHODS = ("spacing1", "m_spacing")
 
     def __init__(
         self,
         *data,
-        method: str = "spacing1",
+        method: str = "m_spacing",
         m: int = None,
         base: LogBaseType = Config.get("base"),
     ):
@@ -120,8 +132,19 @@ class SpacingsEntropyEstimator(EntropyEstimator):
                 )
             m = 1
 
-        if isinstance(self.data[0], ndarray) and len(self.data[0]) < 2:
-            raise ValueError("Spacings entropy requires at least 2 samples.")
+        if isinstance(self.data[0], ndarray):
+            n = len(self.data[0])
+            if self.method == "spacing1":
+                if n < 2:
+                    raise ValueError("Spacings entropy requires at least 2 samples.")
+            else:
+                if m is None:
+                    m = int(floor(sqrt(n) + 0.5))
+                if m >= n:
+                    raise ValueError(
+                        f"m must be smaller than the number of samples ({n}), "
+                        f"got m={m}."
+                    )
         self.m = m
 
     def _simple_entropy(self) -> float:
@@ -130,14 +153,24 @@ class SpacingsEntropyEstimator(EntropyEstimator):
         n = len(data)
         order_stats = sort(data)
 
-        spacings = order_stats[1:] - order_stats[:-1]
-        if np_any(spacings == 0):
-            logger.warning(
-                "Zero spacing encountered; returning -inf for differential "
-                "entropy estimate."
-            )
-            return float("-inf")
-        entropy_nats = np_sum(log(n * spacings)) / n + euler_gamma
+        if self.method == "spacing1":
+            spacings = order_stats[1:] - order_stats[:-1]
+            if np_any(spacings == 0):
+                logger.warning(
+                    "Zero spacing encountered; returning -inf for differential "
+                    "entropy estimate."
+                )
+                return float("-inf")
+            entropy_nats = np_sum(log(n * spacings)) / n + euler_gamma
+        else:  # m_spacing
+            spacings = order_stats[self.m :] - order_stats[: -self.m]
+            if np_any(spacings == 0):
+                logger.warning(
+                    "Zero spacing encountered; returning -inf for differential "
+                    "entropy estimate."
+                )
+                return float("-inf")
+            entropy_nats = np_sum(log((n + 1) / self.m * spacings)) / (n - self.m)
 
         if self.base != "e":
             entropy_nats /= log(self.base)
