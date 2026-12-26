@@ -21,6 +21,7 @@ from infomeasure.backends import common
 from infomeasure.backends import discrete_entropy as entropy_adapter
 from infomeasure.backends import discrete_mi_cmi as mi_cmi_adapter
 from infomeasure.backends import discrete_te_cte as te_cte_adapter
+from infomeasure.backends import kernel_entropy as kernel_adapter
 from infomeasure.backends import ordinal_entropy as ordinal_adapter
 from infomeasure.backends.descriptors import (
     DescriptorRejection,
@@ -421,6 +422,7 @@ def forbid_local_allocation(monkeypatch):
     monkeypatch.setattr(entropy_adapter, "empty", fail)
     monkeypatch.setattr(mi_cmi_adapter, "empty", fail)
     monkeypatch.setattr(te_cte_adapter, "empty", fail)
+    monkeypatch.setattr(kernel_adapter, "empty", fail)
     monkeypatch.setattr(ordinal_adapter, "empty", fail)
 
 
@@ -1583,3 +1585,105 @@ def test_structural_prep_guard_catches_reintroduced_python_symbolization(
         ordinal_utils.apply_along_axis(lambda row: row, 1, np.zeros((2, 2)))
     assert "apply_along_axis" in guard.calls
     guard.calls.clear()
+
+
+# --- Native kernel entropy structure --------------------------------------
+
+
+KERNEL_DATA = np.array(
+    [0.1, 0.9, 0.2, 1.4, -0.3, 0.5, 0.7, -0.8, 1.1, 0.0, 0.4, 0.6],
+    dtype=np.float64,
+)
+KERNEL_OTHER = np.array(
+    [-0.4, 0.3, 0.8, 0.1, 1.2, -0.7, 0.2, 0.9, -0.1, 0.5, 0.4, -0.2],
+    dtype=np.float64,
+)
+
+
+def _python_kernel_entropy(data, *, local=False, kernel="box", base="e"):
+    with warnings.catch_warnings(), im.backend("python"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        estimator = im.estimator(
+            data,
+            measure="h",
+            approach="kernel",
+            bandwidth=0.6,
+            kernel=kernel,
+            base=base,
+        )
+        if local:
+            return estimator.global_val(), estimator.local_vals()
+        return estimator.global_val()
+
+
+@pytest.mark.parametrize("kernel", ["box", "gaussian"])
+@pytest.mark.parametrize(
+    "data",
+    [KERNEL_DATA, (KERNEL_DATA, KERNEL_OTHER)],
+    ids=["1d", "joint-tuple"],
+)
+def test_native_kernel_global_paths_avoid_prep_and_locals(
+    require_native,
+    native_spy,
+    strict_prep_guard,
+    forbid_local_allocation,
+    kernel,
+    data,
+):
+    expected = _python_kernel_entropy(data, kernel=kernel)
+    guard = strict_prep_guard()
+    native_spy.reset()
+    with warnings.catch_warnings(), im.backend("rust"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        estimator = im.estimator(
+            data,
+            measure="h",
+            approach="kernel",
+            bandwidth=0.6,
+            kernel=kernel,
+        )
+        value = estimator.global_val()
+    assert estimator.backend_used == "rust"
+    assert_allclose(value, expected, rtol=1e-9, atol=1e-10)
+    assert estimator.res_local is None
+    assert native_spy.count_suffix("_global") == 1
+    assert native_spy.count_suffix("_local") == 0
+    assert guard.calls == []
+
+    assert estimator.global_val() == value
+    assert native_spy.count_suffix("_global") == 1
+    assert guard.calls == []
+
+
+@pytest.mark.parametrize("kernel", ["box", "gaussian"])
+@pytest.mark.parametrize("base", ["e", 2, 10])
+def test_native_kernel_local_first_paths_avoid_prep_and_second_global(
+    require_native,
+    native_spy,
+    strict_prep_guard,
+    kernel,
+    base,
+):
+    expected_global, expected_local = _python_kernel_entropy(
+        (KERNEL_DATA, KERNEL_OTHER), local=True, kernel=kernel, base=base
+    )
+    guard = strict_prep_guard()
+    native_spy.reset()
+    with warnings.catch_warnings(), im.backend("rust"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        estimator = im.estimator(
+            (KERNEL_DATA, KERNEL_OTHER),
+            measure="h",
+            approach="kernel",
+            bandwidth=0.6,
+            kernel=kernel,
+            base=base,
+        )
+        local_values = estimator.local_vals()
+        global_value = estimator.global_val()
+    assert estimator.backend_used == "rust"
+    assert_allclose(local_values, expected_local, rtol=1e-9, atol=1e-10)
+    assert_allclose(global_value, expected_global, rtol=1e-9, atol=1e-10)
+    assert native_spy.count_suffix("_global") == 0
+    assert native_spy.count_suffix("_local") == 1
+    assert guard.calls == []

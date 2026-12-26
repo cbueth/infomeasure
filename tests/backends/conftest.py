@@ -35,7 +35,9 @@ class PrepGuard:
             return wrapped
 
         from infomeasure.estimators.entropy import discrete as entropy_discrete
+        from infomeasure.estimators.entropy import kernel as kernel_estimator_module
         from infomeasure.estimators.entropy import ordinal as ordinal_estimator_module
+        from infomeasure.estimators.utils import kde as kde_module
         from infomeasure.estimators.utils import ordinal as ordinal_module
         from infomeasure.utils.data import DiscreteData, LazyDiscreteData
         import infomeasure.utils.data as data_module
@@ -78,6 +80,28 @@ class PrepGuard:
         monkeypatch.setattr(entropy_discrete, "unique", fail("numpy.unique"))
         monkeypatch.setattr(np, "unique", fail("numpy.unique"))
         monkeypatch.setattr(np, "isnan", fail("numpy.isnan"))
+        monkeypatch.setattr(np, "column_stack", fail("numpy.column_stack"))
+        monkeypatch.setattr(np, "copy", fail("numpy.copy"))
+        monkeypatch.setattr(
+            kernel_estimator_module, "column_stack", fail("column_stack")
+        )
+        monkeypatch.setattr(kernel_estimator_module, "isnan", fail("isnan"))
+        monkeypatch.setattr(
+            kernel_estimator_module,
+            "kde_probability_density_function",
+            fail("kde_probability_density_function"),
+        )
+        monkeypatch.setattr(
+            kde_module,
+            "kde_probability_density_function",
+            fail("kde_probability_density_function"),
+        )
+        monkeypatch.setattr(
+            kde_module,
+            "gaussian_kernel_densities",
+            fail("gaussian_kernel_densities"),
+        )
+        monkeypatch.setattr(kde_module, "query_chunk", fail("query_chunk"))
 
     def assert_clean(self):
         assert self.calls == []

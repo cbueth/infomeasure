@@ -630,6 +630,9 @@ class FakeLazyNative(_FakeNativeBase):
         "cmi.discrete.chao_shen.global",
         "cmi.discrete.chao_wang_jost.global",
         "cmi.discrete.bayes.global",
+        "entropy.kernel.global",
+        "entropy.kernel.local",
+        "cross_entropy.kernel.global",
         "entropy.ordinal.global",
         "entropy.ordinal.local",
         "cross_entropy.ordinal.global",
@@ -670,6 +673,10 @@ class FakeLazyNative(_FakeNativeBase):
         self.cmi_cwj_calls = 0
         self.cmi_bayes_calls = 0
         self.cmi_bayes_args = None
+        self.kernel_global_calls = 0
+        self.kernel_local_calls = 0
+        self.kernel_cross_global_calls = 0
+        self.kernel_args = None
         self.ordinal_global_calls = 0
         self.ordinal_local_calls = 0
         self.ordinal_cross_global_calls = 0
@@ -1018,3 +1025,77 @@ class FakeLazyNative(_FakeNativeBase):
         p_codes = _ordinal_codes(p_values, order, step_size, stable, simple=False)
         q_codes = _ordinal_codes(q_values, order, step_size, stable, simple=False)
         return _ordinal_cross(p_codes, q_codes, log_kind, log_base)
+
+    # --- Kernel continuous descriptor API ---
+    def _kernel_matrix(self, group):
+        rows = self._group_rows(group)
+        return [
+            [float(value) for value in row] if isinstance(row, tuple) else [float(row)]
+            for row in rows
+        ]
+
+    @staticmethod
+    def _kernel_local_nats(matrix, bandwidth, kernel):
+        import numpy as np
+        from infomeasure.estimators.utils.kde import (
+            kde_probability_density_function,
+        )
+
+        densities = np.asarray(
+            kde_probability_density_function(
+                np.asarray(matrix, dtype=float),
+                bandwidth,
+                kernel=kernel,
+                workers=1,
+            ),
+            dtype=float,
+        )
+        return np.where(densities > 0.0, -np.log(densities), 0.0)
+
+    def kernel_entropy_global(
+        self, data, bandwidth, kernel, workers=None, force_cpu=False
+    ):
+        self.kernel_global_calls += 1
+        self.kernel_args = (bandwidth, kernel, workers, force_cpu)
+        local = self._kernel_local_nats(self._kernel_matrix(data), bandwidth, kernel)
+        return float(sum(local) / len(local))
+
+    def kernel_entropy_local(
+        self,
+        data,
+        bandwidth,
+        kernel,
+        local_address,
+        scale,
+        workers=None,
+        force_cpu=False,
+    ):
+        self.kernel_local_calls += 1
+        self.kernel_args = (bandwidth, kernel, workers, force_cpu)
+        local = self._kernel_local_nats(self._kernel_matrix(data), bandwidth, kernel)
+        return self._write_scaled_local(local_address, list(local), scale)
+
+    def kernel_cross_entropy_global(
+        self, p_data, q_data, bandwidth, kernel, workers=None, force_cpu=False
+    ):
+        import numpy as np
+        from infomeasure.estimators.utils.kde import (
+            kde_probability_density_function,
+        )
+
+        self.kernel_cross_global_calls += 1
+        self.kernel_args = (bandwidth, kernel, workers, force_cpu)
+        p_matrix = self._kernel_matrix(p_data)
+        q_matrix = self._kernel_matrix(q_data)
+        densities = np.asarray(
+            kde_probability_density_function(
+                np.asarray(q_matrix, dtype=float),
+                bandwidth,
+                at=np.asarray(p_matrix, dtype=float),
+                kernel=kernel,
+                workers=1,
+            ),
+            dtype=float,
+        )
+        positive = densities[densities > 0.0]
+        return float(-np.sum(np.log(positive)) / len(p_matrix))
