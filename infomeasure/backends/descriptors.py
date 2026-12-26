@@ -181,11 +181,11 @@ def _unsupported_discrete_dtype(dtype) -> DescriptorRejection:
 
 def _unsupported_continuous_dtype(dtype) -> DescriptorRejection:
     reason = (
-        f"The native ordinal descriptor does not support dtype {dtype}. "
+        f"The native continuous descriptor does not support dtype {dtype}. "
         "Convert the data to a supported numeric dtype to use the Rust backend."
     )
     warning = (
-        f"The native ordinal descriptor does not support dtype {dtype}; "
+        f"The native continuous descriptor does not support dtype {dtype}; "
         "using the Python backend instead. Convert the data to a supported "
         "numeric dtype to use the Rust backend."
     )
@@ -330,7 +330,20 @@ def _describe_ndarray(
     itemsize = int(dtype.itemsize)
     row_stride = int(array.strides[0])
     col_stride = int(array.strides[1])
-    if col_stride != itemsize or row_stride != cols * itemsize:
+    if cols == 1:
+        # NumPy may use a zero column stride for a reshape/newaxis (N, 1)
+        # view. Canonicalize the wire to col_stride == itemsize so Rust keeps
+        # the 2D identity instead of misclassifying it as standalone 1D.
+        valid_layout = (
+            array.flags.c_contiguous
+            and row_stride == itemsize
+            and col_stride in (0, itemsize)
+        )
+        wire_col_stride = itemsize
+    else:
+        valid_layout = col_stride == itemsize and row_stride == cols * itemsize
+        wire_col_stride = col_stride
+    if not valid_layout:
         return _layout_rejection(
             "2D input that is not C-contiguous",
             discrete=discrete,
@@ -343,7 +356,7 @@ def _describe_ndarray(
         cols=cols,
         dtype_code=code,
         row_stride=row_stride,
-        col_stride=col_stride,
+        col_stride=wire_col_stride,
         owner=array,
     )
 
@@ -354,15 +367,15 @@ def typed_array_descriptor(array) -> NativeArray | DescriptorRejection:
 
 
 def continuous_array_descriptor(array) -> NativeArray | DescriptorRejection:
-    """Build a continuous numeric descriptor with ordinal fallback/error policy.
+    """Build a continuous numeric descriptor with shared fallback/error policy.
 
     Numeric inputs of every supported width (bool/integers/float32/float64) are
-    accepted. Strided 1D views use stride metadata; C-contiguous 2D numeric
-    arrays are described for future multi-dimensional continuous families, while
-    the current ordinal adapter accepts only 1D inputs. Non-numeric dtypes return
-    a fallback rejection with a Python-owned warning; unsupported numeric
-    layouts and foreign byte order return hard rejections that surface under
-    both auto and explicit Rust selection.
+    accepted. Strided 1D views use stride metadata and C-contiguous 2D numeric
+    arrays describe multi-dimensional continuous spaces. Kernel adapters accept
+    1D and 2D inputs, while the ordinal adapter supports 1D inputs only.
+    Non-numeric dtypes return a fallback rejection with a Python-owned warning.
+    Unsupported numeric layouts and foreign byte order return hard rejections
+    that surface under both auto and explicit Rust selection.
     """
     return _describe_ndarray(array, discrete=False, continuous=True)
 
@@ -384,6 +397,7 @@ def discrete_variable_descriptor(value) -> NativeGroup | DescriptorRejection:
         if not value:
             return DescriptorRejection("A variable group requires at least one array.")
         arrays: list[NativeArray] = []
+        rejections: list[DescriptorRejection] = []
         single_component_group = len(value) == 1
         for marginal in value:
             descriptor = _describe_ndarray(
@@ -392,8 +406,14 @@ def discrete_variable_descriptor(value) -> NativeGroup | DescriptorRejection:
                 joint_component=single_component_group,
             )
             if isinstance(descriptor, DescriptorRejection):
-                return descriptor
-            arrays.append(descriptor)
+                rejections.append(descriptor)
+            else:
+                arrays.append(descriptor)
+        for rejection in rejections:
+            if rejection.hard:
+                return rejection
+        if rejections:
+            return rejections[0]
         rows = arrays[0].rows
         if any(array.rows != rows for array in arrays[1:]):
             return DescriptorRejection(
@@ -417,6 +437,7 @@ def continuous_variable_descriptor(value) -> NativeGroup | DescriptorRejection:
         if not value:
             return DescriptorRejection("A variable group requires at least one array.")
         arrays: list[NativeArray] = []
+        rejections: list[DescriptorRejection] = []
         single_component_group = len(value) == 1
         for marginal in value:
             descriptor = _describe_ndarray(
@@ -426,8 +447,14 @@ def continuous_variable_descriptor(value) -> NativeGroup | DescriptorRejection:
                 continuous=True,
             )
             if isinstance(descriptor, DescriptorRejection):
-                return descriptor
-            arrays.append(descriptor)
+                rejections.append(descriptor)
+            else:
+                arrays.append(descriptor)
+        for rejection in rejections:
+            if rejection.hard:
+                return rejection
+        if rejections:
+            return rejections[0]
         rows = arrays[0].rows
         if any(array.rows != rows for array in arrays[1:]):
             return DescriptorRejection(
