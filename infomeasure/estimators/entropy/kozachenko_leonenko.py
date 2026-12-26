@@ -21,6 +21,8 @@ class KozachenkoLeonenkoEntropyEstimator(RandomGeneratorMixin, EntropyEstimator)
     from :cite:p:`kozachenko1987sample` and follows the implementation approach
     described in :cite:p:`miKSG2004`.
 
+    For a sample of size :math:`N` in :math:`d` dimensions, the entropy is
+
     .. math::
 
         \hat{H}_{KL} = -\psi(k) + \psi(N) + \log(c_d) + \frac{d}{N} \sum_{i=1}^{N} \log(2\rho_{k,i})
@@ -30,6 +32,28 @@ class KozachenkoLeonenkoEntropyEstimator(RandomGeneratorMixin, EntropyEstimator)
     :math:`c_d` is the volume of the :math:`d`-dimensional unit ball for the chosen
     Minkowski norm, and :math:`\rho_{k,i}` is the distance to the :math:`k`-th nearest
     neighbor of point :math:`i`.
+
+    For cross-entropy between query samples :math:`P` of size :math:`N` and
+    reference samples :math:`Q` of size :math:`M`, the estimate is
+
+    .. math::
+
+        \hat{H}_Q(P) = -\psi(k) + \psi(M) + \log(c_d) + \frac{d}{N} \sum_{i=1}^{N} \log(2\check{\rho}_{k,i})
+
+    where :math:`\check{\rho}_{k,i}` is the distance from the :math:`i`-th query
+    sample to its :math:`k`-th nearest neighbor in the reference sample. The
+    distance term is averaged over the :math:`N` query samples while the reference
+    sample size :math:`M` enters only the digamma finite-sample bias correction
+    :math:`\psi(M)`, and the dimensionality :math:`d` determines the unit-ball
+    term :math:`\log(c_d)`. Only strictly positive distances enter the sum.
+    This normalization follows the nearest-neighbor estimator of Leonenko,
+    Pronzato and Savani (2006, 2008)
+    :cite:p:`leonenkoEstimationEntropiesDivergences2006,leonenkoClassRenyiInformation2008`,
+    the multidimensional cross-entropy implementation of Álvarez Chaves et al.
+    (2024) :cite:p:`alvarezChavesAccurateEstimationInformation2024`, and the
+    digamma finite-sample bias convention of Çadırcı and Singull (2026)
+    :cite:p:`cadirciNewEstimatorKullback2026`. If either sample is empty, the
+    cross-entropy estimate is ``nan``.
 
     This estimator is particularly suitable for continuous multivariate data and
     provides asymptotically unbiased estimates of differential entropy. The method
@@ -231,6 +255,12 @@ class KozachenkoLeonenkoEntropyEstimator(RandomGeneratorMixin, EntropyEstimator)
             The calculated cross-entropy.
         """
 
+        # Sizes of the query sample P and reference sample Q
+        N = self.data[0].shape[0]
+        M = self.data[1].shape[0]
+        if N == 0 or M == 0:
+            return nan
+
         # Copy the data to avoid modifying the original
         data_noisy_p = self.data[0].astype(float).copy()
         data_noisy_q = self.data[1].astype(float).copy()
@@ -249,7 +279,6 @@ class KozachenkoLeonenkoEntropyEstimator(RandomGeneratorMixin, EntropyEstimator)
             distances = distances[:, -1]
 
         # Constants for the entropy formula
-        M = self.data[1].shape[0]
         d = self.data[1].shape[1]
         # Volume of the d-dimensional unit ball for maximum norm
         c_d = unit_ball_volume(d, r=1 / 2, p=self.minkowski_p)
@@ -263,7 +292,7 @@ class KozachenkoLeonenkoEntropyEstimator(RandomGeneratorMixin, EntropyEstimator)
             -psi_k
             + digamma(M)
             + log(c_d)
-            + d * np_sum(log(2 * distances[distances > 0])) / M
+            + d * np_sum(log(2 * distances[distances > 0])) / N
         )
         # return in desired base
         return hx / log(self.base) if self.base != "e" else hx

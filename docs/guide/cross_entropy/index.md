@@ -80,6 +80,16 @@ data_Q = rng.normal(1.0, 14, size=500)
 im.cross_entropy(data_P, data_Q, approach="metric")
 ```
 
+### Metric / Kozachenko-Leonenko Cross-Entropy
+
+For the continuous metric estimator (`approach="metric"` or `approach="kl"`), the cross-entropy between query samples $P = \{p_1, \dots, p_N\}$ and reference samples $Q = \{q_1, \dots, q_M\}$ is estimated as {cite:p}`leonenkoEstimationEntropiesDivergences2006,leonenkoClassRenyiInformation2008,alvarezChavesAccurateEstimationInformation2024`:
+
+$$
+\hat{H}_Q(P) = -\psi(k) + \psi(M) + \log c_d + \frac{d}{N} \sum_{i=1}^{N} \log(2\check{\rho}_{k,i}),
+$$
+
+where $\check{\rho}_{k,i}$ is the distance from the $i$-th query sample to its $k$-th nearest neighbor in the reference sample, $d$ is the dimensionality, and $c_d$ is the volume of the unit $d$-dimensional ball. Only strictly positive distances contribute to the sum, and the distance average is normalized by the query sample size $N$ while the finite-sample digamma correction uses the reference sample size $M$. This follows the nearest-neighbor cross-entropy normalization of Leonenko, Pronzato and Savani {cite:p}`leonenkoEstimationEntropiesDivergences2006,leonenkoClassRenyiInformation2008` and Álvarez Chaves et al. {cite:p}`alvarezChavesAccurateEstimationInformation2024`, with the digamma bias convention of Çadırcı and Singull {cite:p}`cadirciNewEstimatorKullback2026`. The `ksg_id` and `base` options behave as for the entropy estimator. If either sample is empty, the result is `nan`.
+
 Examples with `v0.5.0` discrete estimators:
 
 ```{code-cell}
