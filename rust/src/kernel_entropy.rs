@@ -28,7 +28,7 @@ pub(crate) const CAPABILITIES: &[&str] = &[
     "cross_entropy.kernel.global",
 ];
 
-const EMPTY_DATA_MESSAGE: &str = "kernel estimator requires non-empty data";
+pub(crate) const EMPTY_DATA_MESSAGE: &str = "kernel estimator requires non-empty data";
 const EMPTY_QUERY_MESSAGE: &str = "query points must not be empty";
 const NON_FINITE_MESSAGE: &str = "data must be finite, check for nan or inf values";
 const DIMENSION_MISMATCH_MESSAGE: &str = "The data and at must have the same number of dimensions.";
@@ -36,7 +36,7 @@ const RANK_ZERO_MESSAGE: &str = "Gaussian covariance has effective rank zero \
      (all eigenvalues <= 1e-10), data are constant or degenerate";
 
 /// Format a core kernel error as the Python-compatible message.
-fn kernel_error_message(error: &KernelError) -> String {
+pub(crate) fn kernel_error_message(error: &KernelError) -> String {
     match error {
         KernelError::InvalidBandwidth { .. } => "The bandwidth must be a positive number.".into(),
         KernelError::UnsupportedKernel { kernel_type } => {
@@ -53,12 +53,30 @@ fn kernel_error_message(error: &KernelError) -> String {
         KernelError::InvalidWorkers { workers } => {
             format!("Invalid number of workers {workers}, must be -1 or > 0")
         }
+        KernelError::TooFewVariables { minimum, actual } => {
+            format!("At least {minimum} data arrays are required, got {actual}.")
+        }
+        KernelError::EmptyColumns { block } => {
+            format!("kernel input block {block} has zero columns.")
+        }
+        KernelError::RowCountMismatch { expected, actual } => {
+            format!(
+                "Data arrays must have the same number of rows (same first dimension or \
+                 same length): expected {expected}, got {actual}."
+            )
+        }
+        KernelError::UnsupportedDimension { dimension } => {
+            format!(
+                "Native kernel operations support at most 32 dimensions per density space \
+                 (1..=32 dimensions per space), got {dimension}."
+            )
+        }
         _ => error.to_string(),
     }
 }
 
 /// Convert a core kernel error into a Python exception.
-fn kernel_error(error: KernelError) -> PyErr {
+pub(crate) fn kernel_error(error: KernelError) -> PyErr {
     let message = kernel_error_message(&error);
     match error {
         KernelError::WorkerPoolFailed { .. } => PyRuntimeError::new_err(message),
@@ -67,7 +85,7 @@ fn kernel_error(error: KernelError) -> PyErr {
 }
 
 /// Validate bandwidth and kernel strings with Python reference precedence.
-fn build_kernel_config(
+pub(crate) fn build_kernel_config(
     bandwidth: f64,
     kernel: &str,
     force_cpu: bool,
@@ -92,7 +110,7 @@ fn build_kernel_config(
 ///
 /// `None` and `-1` use the default/global pool, `1` forces serial evaluation,
 /// and `n >= 2` selects a cached scoped pool of `n` threads.
-fn parse_worker_policy(workers: Option<i64>) -> Result<WorkerPolicy, String> {
+pub(crate) fn parse_worker_policy(workers: Option<i64>) -> Result<WorkerPolicy, String> {
     match workers {
         None | Some(-1) => Ok(WorkerPolicy::Default),
         Some(value) if value > 0 => {
@@ -107,7 +125,7 @@ fn parse_worker_policy(workers: Option<i64>) -> Result<WorkerPolicy, String> {
     }
 }
 
-fn matrix_error(error: MatrixError, empty_is_query: bool) -> PyErr {
+pub(crate) fn matrix_error(error: MatrixError, empty_is_query: bool) -> PyErr {
     match error {
         MatrixError::Buffer(BufferError::Empty) => kernel_error(if empty_is_query {
             KernelError::EmptyQueryPoints
@@ -121,7 +139,7 @@ fn matrix_error(error: MatrixError, empty_is_query: bool) -> PyErr {
     }
 }
 
-fn decode_group(group: &RawGroup, empty_is_query: bool) -> PyResult<ContinuousMatrix> {
+pub(crate) fn decode_group(group: &RawGroup, empty_is_query: bool) -> PyResult<ContinuousMatrix> {
     unsafe { read_f64_matrix_group(group) }.map_err(|error| matrix_error(error, empty_is_query))
 }
 
