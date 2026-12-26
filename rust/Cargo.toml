@@ -11,7 +11,7 @@ name = "_native"
 crate-type = ["cdylib"]
 
 [dependencies]
-infomeasure = { git = "https://codeberg.org/cbueth/infomeasure-rs.git", rev = "89957b88630e4d203c675e2013f99002f0115356", default-features = false }
+infomeasure = { git = "https://codeberg.org/cbueth/infomeasure-rs.git", rev = "0cca3599e0795ebbb8efd6dfe3cf250e372838f4", default-features = false, features = ["kernel-runtime"] }
 ndarray = "0.17"
 pyo3 = { version = "=0.30.1", features = ["extension-module", "abi3-py310"] }
 # Pin these transitive dependencies so a fresh lock reproduces the versions
