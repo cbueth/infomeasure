@@ -4,6 +4,7 @@ from math import floor, sqrt
 
 from numpy import (
     any as np_any,
+    arange,
     euler_gamma,
     integer,
     isfinite,
@@ -39,7 +40,7 @@ class SpacingsEntropyEstimator(EntropyEstimator):
     defined for one-dimensional continuous variables and run in :math:`O(N \log N)`
     time due to the sorting step.
 
-    Two variants are available via ``method``:
+    Three variants are available via ``method``:
 
     - ``"spacing1"``: fixed :math:`m=1`, bias-corrected form
       :cite:p:`beirlantNonparametricEntropyEstimation1997`,
@@ -59,6 +60,14 @@ class SpacingsEntropyEstimator(EntropyEstimator):
           \hat{H}_{m} = \frac{1}{N-m} \sum_{i=1}^{N-m}
           \log\left(\frac{N+1}{m}(X_{(i+m)} - X_{(i)})\right).
 
+    - ``"van_es"``: bias-corrected van Es estimator
+      :cite:p:`vanEsEstimatingFunctionalsRelated1992`,
+
+      .. math::
+
+          \hat{H}_{\mathrm{vE}} = \frac{1}{N-m} \sum_{i=1}^{N-m}
+          \log(X_{(i+m)} - X_{(i)}) + \sum_{k=m}^{N} \frac{1}{k}.
+
     If any spacing is zero, the estimate is ``-inf``.
 
     Parameters
@@ -68,11 +77,11 @@ class SpacingsEntropyEstimator(EntropyEstimator):
         joint/multivariate entropy and cross-entropy are not defined for
         spacings estimators.
     method : str, default="m_spacing"
-        Variant to use: ``"spacing1"`` or ``"m_spacing"``.
+        Variant to use: ``"spacing1"``, ``"m_spacing"`` or ``"van_es"``.
     m : int, optional
-        Spacing order. For ``"spacing1"`` it must be 1 or omitted. For
-        ``"m_spacing"`` it defaults to :math:`\lfloor \sqrt{N} + 0.5 \rfloor`
-        if omitted and must satisfy ``m < N``.
+        Spacing order. For ``"spacing1"`` it must be 1 or omitted. For the
+        other methods it defaults to :math:`\lfloor \sqrt{N} + 0.5 \rfloor`.
+        The ``"m_spacing"`` and ``"van_es"`` methods require ``m < N``.
     base : LogBaseType, default=Config.get("base")
         Logarithm base for the entropy calculation. Calculations are done in
         nats and converted at the end.
@@ -86,7 +95,7 @@ class SpacingsEntropyEstimator(EntropyEstimator):
         the input contains non-finite values.
     """
 
-    _METHODS = ("spacing1", "m_spacing")
+    _METHODS = ("spacing1", "m_spacing", "van_es")
 
     def __init__(
         self,
@@ -162,7 +171,7 @@ class SpacingsEntropyEstimator(EntropyEstimator):
                 )
                 return float("-inf")
             entropy_nats = np_sum(log(n * spacings)) / n + euler_gamma
-        else:  # m_spacing
+        elif self.method == "m_spacing":
             spacings = order_stats[self.m :] - order_stats[: -self.m]
             if np_any(spacings == 0):
                 logger.warning(
@@ -171,6 +180,16 @@ class SpacingsEntropyEstimator(EntropyEstimator):
                 )
                 return float("-inf")
             entropy_nats = np_sum(log((n + 1) / self.m * spacings)) / (n - self.m)
+        else:  # van_es
+            spacings = order_stats[self.m :] - order_stats[: -self.m]
+            if np_any(spacings == 0):
+                logger.warning(
+                    "Zero spacing encountered; returning -inf for differential "
+                    "entropy estimate."
+                )
+                return float("-inf")
+            harmonic = np_sum(1.0 / arange(self.m, n + 1))
+            entropy_nats = np_sum(log(spacings)) / (n - self.m) + harmonic
 
         if self.base != "e":
             entropy_nats /= log(self.base)
