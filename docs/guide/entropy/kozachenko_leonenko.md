@@ -68,6 +68,25 @@ Higher-dimensional data also is easily processed.
 im.entropy(rng.normal(loc=0, scale=1, size=(2000, 3)), approach="metric", k=4)
 ```
 
+(entropy_kozachenko_leonenko_cross_entropy)=
+## Cross-Entropy Estimation
+
+For two continuous random variables $P$ and $Q$, the cross-entropy $H_Q(P)$ is estimated from query samples $P = \{p_1, \dots, p_N\}$ and reference samples $Q = \{q_1, \dots, q_M\}$. For each query point $p_i$, let $\check{\rho}_{k,i}$ be the distance to its $k$-th nearest neighbor in the reference sample $Q$. The estimator is {cite:p}`leonenkoEstimationEntropiesDivergences2006,leonenkoClassRenyiInformation2008,alvarezChavesAccurateEstimationInformation2024`:
+
+$$
+\hat{H}_Q(P) = -\psi(k) + \psi(M) + \log c_d + \frac{d}{N} \sum_{i=1}^{N} \log(2\check{\rho}_{k,i}),
+$$
+
+where:
+- $N$ is the size of the query sample $P$,
+- $M$ is the size of the reference sample $Q$,
+- $d$ is the dimensionality,
+- $\check{\rho}_{k,i}$ is the distance from $p_i$ to its $k$-th nearest neighbor in $Q$,
+- only strictly positive distances contribute to the sum, while the denominator remains the query sample size $N$,
+- $c_d$ is the volume of the unit $d$-dimensional ball as above.
+
+The distance term is averaged over the $N$ query samples, matching the nearest-neighbor estimator of Leonenko, Pronzato and Savani (2006, 2008) {cite:p}`leonenkoEstimationEntropiesDivergences2006,leonenkoClassRenyiInformation2008`, while the reference sample size $M$ enters only the finite-sample digamma correction $\psi(M)$ and the dimensionality $d$ determines the unit-ball term $\log c_d$. The multidimensional cross-entropy implementation is also compared by Álvarez Chaves et al. (2024) {cite:p}`alvarezChavesAccurateEstimationInformation2024`, and the digamma bias convention follows Çadırcı and Singull (2026) {cite:p}`cadirciNewEstimatorKullback2026`. The `ksg_id` variant changes $-\psi(k)$ in the same way as for entropy. When $N=M$, the normalization matches the entropy estimator above. If either $N$ or $M$ is zero, the estimate is `nan`.
+
 The estimator is implemented in the {py:class}`KozachenkoLeonenkoEntropyEstimator <infomeasure.estimators.entropy.kozachenko_leonenko.KozachenkoLeonenkoEntropyEstimator>` class,
 which is part of the {py:mod}`im.measures.entropy <infomeasure.estimators.entropy>` module.
 
