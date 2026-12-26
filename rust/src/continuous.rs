@@ -8,6 +8,8 @@
 //! range; float descriptors are read into `f64`. Strided 1D views are compacted
 //! in Rust. NumPy is not a dependency and Python performs no copy, cast or scan.
 
+use ndarray::ArrayView2;
+
 use crate::descriptor::{BufferError, NumericDType, RawDescriptor, RawGroup};
 
 /// Exact continuous series content read from one descriptor.
@@ -131,6 +133,109 @@ pub(crate) unsafe fn read_continuous_single(
         )));
     }
     unsafe { read_continuous_descriptor(&group.arrays[0]) }
+}
+
+/// Owned row-major `f64` matrix decoded from a continuous variable group.
+///
+/// Tuple joint components are concatenated by columns in tuple order. Strided
+/// 1D views and C-contiguous 2D components are copied and converted in Rust,
+/// while Python preparation only supplies descriptor metadata.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ContinuousMatrix {
+    pub(crate) rows: usize,
+    pub(crate) cols: usize,
+    pub(crate) data: Vec<f64>,
+}
+
+impl ContinuousMatrix {
+    /// Borrow this matrix as a row-major `ndarray` view.
+    pub(crate) fn view(&self) -> ArrayView2<'_, f64> {
+        ArrayView2::from_shape((self.rows, self.cols), &self.data)
+            .expect("continuous matrix shape matches decoded data length")
+    }
+}
+
+/// Failure decoding a continuous matrix group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MatrixError {
+    /// Invalid layout, empty data, pointer/stride validation failure.
+    Buffer(BufferError),
+    /// A decoded value was NaN or infinite.
+    NonFinite {
+        /// Row index in the group.
+        row: usize,
+        /// Column index in concatenated group column order.
+        column: usize,
+    },
+}
+
+impl From<BufferError> for MatrixError {
+    fn from(error: BufferError) -> Self {
+        Self::Buffer(error)
+    }
+}
+
+/// Decode a continuous variable group into a row-major `f64` matrix.
+///
+/// Every component is validated first (non-empty, aligned, C-contiguous 2D or
+/// 1D strided). Components are concatenated by columns in tuple order and all
+/// bool/integer/f32/f64 values are converted to `f64` in Rust. Non-finite
+/// values are rejected with their concatenated row/column coordinates.
+///
+/// # Safety
+/// The descriptor pointers must remain valid for reads for the duration of the
+/// call and point to native-endian data aligned to their dtype.
+pub(crate) unsafe fn read_f64_matrix_group(
+    group: &RawGroup,
+) -> Result<ContinuousMatrix, MatrixError> {
+    group.validate_layout()?;
+    if group.rows == 0 {
+        return Err(MatrixError::Buffer(BufferError::Empty));
+    }
+    let mut cols = 0usize;
+    for descriptor in &group.arrays {
+        if descriptor.rows != group.rows {
+            return Err(MatrixError::Buffer(BufferError::RowCountMismatch));
+        }
+        cols = cols
+            .checked_add(descriptor.cols)
+            .ok_or(MatrixError::Buffer(BufferError::ByteLengthOverflow))?;
+    }
+    if cols == 0 {
+        return Err(MatrixError::Buffer(BufferError::Empty));
+    }
+    let elements = group
+        .rows
+        .checked_mul(cols)
+        .ok_or(MatrixError::Buffer(BufferError::ByteLengthOverflow))?;
+    let byte_count = elements
+        .checked_mul(std::mem::size_of::<f64>())
+        .ok_or(MatrixError::Buffer(BufferError::ByteLengthOverflow))?;
+    if byte_count > isize::MAX as usize {
+        return Err(MatrixError::Buffer(BufferError::ByteLengthOverflow));
+    }
+    let mut data = vec![0.0f64; elements];
+    let mut column_offset = 0usize;
+    for descriptor in &group.arrays {
+        for row in 0..group.rows {
+            for col in 0..descriptor.cols {
+                let value = unsafe { descriptor.read_f64(row, col) };
+                if !value.is_finite() {
+                    return Err(MatrixError::NonFinite {
+                        row,
+                        column: column_offset + col,
+                    });
+                }
+                data[row * cols + column_offset + col] = value;
+            }
+        }
+        column_offset += descriptor.cols;
+    }
+    Ok(ContinuousMatrix {
+        rows: group.rows,
+        cols,
+        data,
+    })
 }
 
 #[cfg(test)]
@@ -263,6 +368,132 @@ mod tests {
         assert!(matches!(
             unsafe { read_continuous_single(&two) },
             Err(BufferError::UnsupportedLayout(_))
+        ));
+    }
+
+    fn matrix_group(descriptors: Vec<RawDescriptor>) -> RawGroup {
+        RawGroup::new(descriptors).expect("group rows match")
+    }
+
+    #[test]
+    fn matrix_reader_reads_strided_1d_and_c_contiguous_2d() {
+        let strided_storage = [1.0f64, 99.0, 2.5, 99.0, 4.0];
+        let strided = RawDescriptor::new(
+            strided_storage.as_ptr() as usize,
+            3,
+            1,
+            NumericDType::F64,
+            16,
+            0,
+        );
+        let matrix = unsafe { read_f64_matrix_group(&matrix_group(vec![strided])) }
+            .expect("decode strided 1d");
+        assert_eq!((matrix.rows, matrix.cols), (3, 1));
+        assert_eq!(matrix.view()[[0, 0]], 1.0);
+        assert_eq!(matrix.view()[[1, 0]], 2.5);
+        assert_eq!(matrix.view()[[2, 0]], 4.0);
+
+        let reversed_storage = [1.0f64, 2.0, 3.0];
+        let reversed = RawDescriptor::new(
+            reversed_storage.as_ptr().wrapping_add(2) as usize,
+            3,
+            1,
+            NumericDType::F64,
+            -8,
+            0,
+        );
+        let reversed_matrix = unsafe { read_f64_matrix_group(&matrix_group(vec![reversed])) }
+            .expect("decode reversed strided");
+        assert_eq!(reversed_matrix.view()[[0, 0]], 3.0);
+        assert_eq!(reversed_matrix.view()[[2, 0]], 1.0);
+
+        let grid = [1.0f64, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        let two_d = RawDescriptor::new(grid.as_ptr() as usize, 2, 4, NumericDType::F64, 32, 8);
+        let decoded =
+            unsafe { read_f64_matrix_group(&matrix_group(vec![two_d])) }.expect("decode 2d");
+        assert_eq!((decoded.rows, decoded.cols), (2, 4));
+        assert_eq!(decoded.view()[[0, 0]], 1.0);
+        assert_eq!(decoded.view()[[0, 3]], 4.0);
+        assert_eq!(decoded.view()[[1, 0]], 5.0);
+        assert_eq!(decoded.view()[[1, 3]], 8.0);
+    }
+
+    #[test]
+    fn matrix_reader_concatenates_tuple_components_and_converts_dtypes() {
+        let first_vals = [true, false, true];
+        let second_vals = [-2i16, 7, 0];
+        let third_vals = [0.5f32, 1.25, -3.0];
+        let fourth_vals = [10i64, -20, 30];
+        let group = matrix_group(vec![
+            RawDescriptor::new(first_vals.as_ptr() as usize, 3, 1, NumericDType::Bool, 1, 0),
+            RawDescriptor::new(second_vals.as_ptr() as usize, 3, 1, NumericDType::I16, 2, 0),
+            RawDescriptor::new(third_vals.as_ptr() as usize, 3, 1, NumericDType::F32, 4, 0),
+            RawDescriptor::new(fourth_vals.as_ptr() as usize, 3, 1, NumericDType::I64, 8, 0),
+        ]);
+        let matrix = unsafe { read_f64_matrix_group(&group) }.expect("decode tuple");
+        assert_eq!((matrix.rows, matrix.cols), (3, 4));
+        let view = matrix.view();
+        assert_eq!(view[[0, 0]], 1.0);
+        assert_eq!(view[[0, 1]], -2.0);
+        assert_eq!(view[[0, 2]], 0.5);
+        assert_eq!(view[[0, 3]], 10.0);
+        assert_eq!(view[[1, 0]], 0.0);
+        assert_eq!(view[[1, 1]], 7.0);
+        assert_eq!(view[[1, 2]], 1.25);
+        assert_eq!(view[[1, 3]], -20.0);
+        assert_eq!(view[[2, 2]], -3.0);
+        assert_eq!(view[[2, 3]], 30.0);
+    }
+
+    #[test]
+    fn matrix_reader_mixes_2d_components_in_tuple_order() {
+        let first = [1.0f64, 2.0, 3.0, 4.0];
+        let second = [5i32, 6, 7, 8];
+        let group = matrix_group(vec![
+            RawDescriptor::new(first.as_ptr() as usize, 2, 2, NumericDType::F64, 16, 8),
+            RawDescriptor::new(second.as_ptr() as usize, 2, 2, NumericDType::I32, 8, 4),
+        ]);
+        let matrix = unsafe { read_f64_matrix_group(&group) }.expect("decode mixed");
+        assert_eq!((matrix.rows, matrix.cols), (2, 4));
+        let expected = [1.0, 2.0, 5.0, 6.0, 3.0, 4.0, 7.0, 8.0];
+        assert_eq!(matrix.data, expected);
+    }
+
+    #[test]
+    fn matrix_reader_reports_nonfinite_coordinates_and_layout_errors() {
+        let first = [1.0f64, 2.0, 3.0];
+        let second = [4.0f64, f64::NAN, 6.0];
+        let group = matrix_group(vec![
+            RawDescriptor::new(first.as_ptr() as usize, 3, 1, NumericDType::F64, 8, 0),
+            RawDescriptor::new(second.as_ptr() as usize, 3, 1, NumericDType::F64, 8, 0),
+        ]);
+        assert_eq!(
+            unsafe { read_f64_matrix_group(&group) },
+            Err(MatrixError::NonFinite { row: 1, column: 1 })
+        );
+
+        let inf_grid = [1.0f64, f64::INFINITY, 3.0, 4.0];
+        let grid = RawDescriptor::new(inf_grid.as_ptr() as usize, 2, 2, NumericDType::F64, 16, 8);
+        assert_eq!(
+            unsafe { read_f64_matrix_group(&matrix_group(vec![grid])) },
+            Err(MatrixError::NonFinite { row: 0, column: 1 })
+        );
+
+        let empty = RawDescriptor::new(first.as_ptr() as usize, 0, 1, NumericDType::F64, 8, 0);
+        let empty_group = RawGroup {
+            arrays: vec![empty],
+            rows: 0,
+        };
+        assert_eq!(
+            unsafe { read_f64_matrix_group(&empty_group) },
+            Err(MatrixError::Buffer(BufferError::Empty))
+        );
+
+        let bad_layout =
+            RawDescriptor::new(first.as_ptr() as usize, 2, 2, NumericDType::F64, 16, 4);
+        assert!(matches!(
+            unsafe { read_f64_matrix_group(&matrix_group(vec![bad_layout])) },
+            Err(MatrixError::Buffer(BufferError::UnsupportedLayout(_)))
         ));
     }
 }
