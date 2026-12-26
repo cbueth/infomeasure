@@ -193,3 +193,17 @@ def test_spacings_unsupported_combinations():
     est.result()
     with pytest.raises(UnsupportedOperation):
         est.local_vals()
+
+
+def test_spacings_rejects_multidimensional_joint_marginals():
+    """Joint tuple input with a multidimensional marginal is rejected."""
+    data = np.random.default_rng(1).normal(size=(10, 2))
+    with pytest.raises(TypeError, match="one-dimensional data"):
+        SpacingsEntropyEstimator((data, data))
+
+
+def test_spacings_rejects_non_finite_joint_marginals():
+    """Joint tuple input with a non-finite marginal is rejected."""
+    data = np.array([0.1, np.nan, 0.5])
+    with pytest.raises(ValueError, match="finite input data"):
+        SpacingsEntropyEstimator((data, data))
