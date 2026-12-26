@@ -5,7 +5,9 @@ from math import floor, sqrt
 from numpy import (
     any as np_any,
     arange,
+    concatenate,
     euler_gamma,
+    full,
     integer,
     isfinite,
     issubdtype,
@@ -40,7 +42,7 @@ class SpacingsEntropyEstimator(EntropyEstimator):
     defined for one-dimensional continuous variables and run in :math:`O(N \log N)`
     time due to the sorting step.
 
-    Three variants are available via ``method``:
+    Four variants are available via ``method``:
 
     - ``"spacing1"``: fixed :math:`m=1`, bias-corrected form
       :cite:p:`beirlantNonparametricEntropyEstimation1997`,
@@ -68,6 +70,17 @@ class SpacingsEntropyEstimator(EntropyEstimator):
           \hat{H}_{\mathrm{vE}} = \frac{1}{N-m} \sum_{i=1}^{N-m}
           \log(X_{(i+m)} - X_{(i)}) + \sum_{k=m}^{N} \frac{1}{k}.
 
+    - ``"ebrahimi"``: two-sided clamped-window estimator
+      :cite:p:`ebrahimiTwoMeasuresSample1994`,
+
+      .. math::
+
+          \hat{H}_{\mathrm{E}} = \frac{1}{N} \sum_{i=1}^{N}
+          \log\left(\frac{N}{c_i m}(X_{(i+m)} - X_{(i-m)})\right),
+
+      with clamped order statistics and boundary weights :math:`c_i` as in the
+      original paper.
+
     If any spacing is zero, the estimate is ``-inf``.
 
     Parameters
@@ -77,11 +90,13 @@ class SpacingsEntropyEstimator(EntropyEstimator):
         joint/multivariate entropy and cross-entropy are not defined for
         spacings estimators.
     method : str, default="m_spacing"
-        Variant to use: ``"spacing1"``, ``"m_spacing"`` or ``"van_es"``.
+        Variant to use: ``"spacing1"``, ``"m_spacing"``, ``"van_es"`` or
+        ``"ebrahimi"``.
     m : int, optional
         Spacing order. For ``"spacing1"`` it must be 1 or omitted. For the
-        other methods it defaults to :math:`\lfloor \sqrt{N} + 0.5 \rfloor`.
-        The ``"m_spacing"`` and ``"van_es"`` methods require ``m < N``.
+        other methods it defaults to :math:`\lfloor \sqrt{N} + 0.5 \rfloor` if
+        omitted. The ``"m_spacing"`` and ``"van_es"`` methods require
+        ``m < N``; ``"ebrahimi"`` requires ``2 * m < N``.
     base : LogBaseType, default=Config.get("base")
         Logarithm base for the entropy calculation. Calculations are done in
         nats and converted at the end.
@@ -95,7 +110,7 @@ class SpacingsEntropyEstimator(EntropyEstimator):
         the input contains non-finite values.
     """
 
-    _METHODS = ("spacing1", "m_spacing", "van_es")
+    _METHODS = ("spacing1", "m_spacing", "van_es", "ebrahimi")
 
     def __init__(
         self,
@@ -149,7 +164,13 @@ class SpacingsEntropyEstimator(EntropyEstimator):
             else:
                 if m is None:
                     m = int(floor(sqrt(n) + 0.5))
-                if m >= n:
+                if self.method == "ebrahimi":
+                    if 2 * m >= n:
+                        raise ValueError(
+                            "m must satisfy 2 * m < N for method='ebrahimi', "
+                            f"got m={m} and N={n}."
+                        )
+                elif m >= n:
                     raise ValueError(
                         f"m must be smaller than the number of samples ({n}), "
                         f"got m={m}."
@@ -180,7 +201,7 @@ class SpacingsEntropyEstimator(EntropyEstimator):
                 )
                 return float("-inf")
             entropy_nats = np_sum(log((n + 1) / self.m * spacings)) / (n - self.m)
-        else:  # van_es
+        elif self.method == "van_es":
             spacings = order_stats[self.m :] - order_stats[: -self.m]
             if np_any(spacings == 0):
                 logger.warning(
@@ -190,6 +211,29 @@ class SpacingsEntropyEstimator(EntropyEstimator):
                 return float("-inf")
             harmonic = np_sum(1.0 / arange(self.m, n + 1))
             entropy_nats = np_sum(log(spacings)) / (n - self.m) + harmonic
+        else:  # ebrahimi
+            m = self.m
+            extended = concatenate(
+                (
+                    full(m, order_stats[0]),
+                    order_stats,
+                    full(m, order_stats[-1]),
+                )
+            )
+            spacings = extended[2 * m :] - extended[: -2 * m]
+            if np_any(spacings == 0):
+                logger.warning(
+                    "Zero spacing encountered; returning -inf for differential "
+                    "entropy estimate."
+                )
+                return float("-inf")
+            i = arange(1, n + 1)
+            c = full(n, 2.0)
+            left = i <= m
+            right = i >= n - m + 1
+            c[left] = 1.0 + (i[left] - 1) / m
+            c[right] = 1.0 + (n - i[right]) / m
+            entropy_nats = np_sum(log(n / (c * m) * spacings)) / n
 
         if self.base != "e":
             entropy_nats /= log(self.base)

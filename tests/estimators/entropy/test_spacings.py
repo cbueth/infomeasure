@@ -17,6 +17,7 @@ EXPECTED = {
     "spacing1": 1.0125783809167512,
     "m_spacing": 1.0410521359612848,
     "van_es": 1.1707374057992777,
+    "ebrahimi": 1.055258803299242,
 }
 
 
@@ -40,22 +41,12 @@ def test_spacings_entropy_base_conversion(method, expected):
     assert result_10 == pytest.approx(expected / np.log(10))
 
 
-@pytest.mark.parametrize("method", ["m_spacing", "van_es"])
+@pytest.mark.parametrize("method", ["m_spacing", "van_es", "ebrahimi"])
 def test_spacings_default_m_matches_scipy_heuristic(method):
     """The default m uses floor(sqrt(N) + 0.5) and matches explicit m=3 for N=10."""
     default_est = SpacingsEntropyEstimator(DATA, method=method)
     explicit_est = SpacingsEntropyEstimator(DATA, method=method, m=3)
     assert default_est.result() == pytest.approx(explicit_est.result())
-
-
-@pytest.mark.parametrize("n", [20, 50])
-def test_spacings_van_es_matches_scipy(n):
-    """The van Es variant matches SciPy's differential entropy."""
-    data = np.random.default_rng(42).normal(size=n)
-    m = int(np.floor(np.sqrt(n) + 0.5))
-    result = SpacingsEntropyEstimator(data, method="van_es", m=m).result()
-    expected = differential_entropy(data, window_length=m, method="van es")
-    assert result == pytest.approx(expected)
 
 
 def test_spacings_default_method_is_m_spacing():
@@ -65,7 +56,19 @@ def test_spacings_default_method_is_m_spacing():
     assert est.result() == pytest.approx(EXPECTED["m_spacing"])
 
 
-@pytest.mark.parametrize("method", ["spacing1", "m_spacing", "van_es"])
+@pytest.mark.parametrize("method", ["van_es", "ebrahimi"])
+@pytest.mark.parametrize("n", [20, 50])
+def test_spacings_matches_scipy(method, n):
+    """van Es and Ebrahimi variants match SciPy's differential entropy."""
+    data = np.random.default_rng(42).normal(size=n)
+    m = int(np.floor(np.sqrt(n) + 0.5))
+    result = SpacingsEntropyEstimator(data, method=method, m=m).result()
+    scipy_method = "van es" if method == "van_es" else method
+    expected = differential_entropy(data, window_length=m, method=scipy_method)
+    assert result == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("method", ["spacing1", "m_spacing", "van_es", "ebrahimi"])
 def test_spacings_order_invariant(method):
     """Sorting means the result does not depend on the input order."""
     m = None if method == "spacing1" else 3
@@ -75,7 +78,7 @@ def test_spacings_order_invariant(method):
     assert est_original.result() == pytest.approx(est_shuffled.result())
 
 
-@pytest.mark.parametrize("method", ["spacing1", "m_spacing", "van_es"])
+@pytest.mark.parametrize("method", ["spacing1", "m_spacing", "van_es", "ebrahimi"])
 def test_spacings_returns_neg_inf_for_zero_spacing(method, caplog):
     """Duplicate values produce a zero spacing and a -inf entropy estimate."""
     data = [0.1, 0.2, 0.2, 0.2, 0.8]
@@ -85,7 +88,7 @@ def test_spacings_returns_neg_inf_for_zero_spacing(method, caplog):
     assert "Zero spacing encountered" in caplog.text
 
 
-@pytest.mark.parametrize("method", ["spacing1", "m_spacing", "van_es"])
+@pytest.mark.parametrize("method", ["spacing1", "m_spacing", "van_es", "ebrahimi"])
 def test_spacings_functional_and_class_api(method):
     """Both the functional and estimator APIs work for every variant."""
     m = None if method == "spacing1" else 3
@@ -107,7 +110,7 @@ def test_spacings_invalid_method(method):
 
 
 @pytest.mark.parametrize("m", [0, -1, 1.5, True, False, "3"])
-@pytest.mark.parametrize("method", ["spacing1", "m_spacing", "van_es"])
+@pytest.mark.parametrize("method", ["m_spacing", "van_es", "ebrahimi"])
 def test_spacings_invalid_m(method, m):
     """Invalid spacing orders raise a ValueError."""
     with pytest.raises(ValueError, match="m must be"):
@@ -131,9 +134,25 @@ def test_spacings_invalid_large_m(method, m):
         SpacingsEntropyEstimator(DATA, method=method, m=m)
 
 
+@pytest.mark.parametrize("m", [5, 6])
+def test_spacings_ebrahimi_invalid_large_m(m):
+    """Ebrahimi requires 2 * m < N."""
+    with pytest.raises(ValueError, match="2 \\* m < N"):
+        SpacingsEntropyEstimator(DATA, method="ebrahimi", m=m)
+
+
+def test_spacings_ebrahimi_small_sample():
+    """Ebrahimi requires enough samples for a valid default m."""
+    with pytest.raises(ValueError, match="2 \\* m < N"):
+        SpacingsEntropyEstimator([0.1, 0.2, 0.3, 0.4], method="ebrahimi")
+    assert np.isfinite(
+        SpacingsEntropyEstimator([0.1, 0.2, 0.3, 0.4], method="ebrahimi", m=1).result()
+    )
+
+
 def test_spacings_small_samples():
     """Spacing estimators need at least two samples."""
-    for method in ["spacing1", "m_spacing", "van_es"]:
+    for method in ["spacing1", "m_spacing", "van_es", "ebrahimi"]:
         with pytest.raises(ValueError):
             SpacingsEntropyEstimator([0.5], method=method)
     assert np.isfinite(SpacingsEntropyEstimator([0.5, 1.5], method="spacing1").result())
