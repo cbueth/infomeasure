@@ -137,21 +137,14 @@ class SpacingsEntropyEstimator(EntropyEstimator):
         self.method = method.lower()
 
         for var in self.data:
-            if isinstance(var, ndarray):
-                if var.ndim != 1:
+            marginals = var if isinstance(var, tuple) else (var,)
+            for marginal in marginals:
+                if marginal.ndim != 1:
                     raise TypeError(
                         "Spacings entropy only supports one-dimensional data."
                     )
-                if not isfinite(var).all():
+                if not isfinite(marginal).all():
                     raise ValueError("Spacings entropy requires finite input data.")
-            elif isinstance(var, tuple):
-                for marginal in var:
-                    if marginal.ndim != 1:
-                        raise TypeError(
-                            "Spacings entropy only supports one-dimensional data."
-                        )
-                    if not isfinite(marginal).all():
-                        raise ValueError("Spacings entropy requires finite input data.")
 
         if m is not None:
             m = _validate_m(m)
