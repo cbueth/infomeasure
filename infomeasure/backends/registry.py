@@ -20,6 +20,7 @@ def load_adapters():
         discrete_mi_cmi,
         discrete_te_cte,
         kernel_entropy,
+        kernel_mi_cmi,
         ordinal_entropy,
     )
 
@@ -27,6 +28,7 @@ def load_adapters():
     # particular, cross-entropy shares estimator classes with simple entropy.
     discrete_cross_entropy.register()
     kernel_entropy.register()
+    kernel_mi_cmi.register()
     ordinal_entropy.register()
     discrete_mi_cmi.register()
     discrete_te_cte.register()

@@ -93,9 +93,11 @@ def _shape_rejection(measure: str) -> DescriptorRejection:
     )
 
 
-def _bandwidth_scale_rejection(kernel: str) -> DescriptorRejection:
+def _bandwidth_scale_rejection(
+    kernel: str, measure: str = "kernel entropy"
+) -> DescriptorRejection:
     return _policy_rejection(
-        "Native kernel entropy does not support finite bandwidth values whose "
+        f"Native {measure} does not support finite bandwidth values whose "
         f"{kernel} kernel scale underflows or overflows."
     )
 
@@ -128,7 +130,9 @@ def _validate_kernel_cross_entropy(estimator):
     return validate_supported_base(estimator.base, measure="kernel cross-entropy")
 
 
-def _parse_bandwidth(bandwidth) -> tuple[float | None, DescriptorRejection | None]:
+def _parse_bandwidth(
+    bandwidth, measure: str = "kernel entropy"
+) -> tuple[float | None, DescriptorRejection | None]:
     """Validate bandwidth with Python precedence and range fallback policy.
 
     Non-number, bool and non-positive values raise the Python reference
@@ -150,11 +154,11 @@ def _parse_bandwidth(bandwidth) -> tuple[float | None, DescriptorRejection | Non
         value = float(bandwidth)
     except OverflowError:
         return None, _policy_rejection(
-            "Native kernel entropy cannot represent this bandwidth in f64."
+            f"Native {measure} cannot represent this bandwidth in f64."
         )
     if not isfinite(value):
         return None, _policy_rejection(
-            "Native kernel entropy does not support non-finite bandwidth values."
+            f"Native {measure} does not support non-finite bandwidth values."
         )
     return value, None
 
@@ -215,13 +219,14 @@ def _worker_request(estimator) -> int | None:
 
 def _worker_policy_request(
     estimator,
+    measure: str = "kernel entropy",
 ) -> tuple[int | None, DescriptorRejection | None]:
     requested = getattr(estimator, "_requested_workers", None)
     value, issue = _worker_mapping(requested)
     if issue is None:
         return value, None
     return None, _policy_rejection(
-        "Native kernel entropy does not support this worker request."
+        f"Native {measure} does not support this worker request."
     )
 
 
@@ -281,6 +286,7 @@ def _extreme_bandwidth_rejection(
     kernel: str,
     dimension: int,
     rows: int,
+    measure: str = "kernel entropy",
 ) -> DescriptorRejection | None:
     """Reject finite bandwidths whose core scale underflows or overflows.
 
@@ -294,22 +300,22 @@ def _extreme_bandwidth_rejection(
         if kernel == "box":
             volume = bandwidth**dimension
             if not isfinite(volume) or volume < _MIN_NORMAL:
-                return _bandwidth_scale_rejection(kernel)
+                return _bandwidth_scale_rejection(kernel, measure)
             n_volume = volume * rows
             if not isfinite(n_volume) or n_volume < _MIN_NORMAL:
-                return _bandwidth_scale_rejection(kernel)
+                return _bandwidth_scale_rejection(kernel, measure)
             return None
         squared = bandwidth**2
         if not isfinite(squared) or squared < _MIN_NORMAL:
-            return _bandwidth_scale_rejection(kernel)
+            return _bandwidth_scale_rejection(kernel, measure)
         volume = bandwidth**dimension
         if not isfinite(volume) or volume < _MIN_NORMAL:
-            return _bandwidth_scale_rejection(kernel)
+            return _bandwidth_scale_rejection(kernel, measure)
         normalization = (2.0 * math_pi) ** (dimension / 2.0) * volume
         if not isfinite(normalization) or normalization < _MIN_NORMAL:
-            return _bandwidth_scale_rejection(kernel)
+            return _bandwidth_scale_rejection(kernel, measure)
     except OverflowError:
-        return _bandwidth_scale_rejection(kernel)
+        return _bandwidth_scale_rejection(kernel, measure)
     return None
 
 
