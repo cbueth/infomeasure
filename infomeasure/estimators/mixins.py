@@ -157,17 +157,21 @@ class StatisticalTestingMixin(RandomGeneratorMixin):
         recompute the noisy observed value from the advancing RNG stream.
         """
         with backend("python"):
-            method, n_tests, test_values = self._statistical_test(
-                method, n_tests, block_len=block_len, min_tests=2
-            )
-            observed_value = self._python_observed_value()
-            # Make a test result
-            return self._statistical_test_result(
-                observed_value=observed_value,
-                test_values=test_values,
-                n_tests=n_tests,
-                method=method,
-            )
+            local_snapshot = self._local.snapshot()
+            try:
+                method, n_tests, test_values = self._statistical_test(
+                    method, n_tests, block_len=block_len, min_tests=2
+                )
+                observed_value = self._python_observed_value()
+                # Make a test result
+                return self._statistical_test_result(
+                    observed_value=observed_value,
+                    test_values=test_values,
+                    n_tests=n_tests,
+                    method=method,
+                )
+            finally:
+                self._local.restore(local_snapshot)
 
     def _python_observed_value(self):
         """Return the observed value on Python without mutating caches.
@@ -180,11 +184,13 @@ class StatisticalTestingMixin(RandomGeneratorMixin):
         if self.backend_used == "python" and self.res_global is not None:
             return self.res_global
         cached = (self.res_global, self.res_local, self.backend_used)
+        local_snapshot = self._local.snapshot()
         try:
             self.calculate()
             return self.res_global
         finally:
             self.res_global, self.res_local, self.backend_used = cached
+            self._local.restore(local_snapshot)
 
     def _statistical_test(self, method, n_tests, block_len=None, min_tests=1):
         with backend("python"):

@@ -55,6 +55,14 @@ class _LocalHandle:
     def complete(self) -> None:
         self.reset()
 
+    def snapshot(self):
+        """Return a restorable snapshot of the lazy-local handle fields."""
+        return (self.loader, self.state, self.unavailable_error)
+
+    def restore(self, snapshot) -> None:
+        """Restore fields captured by :meth:`snapshot`."""
+        self.loader, self.state, self.unavailable_error = snapshot
+
 
 class Estimator(Generic[EstimatorType], ABC):
     """Abstract base class for all measure estimators.
