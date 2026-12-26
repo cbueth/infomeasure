@@ -51,6 +51,7 @@ from infomeasure.backends.descriptors import (
 )
 from infomeasure.backends.models import LocalResult, NOT_APPLICABLE, ResultRequest
 from infomeasure.backends.preparation import prepare_continuous_variable
+from infomeasure.estimators.entropy import kernel as kernel_estimator_module
 from infomeasure.estimators.entropy.kernel import KernelEntropyEstimator
 from infomeasure.utils.exceptions import (
     BackendUnavailableError,
@@ -3113,6 +3114,226 @@ def test_native_kernel_gaussian_extreme_large_scale_cross_parity(
             value = estimator.global_val()
         assert estimator.backend_used == "rust"
         assert_allclose(value, expected_python, rtol=1e-9, atol=1e-10, equal_nan=True)
+
+
+# --- Patch coverage: adapter defensive branches and data context edges ----
+
+
+def test_adapter_raw_data_falls_back_without_native_getter():
+    estimator = SimpleNamespace(data=(DATA,))
+    assert adapter._raw_data(estimator) is estimator.data
+    no_getter = SimpleNamespace(_native_raw_inputs=None, data=(OTHER,))
+    assert adapter._raw_data(no_getter) is no_getter.data
+
+
+def test_adapter_bandwidth_and_worker_handle_issubdtype_type_error(monkeypatch):
+    def raise_type_error(*args):
+        raise TypeError("unsupported dtype-like value")
+
+    monkeypatch.setattr(adapter, "issubdtype", raise_type_error)
+    with pytest.raises(ValueError, match="The bandwidth must be a positive number."):
+        adapter._parse_bandwidth(1.0)
+    assert adapter._worker_mapping(1.0) == (None, "unsupported workers=1.0")
+    with pytest.raises(
+        ValueError, match="worker count must be -1 or a positive integer"
+    ):
+        adapter._worker_request(SimpleNamespace(_requested_workers=1.0))
+
+
+def test_adapter_worker_bad_integer_conversion_branch(monkeypatch):
+    class BadInteger:
+        def __int__(self):
+            raise ValueError("cannot convert")
+
+    monkeypatch.setattr(adapter, "issubdtype", lambda *args: True)
+    requested = BadInteger()
+    value, issue = adapter._worker_mapping(requested)
+    assert value is None
+    assert issue.startswith("unsupported workers=")
+    with pytest.raises(
+        ValueError, match="worker count must be -1 or a positive integer"
+    ):
+        adapter._worker_request(SimpleNamespace(_requested_workers=requested))
+    with pytest.raises(
+        ValueError, match="worker count must be -1 or a positive integer"
+    ):
+        adapter._worker_request(SimpleNamespace(_requested_workers=adapter.maxsize + 1))
+
+
+def test_adapter_raw_columns_and_empty_tuple_helpers():
+    assert adapter._raw_columns([1.0, 2.0]) is None
+    assert adapter._raw_columns(array(1.0)) is None
+    assert adapter._raw_columns(DATA) == 1
+    assert adapter._raw_columns(MATRIX_2) == 2
+    assert adapter._raw_columns(None) is None
+    with pytest.raises(ValueError, match="kernel estimator requires non-empty data"):
+        adapter._raise_if_empty_entropy((array([], dtype=float64),))
+    adapter._raise_if_empty_entropy((DATA,))
+    adapter._raise_if_empty_entropy(DATA)
+
+
+def test_adapter_extreme_bandwidth_gaussian_volume_and_normalization_branches():
+    assert isinstance(
+        adapter._extreme_bandwidth_rejection(1e-100, "gaussian", 4, 5),
+        DescriptorRejection,
+    )
+    assert isinstance(
+        adapter._extreme_bandwidth_rejection(1e77, "gaussian", 4, 5),
+        DescriptorRejection,
+    )
+    assert adapter._extreme_bandwidth_rejection(0.5, "box", 2, 12) is None
+    assert adapter._extreme_bandwidth_rejection(0.5, "gaussian", 2, 12) is None
+
+
+def test_adapter_first_descriptor_rejection_prefers_hard_and_keeps_soft():
+    soft = DescriptorRejection("soft", "soft warning")
+    hard = DescriptorRejection("hard", None, hard=True)
+    assert adapter._first_descriptor_rejection(()) is None
+    assert adapter._first_descriptor_rejection((soft,)) is soft
+    assert adapter._first_descriptor_rejection((soft, hard)) is hard
+    assert adapter._first_descriptor_rejection((hard, soft)) is hard
+
+
+def test_adapter_cross_prepare_rejects_descriptor_column_mismatch():
+    first = array([0.1, 0.5, -0.2, 0.8, 0.3, 0.6, 0.9, 0.0], dtype=float64)
+    second = array([0.2, 0.4, 0.1, 0.7, 0.5, 0.3, 0.8, 0.6], dtype=float64)
+    query = array([0.0, 0.4, 0.9, 0.2, 0.7, 0.5, 0.1, 0.8], dtype=float64)
+    estimator = SimpleNamespace(
+        base="e",
+        bandwidth=0.5,
+        kernel="box",
+        _requested_workers=1,
+        _native_raw_inputs=lambda: ((first, second), query),
+    )
+    with pytest.raises(
+        ValueError,
+        match="The data and at must have the same number of dimensions.",
+    ):
+        adapter._prepare_kernel_cross_entropy(estimator)
+
+
+def test_kernel_snapshot_lookup_defensive_shape_branches():
+    view_first = array([[1.0], [2.0]], dtype=float64)
+    view_second = array([[3.0], [4.0]], dtype=float64)
+    raw_first = array([1.0, 2.0], dtype=float64)
+    raw_second = array([3.0, 4.0], dtype=float64)
+    assert kernel_estimator_module._snapshot_raw_lookup((view_first,), (raw_first,))
+    assert kernel_estimator_module._snapshot_raw_lookup((view_first,), (None,)) == {}
+    assert kernel_estimator_module._snapshot_raw_lookup((object(),), (object(),)) == {}
+    lookup = kernel_estimator_module._snapshot_raw_lookup(
+        ((view_first, view_second),), ((raw_first,),)
+    )
+    assert (
+        lookup[kernel_estimator_module._ndarray_metadata_key(view_first)] is raw_first
+    )
+    assert kernel_estimator_module._snapshot_raw_lookup(None, None) == {}
+    lookup = kernel_estimator_module._snapshot_raw_lookup(
+        (view_first, view_second), (raw_first,)
+    )
+    assert (
+        lookup[kernel_estimator_module._ndarray_metadata_key(view_first)] is raw_first
+    )
+
+
+@pytest.mark.parametrize(
+    "assign",
+    [
+        lambda estimator: setattr(
+            estimator,
+            "data",
+            (
+                array([[0.1], [0.5], [0.2], [0.7]], dtype=float64),
+                array([[0.2], [0.6], [0.1], [0.8]], dtype=float64),
+                array([[0.3], [0.4], [0.5], [0.6]], dtype=float64),
+            ),
+        ),
+        lambda estimator: setattr(estimator, "data", ((),)),
+        lambda estimator: setattr(
+            estimator, "data", ([array([[0.1], [0.5], [0.2], [0.7]])],)
+        ),
+        lambda estimator: setattr(
+            estimator,
+            "data",
+            ((array([[0.1], [0.5], [0.2], [0.7]]), array([0.2, 0.6, 0.1])),),
+        ),
+        lambda estimator: setattr(
+            estimator,
+            "data",
+            ((array([[0.1], [0.5], [0.2], [0.7]]), [0.2, 0.6, 0.1, 0.8]),),
+        ),
+    ],
+    ids=[
+        "three-variables",
+        "empty-tuple-joint",
+        "non-tuple-variable",
+        "joint-1d-component",
+        "joint-list-component",
+    ],
+)
+def test_kernel_context_invalid_assignments_fall_back(require_native, assign):
+    python_estimator, python_value, python_error = _assigned_estimator_outcome(
+        assign, "python"
+    )
+    auto_estimator, auto_value, auto_error = _assigned_estimator_outcome(assign, "auto")
+    if python_error is not None:
+        assert auto_error == python_error
+    else:
+        assert auto_error is None
+        assert auto_estimator.backend_used == "python"
+        assert auto_value == pytest.approx(python_value)
+    with (
+        warnings.catch_warnings(),
+        im.backend("rust"),
+        pytest.raises(UnsupportedBackendOperationError),
+    ):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        estimator = im.estimator(
+            DATA[:8],
+            measure="h",
+            approach="kernel",
+            bandwidth=0.5,
+            kernel="box",
+        )
+        assign(estimator)
+        estimator.global_val()
+
+
+@pytest.mark.parametrize("swap", [False, True], ids=["p-1d", "q-1d"])
+def test_kernel_cross_invalid_1d_array_assignment_falls_back(require_native, swap):
+    invalid = array([0.1, 0.5, 0.2, 0.7, 0.3, 0.6, 0.9, 0.0], dtype=float64)
+    existing = array(
+        [[0.0], [0.5], [1.0], [0.3], [-0.4], [0.7], [1.4], [0.1]],
+        dtype=float64,
+    )
+    if swap:
+        assign = lambda estimator: setattr(estimator, "data", (existing, invalid))
+    else:
+        assign = lambda estimator: setattr(estimator, "data", (invalid, existing))
+    python_estimator, _, python_error = _assigned_estimator_outcome(
+        assign, "python", measure="cross_entropy"
+    )
+    auto_estimator, _, auto_error = _assigned_estimator_outcome(
+        assign, "auto", measure="cross_entropy"
+    )
+    assert python_error is not None
+    assert auto_error == python_error
+    assert auto_estimator is None
+    with (
+        warnings.catch_warnings(),
+        im.backend("rust"),
+        pytest.raises(UnsupportedBackendOperationError),
+    ):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        estimator = im.estimator(
+            P_CROSS,
+            Q_CROSS,
+            measure="cross_entropy",
+            approach="kernel",
+            bandwidth=0.5,
+            kernel="box",
+        )
+        assign(estimator)
+        estimator.global_val()
 
 
 # --- Pure Python behavior remains the reference ---------------------------
