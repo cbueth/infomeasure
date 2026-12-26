@@ -35,6 +35,7 @@ entropy_estimators = {
     "renyi": "infomeasure.estimators.entropy.renyi.RenyiEntropyEstimator",
     "shrink": "infomeasure.estimators.entropy.shrink.ShrinkEntropyEstimator",
     "js": "infomeasure.estimators.entropy.shrink.ShrinkEntropyEstimator",
+    "spacings": "infomeasure.estimators.entropy.spacings.SpacingsEntropyEstimator",
     "ordinal": "infomeasure.estimators.entropy.ordinal.OrdinalEntropyEstimator",
     "symbolic": "infomeasure.estimators.entropy.ordinal.OrdinalEntropyEstimator",
     "permutation": "infomeasure.estimators.entropy.ordinal.OrdinalEntropyEstimator",
@@ -342,8 +343,9 @@ def entropy(*data, approach: str, **kwargs: any):
     12. [``ordinal``, ``symbolic``, ``permutation``]: :func:`Ordinal / Permutation entropy estimator. <infomeasure.estimators.entropy.ordinal.OrdinalEntropyEstimator>`
     13. ``renyi``: :func:`Renyi entropy estimator. <infomeasure.estimators.entropy.renyi.RenyiEntropyEstimator>`
     14. [``shrink``, ``js``]: :func:`Shrinkage (James-Stein) entropy estimator. <infomeasure.estimators.entropy.shrink.ShrinkEntropyEstimator>`
-    15. ``tsallis``: :func:`Tsallis entropy estimator. <infomeasure.estimators.entropy.tsallis.TsallisEntropyEstimator>`
-    16. ``zhang``: :func:`Zhang entropy estimator. <infomeasure.estimators.entropy.zhang.ZhangEntropyEstimator>`
+    15. ``spacings``: :func:`Spacings-family entropy estimator. <infomeasure.estimators.entropy.spacings.SpacingsEntropyEstimator>`
+    16. ``tsallis``: :func:`Tsallis entropy estimator. <infomeasure.estimators.entropy.tsallis.TsallisEntropyEstimator>`
+    17. ``zhang``: :func:`Zhang entropy estimator. <infomeasure.estimators.entropy.zhang.ZhangEntropyEstimator>`
 
 
     For the discrete Shannon entropy this is

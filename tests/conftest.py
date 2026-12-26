@@ -72,6 +72,10 @@ ENTROPY_APPROACHES = {
         "functional_str": ["shrink", "js"],
         "needed_kwargs": {},
     },
+    "SpacingsEntropyEstimator": {
+        "functional_str": ["spacings"],
+        "needed_kwargs": {},
+    },
     "TsallisEntropyEstimator": {
         "functional_str": ["tsallis"],
         "needed_kwargs": {"q": 2.0},
