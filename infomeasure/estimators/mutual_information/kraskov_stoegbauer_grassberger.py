@@ -252,8 +252,8 @@ class KSGCMIEstimator(BaseKSGMIEstimator, ConditionalMutualInformationEstimator)
     k : int
         The number of nearest neighbors to consider.
     noise_level : float
-        The standard deviation of the Gaussian noise to add to the data to avoid
-        issues with zero distances.
+        The standard deviation of the Gaussian noise to add once to each data
+        array and the conditional data to avoid issues with zero distances.
     minkowski_p : float, :math:`1 \leq p \leq \infty`
         The power parameter for the Minkowski metric.
         Default is np.inf for maximum norm. Use 2 for Euclidean distance.
@@ -278,12 +278,11 @@ class KSGCMIEstimator(BaseKSGMIEstimator, ConditionalMutualInformationEstimator)
         data = [var.astype(float).copy() for var in self.data]
         cond = self.cond.astype(float).copy()
 
-        # Add Gaussian noise to the data if the flag is set
+        # Add Gaussian noise once to each data array and the conditional data
         if self.noise_level and self.noise_level != 0:
-            for j in range(len(data[0])):
-                for i in range(len(data)):
-                    data[i][j] += self.rng.normal(0, self.noise_level, data[i][j].shape)
-                cond += self.rng.normal(0, self.noise_level, cond.shape)
+            for i in range(len(data)):
+                data[i] += self.rng.normal(0, self.noise_level, data[i].shape)
+            cond += self.rng.normal(0, self.noise_level, cond.shape)
 
         # Stack the X, Y, and Z data to form joint observations
         data_joint = column_stack((*data, cond))
