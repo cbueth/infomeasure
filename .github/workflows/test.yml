@@ -58,6 +58,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust -> target
+          # Invalidate caches built before portable OpenBLAS settings.
+          key: openblas-generic-v1
 
       - name: Install Linux build dependencies
         run: |
@@ -65,6 +67,12 @@ jobs:
           sudo apt-get install -y pkg-config
 
       - name: Build pure and native wheels
+        env:
+          # Wheel artifacts may run on test runners with a different CPU than
+          # this build runner. Use portable OpenBLAS kernels with runtime
+          # dispatch instead of host CPU auto-detection.
+          OPENBLAS_TARGET: GENERIC
+          OPENBLAS_DYNAMIC_ARCH: "1"
         run: |
           uv python install 3.12
           uv build --wheel --python 3.12 --out-dir dist/pure
