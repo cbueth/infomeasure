@@ -28,27 +28,12 @@ def _ndarray_metadata_key(value):
 
 def _snapshot_raw_lookup(snapshot, raw):
     """Map every snapshot ndarray view metadata key to its raw input."""
-    lookup = {}
-
-    def visit(snapshot_item, raw_item):
-        if isinstance(snapshot_item, ndarray):
-            if isinstance(raw_item, ndarray):
-                lookup[_ndarray_metadata_key(snapshot_item)] = raw_item
-            return
-        if isinstance(snapshot_item, (tuple, list)):
-            raw_items = raw_item if isinstance(raw_item, (tuple, list)) else ()
-            for index, item in enumerate(snapshot_item):
-                if index < len(raw_items):
-                    visit(item, raw_items[index])
-
-    if isinstance(snapshot, (tuple, list)):
-        raw_items = raw if isinstance(raw, (tuple, list)) else ()
-        for index, item in enumerate(snapshot):
-            if index < len(raw_items):
-                visit(item, raw_items[index])
-    else:
-        visit(snapshot, raw)
-    return lookup
+    snapshot_items = snapshot if isinstance(snapshot, (tuple, list)) else (snapshot,)
+    raw_items = raw if isinstance(raw, (tuple, list)) else (raw,)
+    return {
+        _ndarray_metadata_key(snapshot_item): raw_item
+        for snapshot_item, raw_item in zip(snapshot_items, raw_items)
+    }
 
 
 class BaseKernelMIEstimator(WorkersMixin, ABC):
@@ -212,8 +197,6 @@ class BaseKernelMIEstimator(WorkersMixin, ABC):
                 return None
             raw_value = lookup.get(_ndarray_metadata_key(value), _MISSING_DATA)
             if raw_value is not _MISSING_DATA:
-                if not isinstance(raw_value, ndarray):
-                    return None
                 mapped.append(raw_value)
                 continue
             if value.ndim == 2:
@@ -242,7 +225,7 @@ class BaseKernelMIEstimator(WorkersMixin, ABC):
         lookup = _snapshot_raw_lookup(snapshot, raw)
         raw_value = lookup.get(_ndarray_metadata_key(current), _MISSING_DATA)
         if raw_value is not _MISSING_DATA:
-            return raw_value if isinstance(raw_value, ndarray) else None
+            return raw_value
         if current.ndim == 2:
             return current
         return None

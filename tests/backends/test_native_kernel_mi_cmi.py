@@ -353,6 +353,23 @@ def test_adapter_prepare_rejections_and_error_precedence():
     assert rejection.hard is True
 
 
+def test_adapter_raw_data_and_cond_fall_back_without_native_getters():
+    estimator = SimpleNamespace(data=(DATA_X, DATA_Y), cond=DATA_Z)
+    assert adapter._raw_data(estimator) is estimator.data
+    assert adapter._raw_cond(estimator) is estimator.cond
+    no_getters = SimpleNamespace(
+        _native_raw_inputs=None,
+        _native_cond_input=None,
+        data=(DATA_Y, DATA_X),
+        cond=DATA_X,
+    )
+    assert adapter._raw_data(no_getters) is no_getters.data
+    assert adapter._raw_cond(no_getters) is no_getters.cond
+    missing = SimpleNamespace()
+    assert adapter._raw_data(missing) is None
+    assert adapter._raw_cond(missing) is None
+
+
 # --- Real native capabilities and direct ABI ------------------------------
 
 
@@ -1302,6 +1319,22 @@ def _assigned_outcome(assign, backend, *, measure="mi", data=None, cond=None, **
             ),
             False,
         ),
+        (
+            lambda estimator: setattr(
+                estimator,
+                "data",
+                (DATA_X.copy()[:, None], "not an array"),
+            ),
+            False,
+        ),
+        (
+            lambda estimator: setattr(
+                estimator,
+                "data",
+                (DATA_X.copy(), DATA_Y.copy()),
+            ),
+            False,
+        ),
     ],
     ids=[
         "new-2d-valid",
@@ -1309,6 +1342,8 @@ def _assigned_outcome(assign, backend, *, measure="mi", data=None, cond=None, **
         "bare-ndarray",
         "one-variable",
         "row-mismatch",
+        "non-array-entry",
+        "new-1d",
     ],
 )
 def test_kernel_mi_cmi_data_reassignment_auto_matches_python(
@@ -1350,6 +1385,21 @@ def test_kernel_mi_cmi_data_reassignment_auto_matches_python(
         )
         assign(estimator)
         estimator.global_val()
+
+
+@pytest.mark.parametrize("measure", ["mi", "cmi"])
+def test_kernel_mi_cmi_native_raw_inputs_reject_non_array_entry(measure):
+    estimator = im.estimator(
+        DATA_X[:8],
+        DATA_Y[:8],
+        measure=measure,
+        approach="kernel",
+        cond=DATA_Z[:8] if measure == "cmi" else None,
+        bandwidth=0.5,
+        kernel="box",
+    )
+    estimator.data = (estimator.data[0], "not an array")
+    assert estimator._native_raw_inputs() is None
 
 
 @pytest.mark.parametrize(
