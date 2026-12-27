@@ -637,6 +637,10 @@ class FakeLazyNative(_FakeNativeBase):
         "mi.kernel.local",
         "cmi.kernel.global",
         "cmi.kernel.local",
+        "te.kernel.global",
+        "te.kernel.local",
+        "cte.kernel.global",
+        "cte.kernel.local",
         "entropy.ordinal.global",
         "entropy.ordinal.local",
         "cross_entropy.ordinal.global",
@@ -687,6 +691,12 @@ class FakeLazyNative(_FakeNativeBase):
         self.kernel_cmi_local_calls = 0
         self.kernel_mi_args = None
         self.kernel_cmi_args = None
+        self.kernel_te_global_calls = 0
+        self.kernel_te_local_calls = 0
+        self.kernel_cte_global_calls = 0
+        self.kernel_cte_local_calls = 0
+        self.kernel_te_args = None
+        self.kernel_cte_args = None
         self.ordinal_global_calls = 0
         self.ordinal_local_calls = 0
         self.ordinal_cross_global_calls = 0
@@ -1209,4 +1219,169 @@ class FakeLazyNative(_FakeNativeBase):
         matrices = [self._kernel_matrix(group) for group in series_args]
         cond_matrix = self._kernel_matrix(cond_args)
         local = self._kernel_cmi_local(matrices, cond_matrix, bandwidth, kernel)
+        return self._write_scaled_local(local_address, list(local), scale)
+
+    def _kernel_te_cte_local(
+        self,
+        source_matrix,
+        dest_matrix,
+        cond_matrix,
+        src_hist_len,
+        dest_hist_len,
+        cond_hist_len,
+        step_size,
+        bandwidth,
+        kernel,
+    ):
+        import numpy as np
+        from infomeasure.estimators.utils.te_slicing import (
+            cte_observations,
+            te_observations,
+        )
+
+        source = np.asarray(source_matrix, dtype=float)
+        dest = np.asarray(dest_matrix, dtype=float)
+        if cond_matrix is None:
+            spaces = te_observations(
+                source,
+                dest,
+                src_hist_len=src_hist_len,
+                dest_hist_len=dest_hist_len,
+                step_size=step_size,
+            )
+        else:
+            cond = np.asarray(cond_matrix, dtype=float)
+            spaces = cte_observations(
+                source,
+                dest,
+                cond,
+                src_hist_len=src_hist_len,
+                dest_hist_len=dest_hist_len,
+                cond_hist_len=cond_hist_len,
+                step_size=step_size,
+            )
+        joint, past, marginal_1, marginal_2 = spaces
+        p_joint = self._kernel_density(joint, bandwidth, kernel)
+        p_past = self._kernel_density(past, bandwidth, kernel)
+        p_marginal_1 = self._kernel_density(marginal_1, bandwidth, kernel)
+        p_marginal_2 = self._kernel_density(marginal_2, bandwidth, kernel)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            local = np.log((p_joint * p_past) / (p_marginal_1 * p_marginal_2))
+        local[~np.isfinite(local)] = 0.0
+        return local
+
+    def kernel_te_global(
+        self,
+        source_args,
+        dest_args,
+        src_hist_len,
+        dest_hist_len,
+        step_size,
+        bandwidth,
+        kernel,
+        workers=None,
+        force_cpu=False,
+    ):
+        self.kernel_te_global_calls += 1
+        self.kernel_te_args = (bandwidth, kernel, workers, force_cpu)
+        local = self._kernel_te_cte_local(
+            self._kernel_matrix(source_args),
+            self._kernel_matrix(dest_args),
+            None,
+            src_hist_len,
+            dest_hist_len,
+            1,
+            step_size,
+            bandwidth,
+            kernel,
+        )
+        return float(sum(local) / len(local))
+
+    def kernel_te_local(
+        self,
+        source_args,
+        dest_args,
+        src_hist_len,
+        dest_hist_len,
+        step_size,
+        bandwidth,
+        kernel,
+        local_address,
+        scale,
+        workers=None,
+        force_cpu=False,
+    ):
+        self.kernel_te_local_calls += 1
+        self.kernel_te_args = (bandwidth, kernel, workers, force_cpu)
+        local = self._kernel_te_cte_local(
+            self._kernel_matrix(source_args),
+            self._kernel_matrix(dest_args),
+            None,
+            src_hist_len,
+            dest_hist_len,
+            1,
+            step_size,
+            bandwidth,
+            kernel,
+        )
+        return self._write_scaled_local(local_address, list(local), scale)
+
+    def kernel_cte_global(
+        self,
+        source_args,
+        dest_args,
+        cond_args,
+        src_hist_len,
+        dest_hist_len,
+        cond_hist_len,
+        step_size,
+        bandwidth,
+        kernel,
+        workers=None,
+        force_cpu=False,
+    ):
+        self.kernel_cte_global_calls += 1
+        self.kernel_cte_args = (bandwidth, kernel, workers, force_cpu)
+        local = self._kernel_te_cte_local(
+            self._kernel_matrix(source_args),
+            self._kernel_matrix(dest_args),
+            self._kernel_matrix(cond_args),
+            src_hist_len,
+            dest_hist_len,
+            cond_hist_len,
+            step_size,
+            bandwidth,
+            kernel,
+        )
+        return float(sum(local) / len(local))
+
+    def kernel_cte_local(
+        self,
+        source_args,
+        dest_args,
+        cond_args,
+        src_hist_len,
+        dest_hist_len,
+        cond_hist_len,
+        step_size,
+        bandwidth,
+        kernel,
+        local_address,
+        scale,
+        workers=None,
+        force_cpu=False,
+    ):
+        self.kernel_cte_local_calls += 1
+        self.kernel_cte_args = (bandwidth, kernel, workers, force_cpu)
+        local = self._kernel_te_cte_local(
+            self._kernel_matrix(source_args),
+            self._kernel_matrix(dest_args),
+            self._kernel_matrix(cond_args),
+            src_hist_len,
+            dest_hist_len,
+            cond_hist_len,
+            step_size,
+            bandwidth,
+            kernel,
+        )
         return self._write_scaled_local(local_address, list(local), scale)

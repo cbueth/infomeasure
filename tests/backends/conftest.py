@@ -40,6 +40,9 @@ class PrepGuard:
         from infomeasure.estimators.mutual_information import (
             kernel as mi_kernel_estimator_module,
         )
+        from infomeasure.estimators.transfer_entropy import (
+            kernel as te_kernel_estimator_module,
+        )
         from infomeasure.estimators.utils import kde as kde_module
         from infomeasure.estimators.utils import ordinal as ordinal_module
         from infomeasure.utils.data import DiscreteData, LazyDiscreteData
@@ -103,6 +106,23 @@ class PrepGuard:
             fail("kde_probability_density_function"),
         )
         monkeypatch.setattr(
+            te_kernel_estimator_module,
+            "te_observations",
+            fail("te_observations"),
+        )
+        monkeypatch.setattr(
+            te_kernel_estimator_module,
+            "cte_observations",
+            fail("cte_observations"),
+        )
+        monkeypatch.setattr(
+            te_kernel_estimator_module,
+            "kde_probability_density_function",
+            fail("kde_probability_density_function"),
+        )
+        monkeypatch.setattr(te_kernel_estimator_module, "isinf", fail("isinf"))
+        monkeypatch.setattr(te_kernel_estimator_module, "isnan", fail("isnan"))
+        monkeypatch.setattr(
             kde_module,
             "kde_probability_density_function",
             fail("kde_probability_density_function"),
@@ -113,6 +133,8 @@ class PrepGuard:
             fail("gaussian_kernel_densities"),
         )
         monkeypatch.setattr(kde_module, "query_chunk", fail("query_chunk"))
+        monkeypatch.setattr(kde_module, "KDTree", fail("KDTree"))
+        monkeypatch.setattr(kde_module, "gaussian_kde", fail("gaussian_kde"))
 
     def assert_clean(self):
         assert self.calls == []

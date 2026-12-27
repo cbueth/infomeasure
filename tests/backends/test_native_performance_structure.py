@@ -23,6 +23,7 @@ from infomeasure.backends import discrete_mi_cmi as mi_cmi_adapter
 from infomeasure.backends import discrete_te_cte as te_cte_adapter
 from infomeasure.backends import kernel_entropy as kernel_adapter
 from infomeasure.backends import kernel_mi_cmi as kernel_mi_cmi_adapter
+from infomeasure.backends import kernel_te_cte as kernel_te_cte_adapter
 from infomeasure.backends import ordinal_entropy as ordinal_adapter
 from infomeasure.backends.descriptors import (
     DescriptorRejection,
@@ -38,6 +39,7 @@ from infomeasure.estimators import mutual_information as mutual_information_modu
 from infomeasure.estimators import transfer_entropy as transfer_entropy_module
 from infomeasure.estimators.mutual_information import discrete as mi_discrete_module
 from infomeasure.estimators.transfer_entropy import discrete as te_discrete_module
+from infomeasure.estimators.transfer_entropy import kernel as te_kernel_module
 from infomeasure.estimators.utils import ordinal as ordinal_utils
 from infomeasure.utils.exceptions import UnsupportedBackendOperationError
 
@@ -405,6 +407,10 @@ def strict_prep_guard(monkeypatch, prep_guard):
             ENTROPY_ESTIMATOR_CLASSES
             + MI_CMI_ESTIMATOR_CLASSES
             + TE_CTE_ESTIMATOR_CLASSES
+            + (
+                te_kernel_module.KernelTEEstimator,
+                te_kernel_module.KernelCTEEstimator,
+            )
         ):
             monkeypatch.setattr(
                 estimator_class,
@@ -428,6 +434,7 @@ def forbid_local_allocation(monkeypatch):
     monkeypatch.setattr(te_cte_adapter, "empty", fail)
     monkeypatch.setattr(kernel_adapter, "empty", fail)
     monkeypatch.setattr(kernel_mi_cmi_adapter, "empty", fail)
+    monkeypatch.setattr(kernel_te_cte_adapter, "empty", fail)
     monkeypatch.setattr(ordinal_adapter, "empty", fail)
 
 
@@ -1570,6 +1577,260 @@ def test_native_ordinal_cross_paths_avoid_prep(
     assert native_spy.count_suffix("_global") == 1
     assert native_spy.count_suffix("_local") == 0
     assert guard.calls == []
+
+
+KERNEL_TE_SOURCE = np.array(
+    [0.1, 0.8, -0.3, 0.5, 1.2, 0.2, -0.6, 0.9, 0.4, -0.1, 0.7, 0.3],
+    dtype=np.float64,
+)
+KERNEL_TE_DEST = np.array(
+    [-0.2, 0.4, 0.1, 0.9, -0.5, 0.8, 0.2, -0.4, 0.7, 0.3, -0.1, 0.6],
+    dtype=np.float64,
+)
+KERNEL_TE_COND = np.array(
+    [0.3, -0.4, 0.6, 0.1, 0.5, -0.2, 0.8, 0.0, -0.5, 0.2, 0.9, -0.3],
+    dtype=np.float64,
+)
+KERNEL_TE_MATRIX_SOURCE = np.column_stack((KERNEL_TE_SOURCE, KERNEL_TE_DEST))
+KERNEL_TE_MATRIX_DEST = np.column_stack((KERNEL_TE_DEST, KERNEL_TE_COND))
+KERNEL_TE_MATRIX_COND = np.column_stack((KERNEL_TE_COND, KERNEL_TE_SOURCE))
+KERNEL_TE_CTE_CASES = (
+    ("te", (KERNEL_TE_SOURCE, KERNEL_TE_DEST), None),
+    ("cte", (KERNEL_TE_SOURCE, KERNEL_TE_DEST), KERNEL_TE_COND),
+    (
+        "te",
+        (KERNEL_TE_MATRIX_SOURCE, KERNEL_TE_MATRIX_DEST),
+        None,
+    ),
+    (
+        "cte",
+        (KERNEL_TE_MATRIX_SOURCE, KERNEL_TE_MATRIX_DEST),
+        KERNEL_TE_MATRIX_COND,
+    ),
+)
+
+
+def _python_kernel_te_cte(measure, data, cond, *, base="e", local=False, **kwargs):
+    extra = {"cond": cond} if measure == "cte" else {}
+    with warnings.catch_warnings(), im.backend("python"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        estimator = im.estimator(
+            *data,
+            measure=measure,
+            approach="kernel",
+            base=base,
+            **extra,
+            **kwargs,
+        )
+        if local:
+            return estimator.global_val(), estimator.local_vals()
+        return estimator.global_val()
+
+
+def _kernel_te_cte_estimator(measure, data, cond, *, base="e", **kwargs):
+    extra = {"cond": cond} if measure == "cte" else {}
+    return im.estimator(
+        *data,
+        measure=measure,
+        approach="kernel",
+        base=base,
+        **extra,
+        **kwargs,
+    )
+
+
+def _exercise_kernel_te_cte_flow(measure, data, cond, kwargs, flow, base="e"):
+    with warnings.catch_warnings(), im.backend("rust"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        estimator = _kernel_te_cte_estimator(measure, data, cond, base=base, **kwargs)
+        if flow == "global":
+            return estimator, estimator.global_val(), None
+        if flow == "local":
+            local_values = estimator.local_vals()
+            return estimator, estimator.res_global, local_values
+        if flow == "local_first":
+            local_values = estimator.local_vals()
+            return estimator, estimator.global_val(), local_values
+        if flow == "global_then_local":
+            global_value = estimator.global_val()
+            local_values = estimator.local_vals()
+            return estimator, global_value, local_values
+    raise ValueError(f"Unknown flow: {flow!r}")
+
+
+@pytest.mark.parametrize("measure", ["te", "cte"])
+@pytest.mark.parametrize("kernel", ["box", "gaussian"])
+def test_native_kernel_te_cte_global_paths_avoid_prep_and_locals(
+    require_native,
+    native_spy,
+    strict_prep_guard,
+    forbid_local_allocation,
+    measure,
+    kernel,
+):
+    cond = KERNEL_TE_COND if measure == "cte" else None
+    data = (KERNEL_TE_SOURCE, KERNEL_TE_DEST)
+    kwargs = dict(bandwidth=0.8, kernel=kernel)
+    expected = _python_kernel_te_cte(measure, data, cond, **kwargs)
+    guard = strict_prep_guard()
+    native_spy.reset()
+
+    estimator, value, _ = _exercise_kernel_te_cte_flow(
+        measure, data, cond, kwargs, "global"
+    )
+
+    assert estimator.backend_used == "rust"
+    assert_allclose(value, expected, rtol=1e-9, atol=1e-10)
+    assert estimator.res_local is None
+    assert native_spy.count_suffix("_global") == 1
+    assert native_spy.count_suffix("_local") == 0
+    assert guard.calls == []
+
+    repeated = estimator.global_val()
+    assert_allclose(repeated, value, rtol=1e-9, atol=1e-10)
+    assert native_spy.count_suffix("_global") == 1
+    assert native_spy.count_suffix("_local") == 0
+    assert guard.calls == []
+
+
+@pytest.mark.parametrize("measure", ["te", "cte"])
+@pytest.mark.parametrize("kernel", ["box", "gaussian"])
+@pytest.mark.parametrize(
+    "intent,expected_global_calls,expected_local_calls", LOCAL_INTENT_EXPECTATIONS
+)
+def test_native_kernel_te_cte_local_intents_are_lazy_and_cached(
+    require_native,
+    native_spy,
+    strict_prep_guard,
+    measure,
+    kernel,
+    intent,
+    expected_global_calls,
+    expected_local_calls,
+):
+    cond = KERNEL_TE_COND if measure == "cte" else None
+    data = (KERNEL_TE_SOURCE, KERNEL_TE_DEST)
+    kwargs = dict(bandwidth=0.8, kernel=kernel, base=2)
+    expected_global, expected_local = _python_kernel_te_cte(
+        measure, data, cond, local=True, **kwargs
+    )
+    guard = strict_prep_guard()
+    native_spy.reset()
+
+    estimator, global_value, local_values = _exercise_kernel_te_cte_flow(
+        measure, data, cond, dict(bandwidth=0.8, kernel=kernel), intent, base=2
+    )
+
+    assert estimator.backend_used == "rust"
+    assert_allclose(global_value, expected_global, rtol=1e-9, atol=1e-10)
+    assert_allclose(local_values, expected_local, rtol=1e-9, atol=1e-10)
+    assert local_values.shape == (len(KERNEL_TE_SOURCE) - 1,)
+    assert native_spy.count_suffix("_global") == expected_global_calls
+    assert native_spy.count_suffix("_local") == expected_local_calls
+    assert guard.calls == []
+
+    cached_local = estimator.local_vals()
+    cached_global = estimator.global_val()
+    assert cached_local is local_values
+    assert_allclose(cached_global, global_value, rtol=1e-9, atol=1e-10)
+    assert native_spy.count_suffix("_global") == expected_global_calls
+    assert native_spy.count_suffix("_local") == expected_local_calls
+    assert guard.calls == []
+
+
+@pytest.mark.parametrize("measure", ["te", "cte"])
+@pytest.mark.parametrize("base", ["e", 2, 10])
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {},
+        {"src_hist_len": 2, "dest_hist_len": 2, "cond_hist_len": 2, "step_size": 2},
+    ],
+)
+def test_native_kernel_te_cte_local_first_derives_global_and_shape(
+    require_native,
+    native_spy,
+    strict_prep_guard,
+    measure,
+    base,
+    settings,
+):
+    cond = KERNEL_TE_COND if measure == "cte" else None
+    data = (KERNEL_TE_SOURCE, KERNEL_TE_DEST)
+    kwargs = {"bandwidth": 0.8, "kernel": "box", **settings}
+    expected_global, expected_local = _python_kernel_te_cte(
+        measure, data, cond, base=base, local=True, **kwargs
+    )
+    guard = strict_prep_guard()
+    native_spy.reset()
+
+    estimator, global_value, local_values = _exercise_kernel_te_cte_flow(
+        measure, data, cond, kwargs, "local_first", base=base
+    )
+
+    max_hist = max(
+        settings.get("src_hist_len", 1),
+        settings.get("dest_hist_len", 1),
+        settings.get("cond_hist_len", 1) if measure == "cte" else 1,
+    )
+    step = settings.get("step_size", 1)
+    expected_length = (len(KERNEL_TE_SOURCE) - max_hist * step + step - 1) // step
+    assert estimator.backend_used == "rust"
+    assert local_values.dtype == np.float64
+    assert local_values.shape == (expected_length,)
+    assert native_spy.count_suffix("_global") == 0
+    assert native_spy.count_suffix("_local") == 1
+    assert_allclose(local_values, expected_local, rtol=1e-9, atol=1e-10)
+    assert_allclose(global_value, expected_global, rtol=1e-9, atol=1e-10)
+    assert_allclose(global_value, float(np.mean(local_values)), rtol=1e-12, atol=1e-12)
+    assert guard.calls == []
+
+
+@pytest.mark.parametrize("measure,kernel", [("te", "box"), ("cte", "box")])
+def test_native_kernel_te_cte_multivariate_strided_descriptors_avoid_prep(
+    require_native,
+    native_spy,
+    strict_prep_guard,
+    measure,
+    kernel,
+):
+    cond = KERNEL_TE_COND if measure == "cte" else None
+    data = (KERNEL_TE_MATRIX_SOURCE, KERNEL_TE_MATRIX_DEST)
+    kwargs = {"bandwidth": 1.1, "kernel": kernel}
+    expected_global, expected_local = _python_kernel_te_cte(
+        measure, data, cond, local=True, **kwargs
+    )
+    guard = strict_prep_guard()
+    native_spy.reset()
+    estimator, global_value, local_values = _exercise_kernel_te_cte_flow(
+        measure, data, cond, kwargs, "global_then_local"
+    )
+    assert estimator.backend_used == "rust"
+    assert_allclose(global_value, expected_global, rtol=1e-9, atol=1e-10)
+    assert_allclose(local_values, expected_local, rtol=1e-9, atol=1e-10)
+    assert native_spy.count_suffix("_global") == 1
+    assert native_spy.count_suffix("_local") == 1
+    assert guard.calls == []
+
+
+def test_structural_prep_guard_catches_reintroduced_te_embedding(
+    strict_prep_guard,
+):
+    guard = strict_prep_guard()
+    with pytest.raises(
+        AssertionError, match="unexpected Python preparation call: te_observations"
+    ):
+        te_kernel_module.te_observations(KERNEL_TE_SOURCE, KERNEL_TE_DEST)
+    assert "te_observations" in guard.calls
+    guard.calls.clear()
+    with pytest.raises(
+        AssertionError, match="unexpected Python preparation call: KDTree"
+    ):
+        from infomeasure.estimators.utils import kde as kde_module
+
+        kde_module.KDTree(np.zeros((2, 2)))
+    assert "KDTree" in guard.calls
+    guard.calls.clear()
 
 
 def test_structural_prep_guard_catches_reintroduced_python_symbolization(
