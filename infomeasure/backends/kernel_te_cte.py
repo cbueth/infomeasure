@@ -97,10 +97,6 @@ class _PreparedKernelTE:
         return None
 
     @property
-    def cond(self):
-        return None
-
-    @property
     def rows(self) -> int:
         return self.n
 

@@ -388,6 +388,47 @@ def test_adapter_raw_getters_fall_back_without_native_hooks():
     assert adapter._raw_cond(SimpleNamespace()) is None
 
 
+@pytest.mark.parametrize(
+    "prepare",
+    [adapter._prepare_kernel_te, adapter._prepare_kernel_cte],
+    ids=["te", "cte"],
+)
+def test_adapter_prepare_non_sized_source_not_applicable(prepare):
+    assert prepare(_estimator_kwargs(source=object())) is NOT_APPLICABLE
+
+
+def test_adapter_raw_step_warning_non_comparable_attribute():
+    estimator = _estimator_kwargs(step_size=object())
+    assert adapter._raw_step_warning_condition(estimator, "te") is False
+
+
+@pytest.mark.parametrize(
+    "prepare,kind",
+    [(adapter._prepare_kernel_te, "te"), (adapter._prepare_kernel_cte, "cte")],
+    ids=["te", "cte"],
+)
+def test_adapter_prepare_emits_step_warning(caplog, prepare, kind):
+    needle = _step_warning(kind)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        prepared = prepare(_estimator_kwargs(step_size=2))
+    assert isinstance(prepared, (adapter._PreparedKernelTE, adapter._PreparedKernelCTE))
+    messages = [record.message for record in caplog.records if needle in record.message]
+    assert messages == [needle]
+
+
+def test_adapter_te_noninteger_step_warns_before_positive_error(caplog):
+    needle = TE_STEP_WARNING
+    caplog.clear()
+    with (
+        caplog.at_level(logging.WARNING),
+        pytest.raises(ValueError, match=TE_POSITIVE_ERROR),
+    ):
+        adapter._prepare_kernel_te(_estimator_kwargs(step_size=1.5))
+    messages = [record.message for record in caplog.records if needle in record.message]
+    assert messages == [needle]
+
+
 def test_adapter_prepare_rejections_and_error_precedence():
     issue = adapter._prepare_kernel_te(
         _estimator_kwargs(source=array(["a", "b"] * (N // 2)))
@@ -594,6 +635,32 @@ def test_kernel_cte_raw_capture_cond_snapshot():
     assert estimator._native_cond_input() is None
     del estimator.cond
     assert estimator._native_cond_input() is None
+
+
+def test_kernel_te_private_snapshot_and_raw_fallback():
+    with warnings.catch_warnings(), im.backend("python"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        estimator = im.estimator(
+            SOURCE,
+            DEST,
+            measure="te",
+            approach="kernel",
+            bandwidth=0.8,
+            kernel="box",
+        )
+    estimator._native_source_snapshot = None
+    assert estimator._native_source_input() is estimator.source
+    estimator._native_source_snapshot = estimator.source
+    estimator._native_raw_source = "not-an-array"
+    assert estimator._native_source_input() is estimator.source
+    estimator._native_source_snapshot = "not-an-array"
+    estimator._native_raw_source = estimator.source
+    assert estimator._native_source_input() is estimator.source
+    del estimator._native_dest_snapshot
+    assert estimator._native_dest_input() is estimator.dest
+    estimator._native_dest_snapshot = estimator.dest
+    del estimator._native_raw_dest
+    assert estimator._native_dest_input() is estimator.dest
 
 
 def _assignment_outcome(measure, assign, backend, **kwargs):
