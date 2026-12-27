@@ -21,6 +21,7 @@ def load_adapters():
         discrete_te_cte,
         kernel_entropy,
         kernel_mi_cmi,
+        kernel_te_cte,
         ordinal_entropy,
     )
 
@@ -29,6 +30,7 @@ def load_adapters():
     discrete_cross_entropy.register()
     kernel_entropy.register()
     kernel_mi_cmi.register()
+    kernel_te_cte.register()
     ordinal_entropy.register()
     discrete_mi_cmi.register()
     discrete_te_cte.register()
