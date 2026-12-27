@@ -19,6 +19,7 @@ mod discrete_mi_cmi;
 mod discrete_te_cte;
 mod kernel_entropy;
 mod kernel_mi_cmi;
+mod kernel_te_cte;
 mod ordinal_entropy;
 mod output;
 mod raw_buffer;
@@ -36,6 +37,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     capabilities.extend_from_slice(discrete_te_cte::CAPABILITIES);
     capabilities.extend_from_slice(kernel_entropy::CAPABILITIES);
     capabilities.extend_from_slice(kernel_mi_cmi::CAPABILITIES);
+    capabilities.extend_from_slice(kernel_te_cte::CAPABILITIES);
     capabilities.extend_from_slice(ordinal_entropy::CAPABILITIES);
 
     module.add("BINDING_API_VERSION", BINDING_API_VERSION)?;
@@ -47,6 +49,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     discrete_te_cte::register(module)?;
     kernel_entropy::register(module)?;
     kernel_mi_cmi::register(module)?;
+    kernel_te_cte::register(module)?;
     ordinal_entropy::register(module)?;
     stats::register(module)?;
     Ok(())
