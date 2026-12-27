@@ -2,7 +2,7 @@
 
 from abc import ABC
 
-from numpy import isinf, isnan
+from numpy import isinf, isnan, ndarray
 
 from ... import Config
 from ...utils.config import logger
@@ -14,6 +14,33 @@ from ..base import (
 from ..mixins import WorkersMixin
 from ..utils.kde import kde_probability_density_function
 from ..utils.te_slicing import cte_observations, te_observations
+
+_MISSING_DATA = object()
+
+
+def _ndarray_metadata_key(value):
+    return (
+        int(value.ctypes.data),
+        value.shape,
+        value.strides,
+        value.dtype,
+    )
+
+
+def _current_native_input(
+    estimator, attribute: str, snapshot_attribute: str, raw_attribute: str
+):
+    current = getattr(estimator, attribute, _MISSING_DATA)
+    if current is _MISSING_DATA or current is None:
+        return None
+    if not isinstance(current, ndarray):
+        return None
+    snapshot = getattr(estimator, snapshot_attribute, None)
+    raw = getattr(estimator, raw_attribute, None)
+    if isinstance(snapshot, ndarray) and isinstance(raw, ndarray):
+        if _ndarray_metadata_key(current) == _ndarray_metadata_key(snapshot):
+            return raw
+    return current
 
 
 class BaseKernelTEEstimator(WorkersMixin, ABC):
@@ -123,6 +150,49 @@ class BaseKernelTEEstimator(WorkersMixin, ABC):
             )
         self.bandwidth = bandwidth
         self.kernel = kernel
+        # Keep raw inputs after base prop_time/offset slicing and before the
+        # native adapter describes them, so strided views are not copied.
+        self._native_raw_source = self.source
+        self._native_raw_dest = self.dest
+        self._native_source_snapshot = self.source
+        self._native_dest_snapshot = self.dest
+        if cond is not None:
+            self._native_raw_cond = self.cond
+            self._native_cond_snapshot = self.cond
+
+    def _native_source_input(self):
+        """Raw source array for zero-copy native kernel transfer adapters.
+
+        Construction captures the source after base ``prop_time``/offset
+        slicing. Current snapshot views map back to that raw array; new ndarray
+        assignments are accepted, while missing or non-array assignments return
+        ``None`` so the shared protocol falls back under ``auto`` and raises an
+        unsupported error under explicit Rust.
+        """
+        return _current_native_input(
+            self,
+            "source",
+            "_native_source_snapshot",
+            "_native_raw_source",
+        )
+
+    def _native_dest_input(self):
+        """Raw destination array for zero-copy native kernel transfer adapters."""
+        return _current_native_input(
+            self,
+            "dest",
+            "_native_dest_snapshot",
+            "_native_raw_dest",
+        )
+
+    def _native_cond_input(self):
+        """Raw conditional array for zero-copy native kernel CTE adapters."""
+        return _current_native_input(
+            self,
+            "cond",
+            "_native_cond_snapshot",
+            "_native_raw_cond",
+        )
 
 
 class KernelTEEstimator(BaseKernelTEEstimator, TransferEntropyEstimator):
@@ -152,6 +222,21 @@ class KernelTEEstimator(BaseKernelTEEstimator, TransferEntropyEstimator):
     -----
     A small ``bandwidth`` can lead to under-sampling,
     while a large ``bandwidth`` may over-smooth the data, obscuring details.
+
+    **Native backend data**: ``source`` and ``dest`` keep their historical
+    attributes after base ``prop_time``/offset slicing. The Rust backend
+    captures these raw inputs before descriptor preparation and evaluates TE
+    without constructing Python embedding arrays. Statistical tests and
+    resampling remain Python-owned.
+
+    **Native validation and fallback**: invalid bandwidth types or values,
+    kernel names, history/step parameters and max-delay windows raise the
+    Python-compatible errors. Resampling flags return a soft rejection with a
+    warning under ``auto`` and raise an unsupported error under explicit
+    ``rust``. Dimensions above 32 per embedded density space, zero-dimensional
+    or zero-column inputs, non-finite or extreme finite bandwidths and
+    unsupported worker requests follow the shared kernel fallback policy.
+    Non-finite numeric input raises a clear error under both backends.
     """
 
     def _calculate(self):
@@ -245,6 +330,17 @@ class KernelCTEEstimator(BaseKernelTEEstimator, ConditionalTransferEntropyEstima
     -----
     A small ``bandwidth`` can lead to under-sampling,
     while a large ``bandwidth`` may over-smooth the data, obscuring details.
+
+    **Native backend data**: ``source``, ``dest`` and ``cond`` keep their
+    historical attributes. The Rust backend captures these raw inputs before
+    descriptor preparation and evaluates CTE without constructing Python
+    embedding arrays. Statistical tests and resampling remain Python-owned.
+
+    **Native validation and fallback**: unsupported base/kernel/bandwidth/
+    history/step combinations, resampling flags, dimensions above 32 per
+    embedded density space, zero-dimensional or zero-column inputs and
+    non-finite numeric input follow the shared kernel fallback and error
+    policy documented on :class:`KernelTEEstimator`.
     """
 
     def _calculate(self):
