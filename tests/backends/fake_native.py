@@ -633,6 +633,10 @@ class FakeLazyNative(_FakeNativeBase):
         "entropy.kernel.global",
         "entropy.kernel.local",
         "cross_entropy.kernel.global",
+        "mi.kernel.global",
+        "mi.kernel.local",
+        "cmi.kernel.global",
+        "cmi.kernel.local",
         "entropy.ordinal.global",
         "entropy.ordinal.local",
         "cross_entropy.ordinal.global",
@@ -677,6 +681,12 @@ class FakeLazyNative(_FakeNativeBase):
         self.kernel_local_calls = 0
         self.kernel_cross_global_calls = 0
         self.kernel_args = None
+        self.kernel_mi_global_calls = 0
+        self.kernel_mi_local_calls = 0
+        self.kernel_cmi_global_calls = 0
+        self.kernel_cmi_local_calls = 0
+        self.kernel_mi_args = None
+        self.kernel_cmi_args = None
         self.ordinal_global_calls = 0
         self.ordinal_local_calls = 0
         self.ordinal_cross_global_calls = 0
@@ -1099,3 +1109,104 @@ class FakeLazyNative(_FakeNativeBase):
         )
         positive = densities[densities > 0.0]
         return float(-np.sum(np.log(positive)) / len(p_matrix))
+
+    def _kernel_density(self, matrix, bandwidth, kernel):
+        import numpy as np
+        from infomeasure.estimators.utils.kde import (
+            kde_probability_density_function,
+        )
+
+        return np.asarray(
+            kde_probability_density_function(
+                np.asarray(matrix, dtype=float),
+                bandwidth,
+                kernel=kernel,
+                workers=1,
+            ),
+            dtype=float,
+        )
+
+    def _kernel_mi_local(self, matrices, bandwidth, kernel):
+        import numpy as np
+
+        blocks = [np.asarray(matrix, dtype=float) for matrix in matrices]
+        joint = np.column_stack(blocks)
+        joint_density = self._kernel_density(joint, bandwidth, kernel)
+        product = np.ones(len(joint_density), dtype=float)
+        for block in blocks:
+            product = product * self._kernel_density(block, bandwidth, kernel)
+        return np.log(joint_density / product)
+
+    def _kernel_cmi_local(self, matrices, cond_matrix, bandwidth, kernel):
+        import numpy as np
+
+        blocks = [np.asarray(matrix, dtype=float) for matrix in matrices]
+        cond = np.asarray(cond_matrix, dtype=float)
+        joint = np.column_stack([*blocks, cond])
+        p_all = self._kernel_density(joint, bandwidth, kernel)
+        p_cond = self._kernel_density(cond, bandwidth, kernel)
+        product = np.ones(len(p_all), dtype=float)
+        for block in blocks:
+            product = product * self._kernel_density(
+                np.column_stack((block, cond)), bandwidth, kernel
+            )
+        return np.log((p_all * p_cond) / product)
+
+    def kernel_mi_global(
+        self, series_args, bandwidth, kernel, workers=None, force_cpu=False
+    ):
+        self.kernel_mi_global_calls += 1
+        self.kernel_mi_args = (bandwidth, kernel, workers, force_cpu)
+        matrices = [self._kernel_matrix(group) for group in series_args]
+        local = self._kernel_mi_local(matrices, bandwidth, kernel)
+        return float(sum(local) / len(local))
+
+    def kernel_mi_local(
+        self,
+        series_args,
+        bandwidth,
+        kernel,
+        local_address,
+        scale,
+        workers=None,
+        force_cpu=False,
+    ):
+        self.kernel_mi_local_calls += 1
+        self.kernel_mi_args = (bandwidth, kernel, workers, force_cpu)
+        matrices = [self._kernel_matrix(group) for group in series_args]
+        local = self._kernel_mi_local(matrices, bandwidth, kernel)
+        return self._write_scaled_local(local_address, list(local), scale)
+
+    def kernel_cmi_global(
+        self,
+        series_args,
+        cond_args,
+        bandwidth,
+        kernel,
+        workers=None,
+        force_cpu=False,
+    ):
+        self.kernel_cmi_global_calls += 1
+        self.kernel_cmi_args = (bandwidth, kernel, workers, force_cpu)
+        matrices = [self._kernel_matrix(group) for group in series_args]
+        cond_matrix = self._kernel_matrix(cond_args)
+        local = self._kernel_cmi_local(matrices, cond_matrix, bandwidth, kernel)
+        return float(sum(local) / len(local))
+
+    def kernel_cmi_local(
+        self,
+        series_args,
+        cond_args,
+        bandwidth,
+        kernel,
+        local_address,
+        scale,
+        workers=None,
+        force_cpu=False,
+    ):
+        self.kernel_cmi_local_calls += 1
+        self.kernel_cmi_args = (bandwidth, kernel, workers, force_cpu)
+        matrices = [self._kernel_matrix(group) for group in series_args]
+        cond_matrix = self._kernel_matrix(cond_args)
+        local = self._kernel_cmi_local(matrices, cond_matrix, bandwidth, kernel)
+        return self._write_scaled_local(local_address, list(local), scale)

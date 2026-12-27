@@ -22,6 +22,7 @@ from infomeasure.backends import discrete_entropy as entropy_adapter
 from infomeasure.backends import discrete_mi_cmi as mi_cmi_adapter
 from infomeasure.backends import discrete_te_cte as te_cte_adapter
 from infomeasure.backends import kernel_entropy as kernel_adapter
+from infomeasure.backends import kernel_mi_cmi as kernel_mi_cmi_adapter
 from infomeasure.backends import ordinal_entropy as ordinal_adapter
 from infomeasure.backends.descriptors import (
     DescriptorRejection,
@@ -314,6 +315,9 @@ class NativeCallSpy:
     def reset(self):
         self.calls.clear()
 
+    def count(self, name):
+        return self.calls.count(name)
+
     def count_suffix(self, suffix):
         return sum(1 for name in self.calls if name.endswith(suffix))
 
@@ -423,6 +427,7 @@ def forbid_local_allocation(monkeypatch):
     monkeypatch.setattr(mi_cmi_adapter, "empty", fail)
     monkeypatch.setattr(te_cte_adapter, "empty", fail)
     monkeypatch.setattr(kernel_adapter, "empty", fail)
+    monkeypatch.setattr(kernel_mi_cmi_adapter, "empty", fail)
     monkeypatch.setattr(ordinal_adapter, "empty", fail)
 
 
@@ -1686,4 +1691,174 @@ def test_native_kernel_local_first_paths_avoid_prep_and_second_global(
     assert_allclose(global_value, expected_global, rtol=1e-9, atol=1e-10)
     assert native_spy.count_suffix("_global") == 0
     assert native_spy.count_suffix("_local") == 1
+    assert guard.calls == []
+
+
+# --- Native kernel MI/CMI structure ---------------------------------------
+
+
+KERNEL_THIRD = np.array(
+    [0.3, -0.1, 0.7, 0.2, -0.5, 0.8, -0.2, 0.4, 0.6, -0.6, 0.1, 0.9],
+    dtype=np.float64,
+)
+KERNEL_MATRIX_1 = np.column_stack((KERNEL_DATA, KERNEL_OTHER))
+KERNEL_MATRIX_2 = np.column_stack((KERNEL_OTHER, KERNEL_THIRD))
+KERNEL_MATRIX_COND = np.column_stack((KERNEL_THIRD, KERNEL_DATA))
+
+
+def _python_kernel_mi_cmi(
+    measure,
+    data,
+    *,
+    cond=None,
+    kernel="box",
+    base="e",
+    local=False,
+):
+    with warnings.catch_warnings(), im.backend("python"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        estimator = im.estimator(
+            *data,
+            measure=measure,
+            approach="kernel",
+            cond=cond,
+            bandwidth=0.6,
+            kernel=kernel,
+            base=base,
+        )
+        if local:
+            return estimator.global_val(), estimator.local_vals()
+        return estimator.global_val()
+
+
+@pytest.mark.parametrize("measure", ["mi", "cmi"])
+@pytest.mark.parametrize("kernel", ["box", "gaussian"])
+@pytest.mark.parametrize("shape", ["1d", "2d"])
+def test_native_kernel_mi_cmi_global_paths_avoid_prep_and_locals(
+    require_native,
+    native_spy,
+    strict_prep_guard,
+    forbid_local_allocation,
+    measure,
+    kernel,
+    shape,
+):
+    if shape == "1d":
+        data = (KERNEL_DATA, KERNEL_OTHER)
+        cond = KERNEL_THIRD if measure == "cmi" else None
+    else:
+        data = (KERNEL_MATRIX_1, KERNEL_MATRIX_2)
+        cond = KERNEL_MATRIX_COND if measure == "cmi" else None
+    expected = _python_kernel_mi_cmi(measure, data, cond=cond, kernel=kernel)
+    guard = strict_prep_guard()
+    native_spy.reset()
+    with warnings.catch_warnings(), im.backend("rust"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        estimator = im.estimator(
+            *data,
+            measure=measure,
+            approach="kernel",
+            cond=cond,
+            bandwidth=0.6,
+            kernel=kernel,
+        )
+        value = estimator.global_val()
+    assert estimator.backend_used == "rust"
+    assert_allclose(value, expected, rtol=1e-9, atol=1e-10)
+    assert estimator.res_local is None
+    global_name = "kernel_mi_global" if measure == "mi" else "kernel_cmi_global"
+    local_name = "kernel_mi_local" if measure == "mi" else "kernel_cmi_local"
+    assert native_spy.count(global_name) == 1
+    assert native_spy.count(local_name) == 0
+    assert guard.calls == []
+
+    assert estimator.global_val() == value
+    assert native_spy.count(global_name) == 1
+    assert native_spy.count(local_name) == 0
+    assert guard.calls == []
+
+
+@pytest.mark.parametrize("measure", ["mi", "cmi"])
+@pytest.mark.parametrize("kernel", ["box", "gaussian"])
+@pytest.mark.parametrize("base", ["e", 2, 10])
+def test_native_kernel_mi_cmi_local_first_paths_avoid_prep_and_second_global(
+    require_native,
+    native_spy,
+    strict_prep_guard,
+    measure,
+    kernel,
+    base,
+):
+    data = (KERNEL_DATA, KERNEL_OTHER)
+    cond = KERNEL_THIRD if measure == "cmi" else None
+    expected_global, expected_local = _python_kernel_mi_cmi(
+        measure, data, cond=cond, kernel=kernel, base=base, local=True
+    )
+    guard = strict_prep_guard()
+    native_spy.reset()
+    with warnings.catch_warnings(), im.backend("rust"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        estimator = im.estimator(
+            *data,
+            measure=measure,
+            approach="kernel",
+            cond=cond,
+            bandwidth=0.6,
+            kernel=kernel,
+            base=base,
+        )
+        local_values = estimator.local_vals()
+        global_value = estimator.global_val()
+    assert estimator.backend_used == "rust"
+    assert_allclose(local_values, expected_local, rtol=1e-9, atol=1e-10)
+    assert_allclose(global_value, expected_global, rtol=1e-9, atol=1e-10)
+    global_name = "kernel_mi_global" if measure == "mi" else "kernel_cmi_global"
+    local_name = "kernel_mi_local" if measure == "mi" else "kernel_cmi_local"
+    assert native_spy.count(global_name) == 0
+    assert native_spy.count(local_name) == 1
+    assert guard.calls == []
+
+
+@pytest.mark.parametrize("measure", ["mi", "cmi"])
+def test_native_kernel_mi_cmi_global_then_local_structural_flow(
+    require_native,
+    native_spy,
+    strict_prep_guard,
+    measure,
+):
+    data = (KERNEL_DATA, KERNEL_OTHER)
+    cond = KERNEL_THIRD if measure == "cmi" else None
+    expected_global, expected_local = _python_kernel_mi_cmi(
+        measure, data, cond=cond, kernel="box", base=2, local=True
+    )
+    guard = strict_prep_guard()
+    native_spy.reset()
+    with warnings.catch_warnings(), im.backend("rust"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        estimator = im.estimator(
+            *data,
+            measure=measure,
+            approach="kernel",
+            cond=cond,
+            bandwidth=0.6,
+            kernel="box",
+            base=2,
+        )
+        global_value = estimator.global_val()
+        assert estimator.res_local is None
+        local_values = estimator.local_vals()
+    assert estimator.backend_used == "rust"
+    assert_allclose(global_value, expected_global, rtol=1e-9, atol=1e-10)
+    assert_allclose(local_values, expected_local, rtol=1e-9, atol=1e-10)
+    global_name = "kernel_mi_global" if measure == "mi" else "kernel_cmi_global"
+    local_name = "kernel_mi_local" if measure == "mi" else "kernel_cmi_local"
+    assert native_spy.count(global_name) == 1
+    assert native_spy.count(local_name) == 1
+    assert guard.calls == []
+
+    cached_local = estimator.local_vals()
+    assert cached_local is local_values
+    assert estimator.global_val() == pytest.approx(global_value)
+    assert native_spy.count(global_name) == 1
+    assert native_spy.count(local_name) == 1
     assert guard.calls == []
