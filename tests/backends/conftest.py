@@ -40,6 +40,11 @@ class PrepGuard:
         )
         from infomeasure.estimators.entropy import kernel as kernel_estimator_module
         from infomeasure.estimators.entropy import ordinal as ordinal_estimator_module
+        from infomeasure.estimators.entropy import renyi as renyi_estimator_module
+        from infomeasure.estimators.entropy import tsallis as tsallis_estimator_module
+        from infomeasure.estimators.utils import (
+            exponential_family as exponential_family_module,
+        )
         from infomeasure.estimators.mutual_information import (
             kernel as mi_kernel_estimator_module,
         )
@@ -98,6 +103,26 @@ class PrepGuard:
         monkeypatch.setattr(kl_estimator_module, "column_stack", fail("column_stack"))
         monkeypatch.setattr(kl_estimator_module, "KDTree", fail("KDTree"))
         monkeypatch.setattr(kl_estimator_module, "isnan", fail("isnan"))
+        monkeypatch.setattr(
+            renyi_estimator_module, "column_stack", fail("column_stack")
+        )
+        monkeypatch.setattr(
+            tsallis_estimator_module, "column_stack", fail("column_stack")
+        )
+        for name in (
+            "calculate_common_entropy_components",
+            "exponential_family_iq",
+            "exponential_family_i1",
+        ):
+            monkeypatch.setattr(renyi_estimator_module, name, fail(name))
+            monkeypatch.setattr(tsallis_estimator_module, name, fail(name))
+        for name in (
+            "KDTree",
+            "calculate_common_entropy_components",
+            "exponential_family_iq",
+            "exponential_family_i1",
+        ):
+            monkeypatch.setattr(exponential_family_module, name, fail(name))
         monkeypatch.setattr(
             kernel_estimator_module,
             "kde_probability_density_function",

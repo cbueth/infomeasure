@@ -12,7 +12,10 @@ An adapter declares an operation with:
 * a prepare callback: O(1) validation plus compact typed descriptors,
 * a global-only invocation callback (required),
 * an optional local invocation callback receiving the Python-decided scale and
-  returning already-scaled locals plus the scaled global value.
+  returning already-scaled locals plus the scaled global value,
+* an optional ``scale`` override callback resolving the estimator's natural-log
+  output scale for branches that ignore or change base semantics, such as
+  Tsallis ``q != 1``.
 
 ``prepare`` returns ``NOT_APPLICABLE`` when the request is not applicable to
 this operation (so another operation or Python may handle it) or a
@@ -114,6 +117,7 @@ class NativeOperation:
     validate: Callable[[Any], str | None] | None = None
     local_unavailable_error: Callable[[], BaseException] | None = None
     native_scales_global: bool = False
+    scale: Callable[[Any], float] | None = None
 
     @property
     def required_global_capability(self) -> str:
@@ -278,9 +282,15 @@ def prepare_native_operation(
         # Unsupported descriptor inputs are not applicable to this operation.
         return NOT_APPLICABLE
 
-    # Python owns log-base validation and conversion; validate before the
-    # native call starts so invalid bases never trigger a core call/fallback.
-    scale = entropy_scale(estimator.base)
+    # Python owns log-base validation and conversion. Operations may override
+    # the estimator-level scaling rule when the branch ignores or changes base
+    # semantics (for example Tsallis q != 1 always uses natural values). The
+    # scale is resolved before the native call starts so invalid bases never
+    # trigger a core call or fallback.
+    if operation.scale is not None:
+        scale = operation.scale(estimator)
+    else:
+        scale = entropy_scale(estimator.base)
 
     if mode != "local" and operation.invoke_global is None:
         return unsupported(

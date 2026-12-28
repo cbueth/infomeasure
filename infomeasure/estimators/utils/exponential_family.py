@@ -5,12 +5,14 @@ family of exponential family distributions. This module provides helper
 functions for these distributions.
 """
 
-from numpy import pi, sum as np_sum, exp as np_exp
+from numpy import sum as np_sum, exp as np_exp
 from scipy.spatial import KDTree
 from scipy.special import gamma, digamma
 
+from .unit_ball_volume import unit_ball_volume
 
-def calculate_common_entropy_components(data, k, at=None):
+
+def calculate_common_entropy_components(data, k, at=None, minkowski_p=2):
     """Calculate common components for entropy estimators.
 
     Parameters
@@ -22,6 +24,8 @@ def calculate_common_entropy_components(data, k, at=None):
         Not including the data point itself.
     at : array-like, optional
         The parameter at which to evaluate the entropy components.
+    minkowski_p : float, default=2
+        The Minkowski power parameter passed to the neighbour search.
 
     Returns
     -------
@@ -53,15 +57,15 @@ def calculate_common_entropy_components(data, k, at=None):
             "than the number of data points."
         )
 
-    # Volume of the unit ball in m-dimensional space
-    V_m = pi ** (m / 2) / gamma(m / 2 + 1)
+    # Volume of the unit ball in m-dimensional space for the selected norm
+    V_m = unit_ball_volume(m, r=1, p=minkowski_p)
 
     # Build k-d tree for nearest neighbor search
     tree = KDTree(data)
 
     # Get the k-th nearest neighbor distances.
     # KDTree.query returns a 1-D array when k == 1 and at is a batch of points.
-    rho = tree.query(at, k=k)[0]
+    rho = tree.query(at, k=k, p=minkowski_p)[0]
     if rho.ndim == 1:
         rho = rho[:, None]
     rho_k = rho[:, k - 1]

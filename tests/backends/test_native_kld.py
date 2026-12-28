@@ -110,6 +110,38 @@ FAKE_PARITY_CASES = (
         "kl_cross_global_calls",
         "kl_global_calls",
     ),
+    (
+        "renyi",
+        {"k": 2, "alpha": 1.5},
+        EXPONENTIAL_P,
+        EXPONENTIAL_Q,
+        "renyi_cross_global_calls",
+        "renyi_global_calls",
+    ),
+    (
+        "renyi",
+        {"k": 1, "alpha": 1.0},
+        EXPONENTIAL_P,
+        EXPONENTIAL_Q,
+        "renyi_cross_global_calls",
+        "renyi_global_calls",
+    ),
+    (
+        "tsallis",
+        {"k": 2, "q": 1.5},
+        EXPONENTIAL_P,
+        EXPONENTIAL_Q,
+        "tsallis_cross_global_calls",
+        "tsallis_global_calls",
+    ),
+    (
+        "tsallis",
+        {"k": 1, "q": 1.0},
+        EXPONENTIAL_P,
+        EXPONENTIAL_Q,
+        "tsallis_cross_global_calls",
+        "tsallis_global_calls",
+    ),
 )
 
 BASE_CASES = (
@@ -145,9 +177,36 @@ BASE_CASES = (
         "kl_cross_global_calls",
         "kl_global_calls",
     ),
+    (
+        "renyi",
+        {"k": 2, "alpha": 1.5},
+        EXPONENTIAL_P,
+        EXPONENTIAL_Q,
+        "renyi_cross_global_calls",
+        "renyi_global_calls",
+    ),
+    (
+        "tsallis",
+        {"k": 2, "q": 1.5},
+        EXPONENTIAL_P,
+        EXPONENTIAL_Q,
+        "tsallis_cross_global_calls",
+        "tsallis_global_calls",
+    ),
 )
 
-BASE_ZERO_CASES = (BASE_CASES[0], BASE_CASES[2])
+BASE_ZERO_CASES = (
+    BASE_CASES[0],
+    BASE_CASES[2],
+    (
+        "renyi",
+        {"k": 2, "alpha": 1.5},
+        EXPONENTIAL_P,
+        EXPONENTIAL_Q,
+        "renyi_cross_global_calls",
+        "renyi_global_calls",
+    ),
+)
 
 REAL_PARITY_CASES = (
     (
@@ -267,15 +326,42 @@ REAL_PARITY_CASES = (
         "kl_cross_entropy_global",
         "kl_entropy_global",
     ),
-)
-
-UNSUPPORTED_VALUE_CASES = (
-    ("renyi", {"alpha": 1.0}, EXPONENTIAL_P, EXPONENTIAL_Q),
-    ("renyi", {"alpha": 0.9}, EXPONENTIAL_P, EXPONENTIAL_Q),
-    ("renyi", {"alpha": 2.0}, EXPONENTIAL_P, EXPONENTIAL_Q),
-    ("tsallis", {"q": 1.0}, EXPONENTIAL_P, EXPONENTIAL_Q),
-    ("tsallis", {"q": 0.8}, EXPONENTIAL_P, EXPONENTIAL_Q),
-    ("tsallis", {"q": 2.0}, EXPONENTIAL_P, EXPONENTIAL_Q),
+    (
+        "renyi",
+        {"k": 2, "alpha": 1.5},
+        EXPONENTIAL_P,
+        EXPONENTIAL_Q,
+        "e",
+        "renyi_cross_entropy_global",
+        "renyi_entropy_global",
+    ),
+    (
+        "renyi",
+        {"k": 2, "alpha": 1.0},
+        EXPONENTIAL_P,
+        EXPONENTIAL_Q,
+        2,
+        "renyi_cross_entropy_global",
+        "renyi_entropy_global",
+    ),
+    (
+        "tsallis",
+        {"k": 2, "q": 1.5},
+        EXPONENTIAL_P,
+        EXPONENTIAL_Q,
+        2,
+        "tsallis_cross_entropy_global",
+        "tsallis_entropy_global",
+    ),
+    (
+        "tsallis",
+        {"k": 1, "q": 1.0},
+        EXPONENTIAL_P,
+        EXPONENTIAL_Q,
+        10,
+        "tsallis_cross_entropy_global",
+        "tsallis_entropy_global",
+    ),
 )
 
 THEORETICAL_ERROR_CASES = (
@@ -715,26 +801,98 @@ def test_real_native_kld_no_common_support_warns_once(
     assert len(native_spy.calls) == 2
 
 
-@pytest.mark.parametrize("approach,kwargs,p,q", UNSUPPORTED_VALUE_CASES)
-def test_unsupported_native_approaches_fall_back_without_loading_native(
-    monkeypatch, approach, kwargs, p, q
+@pytest.mark.parametrize(
+    "approach,kwargs",
+    [("renyi", {"alpha": 1.5}), ("tsallis", {"q": 1.0})],
+)
+def test_unsupported_base_fallback_whole_python_without_native_calls(
+    fake_native, approach, kwargs
 ):
-    expected = _python_kld(p, q, approach, **kwargs)
-    monkeypatch.setattr(
-        common,
-        "load_native",
-        lambda: pytest.fail("unsupported KLD approach must not load native"),
-    )
+    expected = _python_kld(EXPONENTIAL_P, EXPONENTIAL_Q, approach, base=1, **kwargs)
+    fake_native.reset_calls()
 
-    with im.backend("auto"):
-        value = im.kld(p, q, approach=approach, **kwargs)
+    with warnings.catch_warnings(), im.backend("auto"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        value = im.kld(
+            EXPONENTIAL_P, EXPONENTIAL_Q, approach=approach, base=1, **kwargs
+        )
+
     assert_allclose(value, expected, rtol=1e-9, atol=1e-10)
+    assert fake_native.renyi_cross_global_calls == 0
+    assert fake_native.renyi_global_calls == 0
+    assert fake_native.tsallis_cross_global_calls == 0
+    assert fake_native.tsallis_global_calls == 0
 
     with (
         im.backend("rust"),
-        pytest.raises(UnsupportedBackendOperationError, match="does not support"),
+        pytest.raises(UnsupportedBackendOperationError, match="positive base"),
     ):
-        im.kld(p, q, approach=approach, **kwargs)
+        im.kld(EXPONENTIAL_P, EXPONENTIAL_Q, approach=approach, base=1, **kwargs)
+
+
+@pytest.mark.parametrize("base", [0, 1, float("nan"), float("inf")])
+def test_renyi_invalid_base_falls_back_whole_python_in_kld(fake_native, base):
+    kwargs = {"k": 2, "alpha": 1.5}
+    expected = _python_kld(EXPONENTIAL_P, EXPONENTIAL_Q, "renyi", base=base, **kwargs)
+    fake_native.reset_calls()
+
+    with (
+        warnings.catch_warnings(),
+        im.backend("auto"),
+    ):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        value = im.kld(
+            EXPONENTIAL_P, EXPONENTIAL_Q, approach="renyi", base=base, **kwargs
+        )
+
+    assert_allclose(value, expected, rtol=1e-9, atol=1e-10)
+    assert fake_native.renyi_cross_global_calls == 0
+    assert fake_native.renyi_global_calls == 0
+
+
+def test_renyi_negative_base_error_falls_back_whole_python_in_kld(fake_native):
+    kwargs = {"k": 2, "alpha": 1.5}
+    with (
+        im.backend("python"),
+        warnings.catch_warnings(),
+        pytest.raises(ValueError, match="Logarithm base must be positive"),
+    ):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        im.kld(EXPONENTIAL_P, EXPONENTIAL_Q, approach="renyi", base=-2, **kwargs)
+    fake_native.reset_calls()
+
+    with (
+        im.backend("auto"),
+        warnings.catch_warnings(),
+        pytest.raises(ValueError, match="Logarithm base must be positive"),
+    ):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        im.kld(EXPONENTIAL_P, EXPONENTIAL_Q, approach="renyi", base=-2, **kwargs)
+    assert fake_native.renyi_cross_global_calls == 0
+    assert fake_native.renyi_global_calls == 0
+
+    with (
+        im.backend("rust"),
+        pytest.raises(UnsupportedBackendOperationError, match="positive base"),
+    ):
+        im.kld(EXPONENTIAL_P, EXPONENTIAL_Q, approach="renyi", base=-2, **kwargs)
+
+
+@pytest.mark.parametrize("base", [0, 1, -2, float("nan"), float("inf")])
+def test_tsallis_q_not_one_ignores_invalid_base_in_kld(fake_native, base):
+    kwargs = {"k": 2, "q": 1.5}
+    expected = _python_kld(EXPONENTIAL_P, EXPONENTIAL_Q, "tsallis", base=base, **kwargs)
+    fake_native.reset_calls()
+
+    with warnings.catch_warnings(), im.backend("auto"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        value = im.kld(
+            EXPONENTIAL_P, EXPONENTIAL_Q, approach="tsallis", base=base, **kwargs
+        )
+
+    assert_allclose(value, expected, rtol=1e-9, atol=1e-10)
+    assert fake_native.tsallis_cross_global_calls == 1
+    assert fake_native.tsallis_global_calls == 1
 
 
 @pytest.mark.parametrize("approach,kwargs", THEORETICAL_ERROR_CASES)
