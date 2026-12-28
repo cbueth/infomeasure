@@ -284,6 +284,17 @@ entropy_kernel = im.entropy(
 print(f"Kernel Entropy: {entropy_kernel:.4f}")
 ```
 
+**→ One-dimensional data and fast non-parametric estimation**
+- **Recommended**: **Spacings Estimator** - `approach="spacings"`
+- **Why**: Direct order-statistic entropy estimate in $O(N \log N)$ without density estimation
+- **Variants**: `spacing1`, `m_spacing` (default), `van_es`, `ebrahimi`
+- **Best for**: Large one-dimensional continuous samples
+
+```{code-cell}
+entropy_spacings = im.entropy(continuous_data, approach="spacings", method="m_spacing")
+print(f"Spacings Entropy: {entropy_spacings:.4f}")
+```
+
 (continuous-mi-selection)=
 ### Continuous Mutual Information Selection
 

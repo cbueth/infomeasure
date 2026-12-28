@@ -13,6 +13,7 @@ from .miller_madow import MillerMadowEntropyEstimator
 from .nsb import NsbEntropyEstimator
 from .renyi import RenyiEntropyEstimator
 from .shrink import ShrinkEntropyEstimator
+from .spacings import SpacingsEntropyEstimator
 from .ordinal import OrdinalEntropyEstimator
 from .tsallis import TsallisEntropyEstimator
 from .zhang import ZhangEntropyEstimator
@@ -32,6 +33,7 @@ __all__ = [
     "OrdinalEntropyEstimator",
     "RenyiEntropyEstimator",
     "ShrinkEntropyEstimator",
+    "SpacingsEntropyEstimator",
     "TsallisEntropyEstimator",
     "ZhangEntropyEstimator",
 ]

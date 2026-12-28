@@ -146,6 +146,7 @@ The infomeasure package provides a comprehensive suite of entropy estimators for
 
    kernel
    kozachenko_leonenko
+   spacings
    ordinal
    renyi
    tsallis
@@ -169,5 +170,6 @@ For continuous data, the package provides:
 
 - **Kernel-based**: Kernel density estimation
 - **Nearest-neighbor**: Kozachenko-Leonenko (KL)
+- **Spacings-based**: 1-spacing, overlapping m-spacing, van Es, Ebrahimi
 - **Ordinal patterns**: For time series analysis
 - **Generalized measures**: Rényi α-entropy, Tsallis q-entropy
