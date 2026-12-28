@@ -25,8 +25,10 @@ MATLAB implementations by Erik G. Learned-Miller, with the overlapping
 m-spacing/RADICAL variant following Learned-Miller and Fisher (2003).
 
 ```{admonition} Entropy only
-Spacings estimators are only available for **one-dimensional continuous entropy**
-(`measure="entropy"` or `"h"`). They are not defined for mutual information,
+Spacings estimators are only available for **one-dimensional entropy**
+(`measure="entropy"` or `"h"`). They are intended for continuous data, but any
+one-dimensional sample is accepted: if the data has a discrete component or ties,
+zero spacings yield `-inf`. They are not implemented for mutual information,
 conditional mutual information, transfer entropy, conditional transfer entropy,
 joint/multivariate entropy, or cross-entropy.
 ```
@@ -93,10 +95,15 @@ for method in ["spacing1", "m_spacing", "van_es", "ebrahimi"]:
 
 ## Notes and limitations
 
-- Only one-dimensional continuous entropy is supported. Joint/multivariate entropy and
+- Only one-dimensional entropy is supported. Joint/multivariate entropy and
   cross-entropy are not defined for spacings estimators and raise a
   {py:exc}`~infomeasure.utils.exceptions.TheoreticalInconsistencyError`.
-- If two or more samples produce a zero spacing, the estimate is `-inf` and a warning is logged.
+- If the data has a discrete component or repeated values, at least one spacing is zero
+  and the estimate is `-inf` with a warning. This matches the differential entropy of a
+  distribution with non-zero point mass. For rounded or discretized continuous
+  measurements, adding small noise on the rounding scale before estimation can avoid
+  spurious `-inf` values and approximate the underlying continuous entropy, but should
+  only be done deliberately.
 - Local values are not available for this estimator and raise `UnsupportedOperation`.
 - The data must contain only finite values.
 

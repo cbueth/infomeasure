@@ -44,10 +44,12 @@ class SpacingsEntropyEstimator(EntropyEstimator):
     r"""Spacings-family entropy estimator for one-dimensional continuous data.
 
     The spacings estimators estimate differential entropy directly from the
-    gaps between sorted samples, without estimating a density. They are only
-    defined for one-dimensional continuous variables and run in :math:`O(N \log N)`
-    time due to the sorting step. The implementation was adapted by Carlson Büth (2026) from the
-    reference MATLAB implementations by Erik G. Learned-Miller.
+    gaps between sorted samples, without estimating a density. They are intended
+    for one-dimensional continuous data and run in :math:`O(N \log N)` time due
+    to the sorting step. Discrete-valued samples are also accepted, but ties
+    produce zero spacings and an estimate of ``-inf``. The implementation was
+    adapted by Carlson Büth (2026) from the reference MATLAB implementations by
+    Erik G. Learned-Miller.
 
     Four variants are available via ``method``:
 
@@ -88,12 +90,13 @@ class SpacingsEntropyEstimator(EntropyEstimator):
       with clamped order statistics and boundary weights :math:`c_i` as in the
       original paper.
 
-    If any spacing is zero, the estimate is ``-inf``.
+    If any spacing is zero, the estimate is ``-inf``, matching the differential
+    entropy of a distribution with non-zero point mass.
 
     Parameters
     ----------
     *data : array-like
-        One-dimensional continuous data. Only simple entropy is supported;
+        One-dimensional data. Only simple entropy is supported;
         joint/multivariate entropy and cross-entropy are not defined for
         spacings estimators.
     method : str, default="m_spacing"
@@ -242,8 +245,8 @@ class SpacingsEntropyEstimator(EntropyEstimator):
     def _joint_entropy(self) -> float:
         """Raise for unsupported joint/multivariate entropy."""
         raise TheoreticalInconsistencyError(
-            "Spacings entropy estimators are only defined for one-dimensional "
-            "continuous entropy and do not support joint or multivariate entropy."
+            "Spacings entropy estimators only support one-dimensional simple "
+            "entropy and do not support joint or multivariate entropy."
         )
 
     def _extract_local_values(self):
