@@ -4,10 +4,21 @@ import numpy as np
 import pytest
 
 import infomeasure as im
+from infomeasure.backends import common
+from infomeasure.utils.exceptions import (
+    TheoreticalInconsistencyError,
+    UnsupportedBackendOperationError,
+)
 from tests.conftest import (
     generate_autoregressive_series,
     discrete_random_variables,
 )
+
+FLOAT_DISCRETE_WARNING = (
+    "The data looks like a float array (float64). Make sure it is properly "
+    "symbolized or discretized for the entropy estimation."
+)
+NO_COMMON_SUPPORT_WARNING = "No common support between the two distributions."
 
 
 def test_kld_discrete(default_rng):
@@ -147,3 +158,213 @@ def test_kld_k1_exponential_family(approach, param, expected):
     data_q = [0.1, 1.2, 2.9, 6.1, 9.8, 15.2, 21.1, 27.9]
     result = im.kld(data_p, data_q, approach=approach, k=1, **param)
     assert result == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    "approach,kwargs,p,q",
+    [
+        (
+            "discrete",
+            {},
+            np.array([0, 0, 0, 1, 1, 2, 2, 2, 2]),
+            np.array([0, 1, 1, 1, 2, 2, 3]),
+        ),
+        (
+            "miller_madow",
+            {},
+            np.array([0, 0, 0, 1, 1, 2, 2, 2, 2]),
+            np.array([0, 1, 1, 1, 2, 2, 3]),
+        ),
+        (
+            "bayes",
+            {"alpha": 1.0},
+            np.array([0, 0, 0, 1, 1, 2, 2, 2, 2]),
+            np.array([0, 1, 1, 1, 2, 2, 3]),
+        ),
+        (
+            "kernel",
+            {"bandwidth": 0.5, "kernel": "gaussian"},
+            np.array([0.0, 0.2, 0.4, 0.6, 0.8, 1.0, 1.2, 1.4]),
+            np.array([0.1, 0.3, 0.5, 0.7, 0.9, 1.1, 1.3, 1.5, 1.7]),
+        ),
+        (
+            "ordinal",
+            {"embedding_dim": 2, "stable": True},
+            np.array([1.0, 3.0, 2.0, 4.0, 1.0, 3.0, 2.0, 5.0]),
+            np.array([2.0, 1.0, 1.0, 2.0, 1.0, 1.0, 2.0, 3.0]),
+        ),
+        (
+            "metric",
+            {"k": 1, "noise_level": 0},
+            np.array([0.0, 1.0, 3.0, 6.0, 10.0, 15.0, 21.0, 28.0]),
+            np.array([0.1, 1.2, 2.9, 6.1, 9.8, 15.2, 21.1, 27.9]),
+        ),
+        (
+            "renyi",
+            {"alpha": 1.5},
+            np.array([0.0, 1.0, 3.0, 6.0, 10.0, 15.0, 21.0, 28.0]),
+            np.array([0.1, 1.2, 2.9, 6.1, 9.8, 15.2, 21.1, 27.9]),
+        ),
+        (
+            "tsallis",
+            {"q": 1.5},
+            np.array([0.0, 1.0, 3.0, 6.0, 10.0, 15.0, 21.0, 28.0]),
+            np.array([0.1, 1.2, 2.9, 6.1, 9.8, 15.2, 21.1, 27.9]),
+        ),
+    ],
+)
+@pytest.mark.parametrize("base", ["e", 2])
+def test_kld_auto_matches_python_reference(approach, kwargs, p, q, base):
+    """Auto (including native-orchestrated paths) matches the Python reference."""
+    with im.backend("python"):
+        expected = im.kld(p, q, approach=approach, base=base, **kwargs)
+    with im.backend("auto"):
+        value = im.kld(p, q, approach=approach, base=base, **kwargs)
+    assert value == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    "approach,kwargs,p,q",
+    [
+        (
+            "discrete",
+            {},
+            np.array([1, 1, 2, 2, 2]),
+            np.array([3, 3, 4, 4]),
+        ),
+        (
+            "ordinal",
+            {"embedding_dim": 2},
+            np.array([6.0, 5.0, 4.0, 3.0, 2.0, 1.0]),
+            np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+        ),
+    ],
+)
+@pytest.mark.parametrize("backend", ["python", "auto"])
+def test_kld_no_common_support_warning_once(caplog, approach, kwargs, p, q, backend):
+    """Disjoint supports warn once and produce the same result on every path."""
+    with im.backend("python"):
+        expected = im.kld(p, q, approach=approach, **kwargs)
+    caplog.clear()
+
+    with caplog.at_level("WARNING"), im.backend(backend):
+        value = im.kld(p, q, approach=approach, **kwargs)
+
+    warning_messages = [
+        record.getMessage()
+        for record in caplog.records
+        if "No common support" in record.getMessage()
+    ]
+    assert warning_messages == ["No common support between the two distributions."]
+    assert value == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("backend", ["python", "auto"])
+def test_kld_logs_debug_values(caplog, backend):
+    """The public KLD debug log line is emitted on both execution paths."""
+    p = np.array([0, 0, 0, 1, 1, 2, 2, 2, 2])
+    q = np.array([0, 1, 1, 1, 2, 2, 3])
+    caplog.clear()
+
+    with caplog.at_level("DEBUG"), im.backend(backend):
+        value = im.kld(p, q, approach="discrete")
+
+    debug_messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith("KLD: H_Q(P)=")
+    ]
+    assert len(debug_messages) == 1
+    assert ", H(P) = " in debug_messages[0]
+
+
+@pytest.mark.parametrize("selected_backend", ["python", "auto"])
+def test_kld_float_discrete_fallback_preserves_constructor_warning_order(
+    monkeypatch, caplog, selected_backend
+):
+    monkeypatch.setattr(common, "load_native", lambda: None)
+    data_p = np.array([1.0, 1.0, 2.0, 2.0])
+    data_q = np.array([3.0, 3.0, 4.0, 4.0])
+    with im.backend("python"):
+        expected = -im.entropy(data_p, approach="discrete")
+    caplog.clear()
+
+    with caplog.at_level("WARNING"), im.backend(selected_backend):
+        value = im.kld(data_p, data_q, approach="discrete")
+
+    warning_messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelname == "WARNING"
+    ]
+    assert warning_messages == [
+        FLOAT_DISCRETE_WARNING,
+        FLOAT_DISCRETE_WARNING,
+        NO_COMMON_SUPPORT_WARNING,
+        FLOAT_DISCRETE_WARNING,
+    ]
+    assert value == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("selected_backend", ["python", "auto"])
+def test_kld_float_shrink_error_preserves_two_constructor_warnings(
+    monkeypatch, caplog, selected_backend
+):
+    monkeypatch.setattr(
+        common,
+        "load_native",
+        lambda: pytest.fail("shrink KLD must not load native"),
+    )
+    data_p = np.array([1.0, 1.0, 2.0, 2.0])
+    data_q = np.array([3.0, 3.0, 4.0, 4.0])
+    caplog.clear()
+
+    with (
+        caplog.at_level("WARNING"),
+        im.backend(selected_backend),
+        pytest.raises(TheoreticalInconsistencyError),
+    ):
+        im.kld(data_p, data_q, approach="shrink")
+
+    warning_messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelname == "WARNING"
+    ]
+    assert warning_messages == [
+        FLOAT_DISCRETE_WARNING,
+        FLOAT_DISCRETE_WARNING,
+    ]
+
+
+def test_kld_float_shrink_rust_error_preserves_two_constructor_warnings(
+    monkeypatch, caplog
+):
+    monkeypatch.setattr(
+        common,
+        "load_native",
+        lambda: pytest.fail("shrink KLD must not load native"),
+    )
+    data_p = np.array([1.0, 1.0, 2.0, 2.0])
+    data_q = np.array([3.0, 3.0, 4.0, 4.0])
+    caplog.clear()
+
+    with (
+        caplog.at_level("WARNING"),
+        im.backend("rust"),
+        pytest.raises(
+            UnsupportedBackendOperationError,
+            match="does not support ShrinkEntropyEstimator",
+        ),
+    ):
+        im.kld(data_p, data_q, approach="shrink")
+
+    warning_messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelname == "WARNING"
+    ]
+    assert warning_messages == [
+        FLOAT_DISCRETE_WARNING,
+        FLOAT_DISCRETE_WARNING,
+    ]
