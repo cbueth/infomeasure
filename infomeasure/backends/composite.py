@@ -17,6 +17,7 @@ errors propagate unchanged.
 """
 
 from dataclasses import dataclass
+from itertools import chain
 from typing import Any, Iterable
 
 from ..utils.exceptions import UnsupportedBackendOperationError
@@ -101,23 +102,30 @@ def prepare_native_composite(
     )
     if selected == "python":
         return None
-    component_list = tuple(components)
-    if not component_list:
+    iterator = iter(components)
+    try:
+        first = next(iterator)
+    except StopIteration:
         return None
+    _validate_component(first)
 
     load_adapters()
     prepared = []
-    for component in component_list:
-        if not isinstance(component, NativeComponent):
-            raise TypeError(
-                "Composite components must be NativeComponent instances, got "
-                f"{type(component).__name__}."
-            )
+    for component in chain((first,), iterator):
+        _validate_component(component)
         outcome = _prepare_component(component, selected)
         if outcome is None:
             return None
         prepared.append(outcome)
     return PreparedNativeComposite(tuple(prepared))
+
+
+def _validate_component(component) -> None:
+    if not isinstance(component, NativeComponent):
+        raise TypeError(
+            "Composite components must be NativeComponent instances, got "
+            f"{type(component).__name__}."
+        )
 
 
 def execute_native_composite(
