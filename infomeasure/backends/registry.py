@@ -45,3 +45,17 @@ def adapters_for(estimator):
             predicate is None or predicate(estimator)
         ):
             yield adapter
+
+
+def operations_for(estimator):
+    """Yield registered native operations matching this estimator in order.
+
+    Entries registered through :func:`register_adapter` without a
+    ``NativeOperation`` yield ``None`` so callers can refuse to mix an
+    uninspectable adapter with two-phase preparation.
+    """
+    for estimator_type, predicate, adapter in _ADAPTERS:
+        if type(estimator) is estimator_type and (
+            predicate is None or predicate(estimator)
+        ):
+            yield getattr(adapter, "_native_operation", None)
