@@ -367,7 +367,7 @@ dependencies = [
 [[package]]
 name = "infomeasure"
 version = "0.7.0"
-source = "git+https://codeberg.org/cbueth/infomeasure-rs.git?rev=4c8dd859ad4ba346cd28940de8e49495bd09237d#4c8dd859ad4ba346cd28940de8e49495bd09237d"
+source = "git+https://codeberg.org/cbueth/infomeasure-rs.git?rev=447ebacd08f79e96eb7b83e74bed3c32738db1a9#447ebacd08f79e96eb7b83e74bed3c32738db1a9"
 dependencies = [
  "kiddo",
  "ndarray",

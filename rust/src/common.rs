@@ -153,13 +153,25 @@ pub(crate) fn normalize_variable_group_py(
         .expect("independent normalization returns one item per group"))
 }
 
+fn normalize_shared_groups(groups: &[RawGroup]) -> PyResult<Vec<NormalizedCodes<'static>>> {
+    unsafe { normalize_groups_shared(groups, EncodeOptions::default()) }.map_err(buffer_error)
+}
+
 /// Normalize two variable groups through one shared label table.
 pub(crate) fn normalize_shared_groups_py(
     left: &Bound<'_, PyAny>,
     right: &Bound<'_, PyAny>,
 ) -> PyResult<Vec<NormalizedCodes<'static>>> {
-    let groups = [parse_variable_group(left)?, parse_variable_group(right)?];
-    unsafe { normalize_groups_shared(&groups, EncodeOptions::default()) }.map_err(buffer_error)
+    normalize_shared_groups(&[parse_variable_group(left)?, parse_variable_group(right)?])
+}
+
+/// Normalize an arbitrary sequence of variable groups through one shared label
+/// table, preserving exact label equality and joint row reductions.
+pub(crate) fn normalize_shared_variable_groups_py(
+    object: &Bound<'_, PyAny>,
+) -> PyResult<Vec<NormalizedCodes<'static>>> {
+    let groups = parse_variable_groups(object)?;
+    normalize_shared_groups(&groups)
 }
 
 pub(crate) fn parse_alpha(alpha_kind: &str, alpha_value: f64) -> PyResult<AlphaParam> {
