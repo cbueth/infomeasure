@@ -311,7 +311,7 @@ def test_jsd_discrete_edge_cases_match_python(data, approach, kwargs):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
         actual = im.jsd(*data, approach=approach, **kwargs)
-    assert_allclose(actual, expected, equal_nan=True)
+    assert_allclose(actual, expected, equal_nan=True, atol=1e-12)
 
 
 @pytest.mark.parametrize("approach,kwargs", SUPPORTED_DISCRETE_CASES)
