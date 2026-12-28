@@ -599,6 +599,206 @@ def test_adapter_hard_layout_rejections_and_cross_dimension_errors():
     assert str(error) == CROSS_ENTROPY_LOCAL_VALUES_ERROR
 
 
+# --- Direct pure-compatible adapter and snapshot coverage ----------------
+
+
+def _adapter_namespace(raw, **overrides):
+    attrs = dict(
+        base="e",
+        k=2,
+        ksg_id=1,
+        noise_level=0,
+        minkowski_p=inf,
+        rng=default_rng(42),
+        _requested_workers=1,
+        _native_raw_inputs=lambda: raw,
+    )
+    attrs.update(overrides)
+    return SimpleNamespace(**attrs)
+
+
+def _adapter_prepare_case(role):
+    if role == "entropy":
+        return adapter._prepare_kl_entropy, (DATA,)
+    return adapter._prepare_kl_cross_entropy, (P_CROSS, Q_CROSS)
+
+
+def test_adapter_overflow_and_nonfinite_parameter_rejections():
+    huge = 10**400
+    estimator = _adapter_namespace((DATA,), minkowski_p=huge)
+    value, rejection = adapter._parse_minkowski_p(estimator, "KL entropy")
+    assert value is None
+    assert isinstance(rejection, DescriptorRejection)
+    assert "cannot represent this minkowski_p in f64" in rejection.reason
+    assert "using the Python backend instead" in rejection.warning
+
+    class NanComparable:
+        @staticmethod
+        def __ge__(other):
+            return True
+
+        @staticmethod
+        def __le__(other):
+            return True
+
+        @staticmethod
+        def __float__():
+            return nan
+
+    nan_estimator = _adapter_namespace((DATA,), minkowski_p=NanComparable())
+    value, rejection = adapter._parse_minkowski_p(nan_estimator, "KL entropy")
+    assert value is None
+    assert isinstance(rejection, DescriptorRejection)
+    assert "non-finite minkowski_p" in rejection.reason
+
+    level, rejection = adapter._parse_noise_level(
+        _adapter_namespace((DATA,), noise_level=huge), "KL entropy"
+    )
+    assert level is None
+    assert isinstance(rejection, DescriptorRejection)
+    assert "cannot represent this noise_level in f64" in rejection.reason
+
+
+@pytest.mark.parametrize("role", ["entropy", "cross"])
+def test_adapter_prepare_metric_rejection_roles(role):
+    prepare, raw = _adapter_prepare_case(role)
+    issue = prepare(_adapter_namespace(raw, minkowski_p=10**400))
+    assert isinstance(issue, DescriptorRejection)
+    assert issue.hard is False
+    assert "cannot represent this minkowski_p" in issue.reason
+
+
+@pytest.mark.parametrize("role", ["entropy", "cross"])
+def test_adapter_prepare_unsupported_rng_rejection_roles(role):
+    prepare, raw = _adapter_prepare_case(role)
+    issue = prepare(_adapter_namespace(raw, noise_level=0.05, rng=object()))
+    assert isinstance(issue, DescriptorRejection)
+    assert issue.hard is False
+    assert "does not support this RNG" in issue.reason
+    assert "using the Python backend instead" in issue.warning
+
+
+def test_adapter_prepare_cross_worker_rejection():
+    issue = adapter._prepare_kl_cross_entropy(
+        _adapter_namespace((P_CROSS, Q_CROSS), _requested_workers=1.5)
+    )
+    assert isinstance(issue, DescriptorRejection)
+    assert issue.hard is False
+    assert "worker request" in issue.reason
+
+
+@pytest.mark.parametrize("role", ["entropy", "cross"])
+def test_adapter_prepare_nonfinite_noise_rejection_roles(role):
+    prepare, raw = _adapter_prepare_case(role)
+    issue = prepare(_adapter_namespace(raw, noise_level=nan))
+    assert isinstance(issue, DescriptorRejection)
+    assert issue.hard is False
+    assert "non-finite noise_level" in issue.reason
+
+
+def test_adapter_prepare_empty_joint_tuple_rejection():
+    issue = adapter._prepare_kl_entropy(_adapter_namespace(((),), noise_level=0))
+    assert isinstance(issue, DescriptorRejection)
+    assert issue.hard is False
+    assert "empty data" in issue.reason
+    assert "using the Python backend instead" in issue.warning
+
+
+@pytest.mark.parametrize("bad_draw", [True, 3.5, -1, 1 << 64, "x"])
+def test_adapter_noise_seed_invalid_draw_falls_through_to_randint(bad_draw):
+    class BadThenGoodRng:
+        @staticmethod
+        def integers(*args, **kwargs):
+            return bad_draw
+
+        @staticmethod
+        def randint(*args, **kwargs):
+            return 42
+
+    assert adapter._noise_seed(BadThenGoodRng()) == 42
+
+
+def test_kl_snapshot_lookup_defensive_shape_branches():
+    view_first = array([[1.0], [2.0]], dtype=float64)
+    view_second = array([[3.0], [4.0]], dtype=float64)
+    raw_first = array([1.0, 2.0], dtype=float64)
+    lookup = kl_estimator_module._snapshot_raw_lookup((view_first,), (raw_first,))
+    assert lookup[kl_estimator_module._ndarray_metadata_key(view_first)] is raw_first
+    assert kl_estimator_module._snapshot_raw_lookup((view_first,), (None,)) == {}
+    assert kl_estimator_module._snapshot_raw_lookup((object(),), (object(),)) == {}
+    lookup = kl_estimator_module._snapshot_raw_lookup(
+        ((view_first, view_second),), ((raw_first,),)
+    )
+    assert lookup[kl_estimator_module._ndarray_metadata_key(view_first)] is raw_first
+    assert (
+        kl_estimator_module._snapshot_raw_lookup(((view_first, view_second),), (None,))
+        == {}
+    )
+    assert (
+        kl_estimator_module._snapshot_raw_lookup(
+            (view_first, view_second), (raw_first,)
+        )[kl_estimator_module._ndarray_metadata_key(view_first)]
+        is raw_first
+    )
+    assert (
+        kl_estimator_module._snapshot_raw_lookup((view_first, view_second), None) == {}
+    )
+    assert kl_estimator_module._snapshot_raw_lookup(None, None) == {}
+
+
+def test_kl_native_raw_inputs_direct_fallback_cases():
+    estimator = KozachenkoLeonenkoEntropyEstimator(DATA.copy(), k=2, noise_level=0)
+    del estimator.data
+    assert estimator._native_raw_inputs() is None
+    estimator.data = None
+    assert estimator._native_raw_inputs() is None
+    estimator.data = DATA.copy()
+    assert estimator._native_raw_inputs() is None
+    estimator.data = (array([[1.0], [2.0]]),) * 3
+    assert estimator._native_raw_inputs() is None
+    estimator.data = ()
+    assert estimator._native_raw_inputs() is None
+
+
+def test_kl_native_raw_inputs_direct_single_context_branches():
+    estimator = KozachenkoLeonenkoEntropyEstimator(DATA.copy(), k=2, noise_level=0)
+    new_1d = DATA[:6].copy()
+    estimator.data = (new_1d,)
+    assert estimator._native_raw_inputs() is None
+    estimator.data = ((),)
+    assert estimator._native_raw_inputs() == ((),)
+    estimator.data = ([array([[0.1], [0.2]])],)
+    assert estimator._native_raw_inputs() is None
+    new_2d = DATA[:6].copy()[:, None]
+    estimator.data = ((new_2d,),)
+    mapped = estimator._native_raw_inputs()
+    assert mapped is not None
+    assert mapped[0][0] is new_2d
+    new_1d_component = DATA[:6].copy()
+    estimator.data = ((new_1d_component,),)
+    assert estimator._native_raw_inputs() is None
+    estimator.data = ((new_2d, [1, 2, 3]),)
+    assert estimator._native_raw_inputs() is None
+
+
+def test_kl_native_raw_inputs_direct_cross_context_branches():
+    estimator = KozachenkoLeonenkoEntropyEstimator(
+        P_CROSS.copy(), Q_CROSS.copy(), k=2, noise_level=0
+    )
+    estimator.data = ([1, 2, 3], P_CROSS[:4].copy())
+    assert estimator._native_raw_inputs() is None
+    new_p = P_CROSS[:4].copy()[:, None]
+    new_q = Q_CROSS[:5].copy()[:, None]
+    estimator.data = (new_p, new_q)
+    mapped = estimator._native_raw_inputs()
+    assert mapped is not None
+    assert mapped[0] is new_p
+    assert mapped[1] is new_q
+    new_1d_q = Q_CROSS[:5].copy()
+    estimator.data = (new_p, new_1d_q)
+    assert estimator._native_raw_inputs() is None
+
+
 # --- Real native capabilities and direct ABI ------------------------------
 
 
