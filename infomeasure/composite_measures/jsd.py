@@ -2,7 +2,8 @@
 
 from numpy import sum as np_sum, concatenate, ndarray
 
-from ..backends import backend
+from ..backends import backend, resolve_backend
+from ..backends.discrete_jsd import prepare_discrete_jsd
 from ..estimators.entropy import (
     RenyiEntropyEstimator,
     TsallisEntropyEstimator,
@@ -16,9 +17,8 @@ from ..estimators.entropy import (
 from ..estimators.functional import get_estimator_class
 
 
-def _distribution_jsd(estimator_class, data, kwargs):
-    estimators = tuple(estimator_class(var, **kwargs) for var in data)
-    marginal = sum(estimator.global_val() for estimator in estimators) / len(data)
+def _distribution_jsd_from_estimators(estimators):
+    marginal = sum(estimator.global_val() for estimator in estimators) / len(estimators)
     # the distributions have some matching and some unique keys, create a new dict
     # with the sum of the values of union of keys
     dists = [estimator.dist_dict for estimator in estimators]
@@ -32,6 +32,11 @@ def _distribution_jsd(estimator_class, data, kwargs):
     mixture = list(dists.values())
     mixture = -np_sum(mixture * estimators[0]._log_base(mixture))
     return mixture - marginal
+
+
+def _distribution_jsd(estimator_class, data, kwargs):
+    estimators = tuple(estimator_class(var, **kwargs) for var in data)
+    return _distribution_jsd_from_estimators(estimators)
 
 
 def jensen_shannon_divergence(*data, approach: str | None = None, **kwargs):
@@ -73,6 +78,11 @@ def jensen_shannon_divergence(*data, approach: str | None = None, **kwargs):
         compatible with the Jensen-Shannon Divergence.
     ValueError
         If any of the given data is not an array-like object.
+    ValueError
+        If no dataset is provided.
+    UnsupportedBackendOperationError
+        If explicit Rust selection does not support the discrete approach,
+        base, parameters or descriptor input.
     """
     if approach is None:
         raise ValueError("The approach must be specified.")
@@ -91,6 +101,19 @@ def jensen_shannon_divergence(*data, approach: str | None = None, **kwargs):
             "The Jensen-Shannon Divergence is not supported for the "
             f"{estimator_class.__name__} estimator."
         )
+    if not issubclass(
+        estimator_class,
+        (
+            OrdinalEntropyEstimator,
+            BayesEntropyEstimator,
+            DiscreteEntropyEstimator,
+            ShrinkEntropyEstimator,
+            KernelEntropyEstimator,
+        ),
+    ):
+        raise ValueError(f"The approach {approach} is not supported.")
+    if not data:
+        raise ValueError("Jensen-Shannon divergence requires at least one dataset.")
     if issubclass(estimator_class, OrdinalEntropyEstimator):
         # Ordinal JSD relies on the estimator's permutation distribution dict,
         # which the direct native result intentionally does not materialize in
@@ -105,7 +128,18 @@ def jensen_shannon_divergence(*data, approach: str | None = None, **kwargs):
             ShrinkEntropyEstimator,
         ),
     ):
-        return _distribution_jsd(estimator_class, data, kwargs)
+        estimators = tuple(estimator_class(var, **kwargs) for var in data)
+        selected_backend = resolve_backend()
+        if selected_backend == "python":
+            with backend("python"):
+                return _distribution_jsd_from_estimators(estimators)
+        prepared = prepare_discrete_jsd(estimators, selected_backend=selected_backend)
+        if prepared is None:
+            # All-or-nothing fallback: reuse the constructed estimators under
+            # Python so no component can run natively beside the fallback.
+            with backend("python"):
+                return _distribution_jsd_from_estimators(estimators)
+        return prepared.execute()
     if issubclass(estimator_class, KernelEntropyEstimator):
         # The mixture distribution is the union of the data, as the kernel density
         # estimation is applied afterward.

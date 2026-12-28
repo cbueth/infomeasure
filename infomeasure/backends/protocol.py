@@ -62,6 +62,7 @@ __all__ = [
     "NativeOperation",
     "PreparedOperation",
     "execute_prepared_operation",
+    "handle_descriptor_rejection",
     "native_names",
     "prepare_native_operation",
     "register_operation",
@@ -176,12 +177,22 @@ def validate_native_tuple(result, size: int, entry_point: str, fields):
     return result
 
 
-def _descriptor_rejection(selected_backend: str, rejection: DescriptorRejection):
+def handle_descriptor_rejection(selected_backend: str, rejection: DescriptorRejection):
+    """Apply the shared pre-call descriptor rejection policy.
+
+    Hard rejections and explicit ``rust`` raise the unsupported reason; ``auto``
+    emits the Python-owned fallback warning when present and returns ``None`` so
+    the caller falls back to Python.
+    """
     if rejection.hard or selected_backend == "rust":
         raise UnsupportedBackendOperationError(rejection.reason)
     if selected_backend == "auto" and rejection.warning:
         logger.warning(rejection.warning)
     return None
+
+
+def _descriptor_rejection(selected_backend: str, rejection: DescriptorRejection):
+    return handle_descriptor_rejection(selected_backend, rejection)
 
 
 def _invoke_local(operation: NativeOperation, native, prepared, estimator, scale):
