@@ -94,6 +94,22 @@ FAKE_PARITY_CASES = (
         "ordinal_cross_global_calls",
         "ordinal_global_calls",
     ),
+    (
+        "kl",
+        {"k": 1, "noise_level": 0},
+        EXPONENTIAL_P,
+        EXPONENTIAL_Q,
+        "kl_cross_global_calls",
+        "kl_global_calls",
+    ),
+    (
+        "metric",
+        {"k": 1, "noise_level": 0},
+        EXPONENTIAL_P,
+        EXPONENTIAL_Q,
+        "kl_cross_global_calls",
+        "kl_global_calls",
+    ),
 )
 
 BASE_CASES = (
@@ -120,6 +136,14 @@ BASE_CASES = (
         ORDINAL_Q,
         "ordinal_cross_global_calls",
         "ordinal_global_calls",
+    ),
+    (
+        "kl",
+        {"k": 1, "noise_level": 0},
+        EXPONENTIAL_P,
+        EXPONENTIAL_Q,
+        "kl_cross_global_calls",
+        "kl_global_calls",
     ),
 )
 
@@ -216,11 +240,36 @@ REAL_PARITY_CASES = (
         "ordinal_cross_entropy_global",
         "ordinal_entropy_global",
     ),
+    (
+        "kl",
+        {"k": 1, "noise_level": 0},
+        EXPONENTIAL_P,
+        EXPONENTIAL_Q,
+        "e",
+        "kl_cross_entropy_global",
+        "kl_entropy_global",
+    ),
+    (
+        "kl",
+        {"k": 2, "noise_level": 0},
+        EXPONENTIAL_P,
+        EXPONENTIAL_Q,
+        2,
+        "kl_cross_entropy_global",
+        "kl_entropy_global",
+    ),
+    (
+        "metric",
+        {"k": 1, "noise_level": 0},
+        EXPONENTIAL_P,
+        EXPONENTIAL_Q,
+        "e",
+        "kl_cross_entropy_global",
+        "kl_entropy_global",
+    ),
 )
 
 UNSUPPORTED_VALUE_CASES = (
-    ("metric", {"k": 1, "noise_level": 0}, EXPONENTIAL_P, EXPONENTIAL_Q),
-    ("kl", {"k": 1, "noise_level": 0}, EXPONENTIAL_P, EXPONENTIAL_Q),
     ("renyi", {"alpha": 1.0}, EXPONENTIAL_P, EXPONENTIAL_Q),
     ("renyi", {"alpha": 0.9}, EXPONENTIAL_P, EXPONENTIAL_Q),
     ("renyi", {"alpha": 2.0}, EXPONENTIAL_P, EXPONENTIAL_Q),
