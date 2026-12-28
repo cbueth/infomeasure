@@ -202,6 +202,53 @@ def _shrink_local_nats(values):
     return [-math.log(probs[value]) for value in values]
 
 
+def _jsd_entropy_from_probs(probs):
+    return -sum(p * math.log(p) for p in probs.values() if p > 0.0)
+
+
+def _jsd_from_pmfs(pmfs):
+    count = len(pmfs)
+    marginal = sum(_jsd_entropy_from_probs(probs) for probs in pmfs) / count
+    mixture = {}
+    for probs in pmfs:
+        for label, probability in probs.items():
+            mixture[label] = mixture.get(label, 0.0) + probability / count
+    mixture_entropy = -sum(
+        mass * math.log(mass) for mass in mixture.values() if mass > 0.0
+    )
+    return mixture_entropy - marginal
+
+
+def _shrink_probs_from_counts(counts, n):
+    k = len(counts)
+    target = 1.0 / k
+    if n <= 1:
+        lam = 1.0
+    else:
+        probs = {label: count / n for label, count in counts.items()}
+        var_sum = sum(p * (1.0 - p) / (n - 1.0) for p in probs.values())
+        msp = sum((p - target) ** 2 for p in probs.values())
+        lam = 1.0 if msp == 0 else max(0.0, min(1.0, var_sum / msp))
+    return {
+        label: lam * target + (1.0 - lam) * (count / n)
+        for label, count in counts.items()
+    }
+
+
+def _bayes_alpha(alpha_kind, alpha_value, k, n):
+    if alpha_kind == "value":
+        return alpha_value
+    if alpha_kind == "jeffrey":
+        return 0.5
+    if alpha_kind == "laplace":
+        return 1.0
+    if alpha_kind == "sch-grass":
+        return 1.0 / k
+    if alpha_kind == "min-max":
+        return math.sqrt(n) / k
+    raise ValueError(f"Unknown fake Bayes alpha kind: {alpha_kind!r}")
+
+
 def _grassberger_local_nats(values):
     n = len(values)
     counts = _counts(values)
@@ -600,6 +647,9 @@ class FakeLazyNative(_FakeNativeBase):
         "cross_entropy.discrete.mle.global",
         "cross_entropy.discrete.miller_madow.global",
         "cross_entropy.discrete.bayes.global",
+        "jsd.discrete.mle.global",
+        "jsd.discrete.bayes.global",
+        "jsd.discrete.shrink.global",
         "mi.discrete.mle.global",
         "mi.discrete.mle.local",
         "mi.discrete.miller_madow.global",
@@ -672,6 +722,12 @@ class FakeLazyNative(_FakeNativeBase):
         self.cross_mm_global_calls = 0
         self.cross_bayes_global_calls = 0
         self.bayes_cross_args = None
+        self.jsd_calls = 0
+        self.jsd_global_calls = 0
+        self.jsd_mle_global_calls = 0
+        self.jsd_bayes_global_calls = 0
+        self.jsd_shrink_global_calls = 0
+        self.jsd_bayes_args = None
         self.mi_global_calls = 0
         self.mi_local_calls = 0
         self.mi_ansb_calls = 0
@@ -828,6 +884,82 @@ class FakeLazyNative(_FakeNativeBase):
         self.cross_bayes_global_calls += 1
         self.bayes_cross_args = (alpha_kind, alpha_value, k_override)
         return 0.75, True
+
+    # --- Descriptor JSD API ---
+    def _jsd_distribution_counts(self, group):
+        descriptors = self._group_descriptors(group)
+        rows = self._group_rows(group)
+        standalone = (
+            len(descriptors) == 1 and descriptors[0][2] == 1 and descriptors[0][5] == 0
+        )
+        if standalone:
+            return rows
+        if rows and not isinstance(rows[0], tuple):
+            rows = [(value,) for value in rows]
+        ordered = sorted(set(rows))
+        mapping = {row: index for index, row in enumerate(ordered)}
+        return [mapping[row] for row in rows]
+
+    def _jsd_shared_counts(self, groups):
+        shared = {}
+        distributions = []
+        for group in groups:
+            counts = {}
+            for label in self._jsd_distribution_counts(group):
+                canonical = int(label)
+                if canonical not in shared:
+                    shared[canonical] = len(shared)
+                code = shared[canonical]
+                counts[code] = counts.get(code, 0) + 1
+            distributions.append(counts)
+        return distributions
+
+    def _jsd_pmfs(
+        self, groups, approach, *, alpha_kind=None, alpha_value=0.0, k_override=None
+    ):
+        pmfs = []
+        for counts in self._jsd_shared_counts(groups):
+            n = sum(counts.values())
+            if approach == "mle":
+                probs = {label: count / n for label, count in counts.items()}
+            elif approach == "shrink":
+                probs = _shrink_probs_from_counts(counts, n)
+            elif approach == "bayes":
+                k_observed = len(counts)
+                k = k_override if k_override is not None else k_observed
+                alpha = _bayes_alpha(alpha_kind, alpha_value, k, n)
+                weight = n + k * alpha
+                probs = {
+                    label: (count + alpha) / weight for label, count in counts.items()
+                }
+            else:
+                raise ValueError(f"Unknown fake JSD approach: {approach!r}")
+            pmfs.append(probs)
+        return pmfs
+
+    def discrete_jsd_mle_global(self, groups):
+        self.jsd_calls += 1
+        self.jsd_global_calls += 1
+        self.jsd_mle_global_calls += 1
+        return _jsd_from_pmfs(self._jsd_pmfs(groups, "mle"))
+
+    def discrete_jsd_bayes_global(self, groups, alpha_kind, alpha_value, k_override):
+        self.jsd_calls += 1
+        self.jsd_bayes_global_calls += 1
+        self.jsd_bayes_args = (alpha_kind, alpha_value, k_override)
+        pmfs = self._jsd_pmfs(
+            groups,
+            "bayes",
+            alpha_kind=alpha_kind,
+            alpha_value=alpha_value,
+            k_override=k_override,
+        )
+        return _jsd_from_pmfs(pmfs)
+
+    def discrete_jsd_shrink_global(self, groups):
+        self.jsd_calls += 1
+        self.jsd_shrink_global_calls += 1
+        return _jsd_from_pmfs(self._jsd_pmfs(groups, "shrink"))
 
     # --- Descriptor MI/CMI API ---
     def _write_mi_local(self, series, local_address, scale, approach):
