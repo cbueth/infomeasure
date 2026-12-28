@@ -36,7 +36,7 @@ allowed to differ from NumPy's pairwise mean by a few ulp.
 """
 
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from numpy import ndarray
 
@@ -60,10 +60,15 @@ from .registry import register_adapter
 __all__ = [
     "NativeNames",
     "NativeOperation",
+    "PreparedOperation",
+    "execute_prepared_operation",
     "native_names",
+    "prepare_native_operation",
     "register_operation",
     "validate_native_tuple",
 ]
+
+OperationMode = Literal["global", "local", "global_then_unavailable"]
 
 
 @dataclass(frozen=True)
@@ -120,12 +125,28 @@ class NativeOperation:
         return self.local_capability or self.capability
 
 
+@dataclass(frozen=True)
+class PreparedOperation:
+    """O(1) prepared operation ready for phase-2 native invocation."""
+
+    operation: NativeOperation
+    estimator: Any
+    selected_backend: str
+    request: ResultRequest
+    native: Any
+    prepared: Any
+    scale: float
+    mode: OperationMode
+    local_capability_present: bool
+
+
 def register_operation(operation: NativeOperation):
     """Register a request-aware operation; returns the adapter."""
 
     def adapter(estimator, selected_backend, request):
         return _run_operation(operation, estimator, selected_backend, request)
 
+    adapter._native_operation = operation
     register_adapter(operation.estimator_type, adapter, operation.predicate)
     return adapter
 
@@ -192,12 +213,20 @@ def _unavailable_result(operation: NativeOperation, global_value: float):
     )
 
 
-def _run_operation(
+def prepare_native_operation(
     operation: NativeOperation,
     estimator,
     selected_backend: str,
     request: ResultRequest,
-):
+) -> PreparedOperation | object | None:
+    """Phase-1 validation, descriptor preparation and capability decision.
+
+    Returns a :class:`PreparedOperation` ready for invocation, ``None`` for an
+    automatic Python fallback, or ``NOT_APPLICABLE`` so the dispatcher may try
+    another operation. No native calculation entry point is called here; hard
+    errors and explicit-``rust`` rejections raise with the existing protocol
+    precedence.
+    """
     if operation.validate is not None:
         reason = operation.validate(estimator)
         if reason is not None:
@@ -218,7 +247,7 @@ def _run_operation(
             if operation.required_local_capability not in capabilities:
                 # Missing local entry: not applicable before any native call starts.
                 return NOT_APPLICABLE
-            mode = "local"
+            mode: OperationMode = "local"
         else:
             if operation.required_global_capability not in capabilities:
                 return NOT_APPLICABLE
@@ -242,8 +271,38 @@ def _run_operation(
     # native call starts so invalid bases never trigger a core call/fallback.
     scale = entropy_scale(estimator.base)
 
-    if mode == "local":
-        local_result = _invoke_local(operation, native, prepared, estimator, scale)
+    if mode != "local" and operation.invoke_global is None:
+        return unsupported(
+            selected_backend,
+            f"Native operation {operation.capability!r} has no global entry point.",
+        )
+
+    return PreparedOperation(
+        operation=operation,
+        estimator=estimator,
+        selected_backend=selected_backend,
+        request=request,
+        native=native,
+        prepared=prepared,
+        scale=scale,
+        mode=mode,
+        local_capability_present=(
+            operation.required_local_capability is not None
+            and operation.required_local_capability in capabilities
+        ),
+    )
+
+
+def execute_prepared_operation(prepared: PreparedOperation) -> BackendResult:
+    """Phase-2 invocation of a :class:`PreparedOperation` without fallback."""
+    operation = prepared.operation
+    native = prepared.native
+    descriptor = prepared.prepared
+    estimator = prepared.estimator
+    scale = prepared.scale
+
+    if prepared.mode == "local":
+        local_result = _invoke_local(operation, native, descriptor, estimator, scale)
         global_value, local_values = _finish_local_result(
             local_result, derive_global=True
         )
@@ -255,21 +314,21 @@ def _run_operation(
         )
 
     if operation.invoke_global is None:
-        return unsupported(
-            selected_backend,
-            f"Native operation {operation.capability!r} has no global entry point.",
+        raise RuntimeError(
+            f"Prepared native operation {operation.capability!r} has no global "
+            "entry point."
         )
-    native_global = operation.invoke_global(native, prepared, estimator)
+    native_global = operation.invoke_global(native, descriptor, estimator)
     global_value = (
         float(native_global)
         if operation.native_scales_global
         else _scale_global(native_global, scale)
     )
 
-    if mode == "global_then_unavailable" or operation.invoke_local is None:
+    if prepared.mode == "global_then_unavailable" or operation.invoke_local is None:
         return _unavailable_result(operation, global_value)
 
-    if operation.required_local_capability not in capabilities:
+    if not prepared.local_capability_present:
         return BackendResult(
             global_value,
             None,
@@ -278,7 +337,7 @@ def _run_operation(
         )
 
     def local_loader():
-        local_result = _invoke_local(operation, native, prepared, estimator, scale)
+        local_result = _invoke_local(operation, native, descriptor, estimator, scale)
         local_global, local_values = _finish_local_result(
             local_result, derive_global=False
         )
@@ -291,3 +350,15 @@ def _run_operation(
         local_loader=local_loader,
         local_state="lazy",
     )
+
+
+def _run_operation(
+    operation: NativeOperation,
+    estimator,
+    selected_backend: str,
+    request: ResultRequest,
+):
+    prepared = prepare_native_operation(operation, estimator, selected_backend, request)
+    if prepared is NOT_APPLICABLE or prepared is None:
+        return prepared
+    return execute_prepared_operation(prepared)
