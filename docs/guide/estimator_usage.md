@@ -427,6 +427,11 @@ The {ref}`following table <estimator-functions>` shows the available information
     -
     -
     -
+*   - {py:class}`SENECA <infomeasure.estimators.entropy.seneca.SenecaEntropyEstimator>`
+    - X
+    -
+    -
+    -
 *   - {py:class}`Shrinkage <infomeasure.estimators.entropy.shrink.ShrinkEntropyEstimator>`
     - X
     - X[^shrink-local-vals-numerical]
