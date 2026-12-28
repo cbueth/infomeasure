@@ -313,11 +313,6 @@ def execute_prepared_operation(prepared: PreparedOperation) -> BackendResult:
             local_state="lazy",
         )
 
-    if operation.invoke_global is None:
-        raise RuntimeError(
-            f"Prepared native operation {operation.capability!r} has no global "
-            "entry point."
-        )
     native_global = operation.invoke_global(native, descriptor, estimator)
     global_value = (
         float(native_global)

@@ -167,7 +167,7 @@ def test_all_components_prepare_before_any_invoke(monkeypatch):
     assert len(prepared) == 2
     assert records == [("prepare", "a"), ("prepare", "b")]
 
-    results = execute_native_composite(prepared)
+    results = prepared.execute()
 
     assert records == [
         ("prepare", "a"),
@@ -367,6 +367,30 @@ def test_hard_descriptor_rejection_raises_first_without_invoke_or_fallback(
         for record in caplog.records
         if "hard warning must not fallback" in record.message
     ] == []
+
+
+@pytest.mark.parametrize("selected_backend", ["auto", "rust"])
+def test_prepare_native_composite_rejects_non_component(monkeypatch, selected_backend):
+    monkeypatch.setattr(
+        common,
+        "load_native",
+        lambda: pytest.fail("invalid component must fail before native loading"),
+    )
+
+    with pytest.raises(
+        TypeError, match="Composite components must be NativeComponent instances"
+    ):
+        prepare_native_composite([object()], selected_backend=selected_backend)
+
+
+@pytest.mark.parametrize(
+    "invalid_prepared",
+    [None, (), object()],
+    ids=["none", "tuple", "object"],
+)
+def test_execute_native_composite_rejects_non_prepared(invalid_prepared):
+    with pytest.raises(TypeError, match="Expected a PreparedNativeComposite"):
+        execute_native_composite(invalid_prepared)
 
 
 @pytest.mark.parametrize("selected_backend", ["python", "auto", "rust"])
