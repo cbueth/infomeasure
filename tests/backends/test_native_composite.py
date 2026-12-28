@@ -369,6 +369,27 @@ def test_hard_descriptor_rejection_raises_first_without_invoke_or_fallback(
     ] == []
 
 
+def test_prepare_native_composite_consumes_components_lazily(monkeypatch):
+    records = []
+
+    def components():
+        records.append(("construct", "first"))
+        yield NativeComponent(_UnsupportedEstimator())
+        records.append(("construct", "second"))  # pragma: no cover
+        yield NativeComponent(_SyntheticEstimator("second"))
+
+    monkeypatch.setattr(
+        common,
+        "load_native",
+        lambda: pytest.fail("ineligible first component must not load native"),
+    )
+
+    prepared = prepare_native_composite(components(), selected_backend="auto")
+
+    assert prepared is None
+    assert records == [("construct", "first")]
+
+
 @pytest.mark.parametrize("selected_backend", ["auto", "rust"])
 def test_prepare_native_composite_rejects_non_component(monkeypatch, selected_backend):
     monkeypatch.setattr(
