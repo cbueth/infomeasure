@@ -644,6 +644,10 @@ class FakeLazyNative(_FakeNativeBase):
         "entropy.kl.global",
         "entropy.kl.local",
         "cross_entropy.kl.global",
+        "entropy.renyi.global",
+        "cross_entropy.renyi.global",
+        "entropy.tsallis.global",
+        "cross_entropy.tsallis.global",
         "entropy.ordinal.global",
         "entropy.ordinal.local",
         "cross_entropy.ordinal.global",
@@ -704,6 +708,12 @@ class FakeLazyNative(_FakeNativeBase):
         self.kl_local_calls = 0
         self.kl_cross_global_calls = 0
         self.kl_args = None
+        self.renyi_global_calls = 0
+        self.renyi_cross_global_calls = 0
+        self.renyi_args = None
+        self.tsallis_global_calls = 0
+        self.tsallis_cross_global_calls = 0
+        self.tsallis_args = None
         self.ordinal_global_calls = 0
         self.ordinal_local_calls = 0
         self.ordinal_cross_global_calls = 0
@@ -1148,6 +1158,151 @@ class FakeLazyNative(_FakeNativeBase):
             p_matrix = self._kl_noise(p_matrix, noise_level, rng)
             q_matrix = self._kl_noise(q_matrix, noise_level, rng)
         return self._kl_cross_nats(p_matrix, q_matrix, k, ksg_id, minkowski_p)
+
+    # --- Rényi / Tsallis continuous descriptor API ---
+    @staticmethod
+    def _expfam_log_function(base):
+        import numpy as np
+
+        if base == math.e:
+            return np.log
+        ln_base = math.log(base)
+        return lambda value: np.log(value) / ln_base
+
+    @staticmethod
+    def _expfam_components(matrix, k, at, minkowski_p):
+        from scipy.spatial import KDTree
+
+        from infomeasure.estimators.utils.unit_ball_volume import unit_ball_volume
+
+        n_samples, dimension = matrix.shape
+        query_k = k if at is not None else k + 1
+        rho = KDTree(matrix).query(
+            matrix if at is None else at, k=query_k, p=minkowski_p
+        )[0]
+        if rho.ndim == 1:
+            rho = rho[:, None]
+        rho_k = rho[:, query_k - 1]
+        volume = unit_ball_volume(dimension, r=1, p=minkowski_p)
+        return volume, rho_k, n_samples, dimension
+
+    @staticmethod
+    def _expfam_iq(k, q, volume, rho_k, count, dimension):
+        import numpy as np
+        from scipy.special import gamma
+
+        if q == k + 1:
+            return 0.0
+        correction = (gamma(k) / gamma(k + 1 - q)) ** (1 / (1 - q))
+        positive = rho_k[rho_k > 0]
+        return (
+            (count * correction * volume) ** (1 - q)
+            * np.sum((positive**dimension) ** (1 - q))
+            / len(rho_k)
+        )
+
+    @staticmethod
+    def _expfam_i1(k, volume, rho_k, count, dimension, log_function):
+        import numpy as np
+
+        zeta = count * np.exp(-digamma(k)) * volume * rho_k**dimension
+        positive = zeta[zeta > 0]
+        return np.sum(log_function(positive)) / len(zeta)
+
+    def _expfam_self_components(self, data, k, minkowski_p):
+        return self._expfam_components(self._kl_matrix(data), k, None, minkowski_p)
+
+    def _expfam_cross_components(self, p_data, q_data, k, minkowski_p):
+        return self._expfam_components(
+            self._kl_matrix(q_data),
+            k,
+            self._kl_matrix(p_data),
+            minkowski_p,
+        )
+
+    def _renyi_value(self, components, k, alpha, base, *, self_query):
+        volume, rho_k, n_samples, dimension = components
+        count = n_samples - 1 if self_query else n_samples
+        log_base = self._expfam_log_function(base)
+        if alpha != 1:
+            i_q = self._expfam_iq(k, alpha, volume, rho_k, count, dimension)
+            if i_q == 0:
+                return 0.0
+            return float(log_base(i_q) / (1 - alpha))
+        return float(self._expfam_i1(k, volume, rho_k, count, dimension, log_base))
+
+    def _tsallis_value(self, components, k, q, base, *, self_query):
+        volume, rho_k, n_samples, dimension = components
+        count = n_samples - 1 if self_query else n_samples
+        if q != 1:
+            i_q = self._expfam_iq(k, q, volume, rho_k, count, dimension)
+            if i_q == 0:
+                return 0.0
+            return float((1 - i_q) / (q - 1))
+        log_base = self._expfam_log_function(base)
+        return float(self._expfam_i1(k, volume, rho_k, count, dimension, log_base))
+
+    def renyi_entropy_global(
+        self,
+        data,
+        k,
+        alpha,
+        base,
+        minkowski_p,
+        workers=None,
+        force_cpu=False,
+    ):
+        self.renyi_global_calls += 1
+        self.renyi_args = (k, alpha, base, minkowski_p, workers, force_cpu)
+        components = self._expfam_self_components(data, k, minkowski_p)
+        return self._renyi_value(components, k, alpha, base, self_query=True)
+
+    def renyi_cross_entropy_global(
+        self,
+        p_data,
+        q_data,
+        k,
+        alpha,
+        base,
+        minkowski_p,
+        workers=None,
+        force_cpu=False,
+    ):
+        self.renyi_cross_global_calls += 1
+        self.renyi_args = (k, alpha, base, minkowski_p, workers, force_cpu)
+        components = self._expfam_cross_components(p_data, q_data, k, minkowski_p)
+        return self._renyi_value(components, k, alpha, base, self_query=False)
+
+    def tsallis_entropy_global(
+        self,
+        data,
+        k,
+        q,
+        base,
+        minkowski_p,
+        workers=None,
+        force_cpu=False,
+    ):
+        self.tsallis_global_calls += 1
+        self.tsallis_args = (k, q, base, minkowski_p, workers, force_cpu)
+        components = self._expfam_self_components(data, k, minkowski_p)
+        return self._tsallis_value(components, k, q, base, self_query=True)
+
+    def tsallis_cross_entropy_global(
+        self,
+        p_data,
+        q_data,
+        k,
+        q,
+        base,
+        minkowski_p,
+        workers=None,
+        force_cpu=False,
+    ):
+        self.tsallis_cross_global_calls += 1
+        self.tsallis_args = (k, q, base, minkowski_p, workers, force_cpu)
+        components = self._expfam_cross_components(p_data, q_data, k, minkowski_p)
+        return self._tsallis_value(components, k, q, base, self_query=False)
 
     # --- Ordinal continuous descriptor API ---
     def _ordinal_series(self, group):

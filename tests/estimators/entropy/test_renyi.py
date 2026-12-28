@@ -1,7 +1,7 @@
 """Explicit Renyi entropy tests."""
 
 import pytest
-from numpy import inf
+from numpy import inf, nan
 
 from infomeasure import cross_entropy
 from infomeasure.estimators.entropy import (
@@ -59,3 +59,35 @@ def test_renyi_entropy_invalid_alpha(alpha, default_rng):
     data = list(range(10))
     with pytest.raises(ValueError):
         RenyiEntropyEstimator(data, k=1, alpha=alpha)
+
+
+def test_renyi_entropy_minkowski_p_default():
+    """Test the default Minkowski power matches the reference value."""
+    data = [[0, 0], [1, 3], [2, 2], [3, 1], [4, 0]]
+    est = RenyiEntropyEstimator(data, k=1, alpha=1, base=2)
+    assert est.minkowski_p == 2
+    assert est.result() == pytest.approx(5.8842423067491865)
+
+
+@pytest.mark.parametrize(
+    "minkowski_p,expected",
+    [
+        (1.5, 6.01912482729683),
+        (2, 5.8842423067491865),
+        (inf, 5.2327461772768675),
+    ],
+)
+def test_renyi_entropy_minkowski_p_valid(minkowski_p, expected):
+    """Test valid Minkowski powers including infinity."""
+    data = [[0, 0], [1, 3], [2, 2], [3, 1], [4, 0]]
+    est = RenyiEntropyEstimator(data, k=1, alpha=1, base=2, minkowski_p=minkowski_p)
+    assert est.minkowski_p == minkowski_p
+    assert est.result() == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("minkowski_p", [0.5, 0, -1, nan])
+def test_renyi_entropy_invalid_minkowski_p(minkowski_p):
+    """Test the Renyi entropy estimator with invalid Minkowski powers."""
+    data = list(range(10))
+    with pytest.raises(ValueError, match="Minkowski power parameter must be positive"):
+        RenyiEntropyEstimator(data, k=1, alpha=1, minkowski_p=minkowski_p)

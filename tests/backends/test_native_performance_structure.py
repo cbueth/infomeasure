@@ -39,6 +39,9 @@ from infomeasure.estimators import entropy as entropy_module
 from infomeasure.estimators import mutual_information as mutual_information_module
 from infomeasure.estimators import transfer_entropy as transfer_entropy_module
 from infomeasure.estimators.entropy import kozachenko_leonenko as kl_estimator_module
+from infomeasure.estimators.entropy import renyi as renyi_estimator_module
+from infomeasure.estimators.entropy import tsallis as tsallis_estimator_module
+from infomeasure.estimators.utils import exponential_family as exponential_family_module
 from infomeasure.estimators.mutual_information import discrete as mi_discrete_module
 from infomeasure.estimators.transfer_entropy import discrete as te_discrete_module
 from infomeasure.estimators.transfer_entropy import kernel as te_kernel_module
@@ -231,10 +234,10 @@ def _python_entropy(data, approach, *, base="e", local=False, **kwargs):
         return estimator.global_val()
 
 
-def _python_cross(p, q, approach, **kwargs):
+def _python_cross(p, data_q, approach, **kwargs):
     with warnings.catch_warnings(), im.backend("python"):
         warnings.simplefilter("ignore", RuntimeWarning)
-        return im.cross_entropy(p, q, approach=approach, **kwargs)
+        return im.cross_entropy(p, data_q, approach=approach, **kwargs)
 
 
 def _exercise_entropy_flow(approach, kwargs, flow, *, data=DATA, base="e"):
@@ -353,6 +356,26 @@ def strict_prep_guard(monkeypatch, prep_guard):
 
         for name in ("column_stack", "KDTree", "isnan", "unit_ball_volume"):
             monkeypatch.setattr(kl_estimator_module, name, fail(name))
+        monkeypatch.setattr(
+            renyi_estimator_module, "column_stack", fail("column_stack")
+        )
+        monkeypatch.setattr(
+            tsallis_estimator_module, "column_stack", fail("column_stack")
+        )
+        for name in (
+            "calculate_common_entropy_components",
+            "exponential_family_iq",
+            "exponential_family_i1",
+        ):
+            monkeypatch.setattr(renyi_estimator_module, name, fail(name))
+            monkeypatch.setattr(tsallis_estimator_module, name, fail(name))
+        for name in (
+            "KDTree",
+            "calculate_common_entropy_components",
+            "exponential_family_iq",
+            "exponential_family_i1",
+        ):
+            monkeypatch.setattr(exponential_family_module, name, fail(name))
 
         monkeypatch.setattr(
             ordinal_estimator_module,
@@ -2299,3 +2322,96 @@ def test_structural_prep_guard_catches_reintroduced_kl_python_path(strict_prep_g
         kl_estimator_module.column_stack((KERNEL_DATA, KERNEL_OTHER))
     assert "column_stack" in guard.calls
     guard.calls.clear()
+
+
+def test_structural_prep_guard_catches_reintroduced_renyi_tsallis_python_path(
+    strict_prep_guard,
+):
+    guard = strict_prep_guard()
+    with pytest.raises(
+        AssertionError,
+        match="unexpected Python preparation call: calculate_common_entropy_components",
+    ):
+        renyi_estimator_module.calculate_common_entropy_components(None, 1)
+    assert "calculate_common_entropy_components" in guard.calls
+    guard.calls.clear()
+    with pytest.raises(
+        AssertionError,
+        match="unexpected Python preparation call: exponential_family_iq",
+    ):
+        tsallis_estimator_module.exponential_family_iq(
+            None, None, None, None, None, None
+        )
+    assert "exponential_family_iq" in guard.calls
+    guard.calls.clear()
+
+
+# --- Rényi / Tsallis continuous operations --------------------------------
+
+RENYI_TSALLIS_DATA = np.array(
+    [0.1, 0.7, -0.4, 1.3, 0.2, -0.9, 2.1, 0.5, 1.7, -0.3, 0.9, 1.1, 2.4, -1.2],
+    dtype=np.float64,
+)
+RENYI_TSALLIS_P = np.array([0.1, 0.4, -0.2, 0.9, 1.3, -0.5, 1.8, 0.2], dtype=np.float64)
+RENYI_TSALLIS_Q = np.array(
+    [0.2, 0.5, -0.1, 0.8, 1.1, -0.7, 1.6, 0.3, 2.0, -0.9, 0.6], dtype=np.float64
+)
+RENYI_TSALLIS_CASES = (
+    ("renyi", {"alpha": 1.5}),
+    ("renyi", {"alpha": 1.0}),
+    ("tsallis", {"q": 1.5}),
+    ("tsallis", {"q": 1.0}),
+)
+
+
+@pytest.mark.parametrize("approach,kwargs", RENYI_TSALLIS_CASES)
+def test_native_renyi_tsallis_entropy_global_avoids_prep_and_caches(
+    require_native, native_spy, strict_prep_guard, approach, kwargs
+):
+    expected = _python_entropy(RENYI_TSALLIS_DATA, approach, base=2, k=3, **kwargs)
+    guard = strict_prep_guard()
+    native_spy.reset()
+    with warnings.catch_warnings(), im.backend("rust"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        estimator = im.estimator(
+            RENYI_TSALLIS_DATA, measure="h", approach=approach, base=2, k=3, **kwargs
+        )
+        value = estimator.global_val()
+    assert estimator.backend_used == "rust"
+    assert_allclose(value, expected, rtol=1e-9, atol=1e-10)
+    assert estimator.res_local is None
+    assert native_spy.count(f"{approach}_entropy_global") == 1
+    assert native_spy.count_suffix("_local") == 0
+    assert guard.calls == []
+    assert estimator.global_val() == pytest.approx(value)
+    assert native_spy.count(f"{approach}_entropy_global") == 1
+    assert guard.calls == []
+
+
+@pytest.mark.parametrize("approach,kwargs", RENYI_TSALLIS_CASES)
+def test_native_renyi_tsallis_cross_global_avoids_prep(
+    require_native, native_spy, strict_prep_guard, approach, kwargs
+):
+    expected = _python_cross(
+        RENYI_TSALLIS_P, RENYI_TSALLIS_Q, approach, base=2, k=2, **kwargs
+    )
+    guard = strict_prep_guard()
+    native_spy.reset()
+    with warnings.catch_warnings(), im.backend("rust"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        estimator = im.estimator(
+            RENYI_TSALLIS_P,
+            RENYI_TSALLIS_Q,
+            measure="cross_entropy",
+            approach=approach,
+            base=2,
+            k=2,
+            **kwargs,
+        )
+        value = estimator.global_val()
+    assert estimator.backend_used == "rust"
+    assert_allclose(value, expected, rtol=1e-9, atol=1e-10)
+    assert estimator.res_local is None
+    assert native_spy.count(f"{approach}_cross_entropy_global") == 1
+    assert native_spy.count_suffix("_local") == 0
+    assert guard.calls == []
