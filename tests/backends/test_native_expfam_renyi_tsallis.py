@@ -637,6 +637,73 @@ def test_adapter_cross_dimension_precedence(family):
     )
 
 
+@pytest.mark.parametrize("family", FAMILIES)
+def test_adapter_nonfinite_minkowski_stub_rejection(family):
+    class NanComparable:
+        @staticmethod
+        def __ge__(other):
+            return True
+
+        @staticmethod
+        def __le__(other):
+            return True
+
+        @staticmethod
+        def __float__():
+            return nan
+
+    estimator = _adapter_estimator("entropy", family, minkowski_p=NanComparable())
+    issue = _PREPARERS[(family, "entropy")](estimator)
+    assert isinstance(issue, DescriptorRejection)
+    assert issue.hard is False
+    assert "non-finite minkowski_p" in issue.reason
+    assert "using the Python backend instead" in issue.warning
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+def test_adapter_prepare_empty_joint_tuple_rejection(family):
+    estimator = _adapter_estimator("entropy", family, _native_raw_inputs=lambda: ((),))
+    issue = _PREPARERS[(family, "entropy")](estimator)
+    assert isinstance(issue, DescriptorRejection)
+    assert issue.hard is False
+    assert "empty data" in issue.reason
+    assert "using the Python backend instead" in issue.warning
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+def test_native_empty_joint_tuple_falls_back_or_raises(fake_native, family):
+    kwargs = {_PARAM_NAMES[family]: 1.5}
+    with _backend("auto"):
+        estimator = im.estimator((), measure="h", approach=family, k=2, **kwargs)
+        with pytest.raises(ValueError, match="at least one array"):
+            estimator.global_val()
+    assert estimator.backend_used == "python"
+    assert getattr(fake_native, f"{family}_global_calls") == 0
+    with (
+        _backend("rust"),
+        pytest.raises(UnsupportedBackendOperationError, match="empty data"),
+    ):
+        im.estimator((), measure="h", approach=family, k=2, **kwargs).global_val()
+    assert getattr(fake_native, f"{family}_global_calls") == 0
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+def test_adapter_cross_descriptor_column_mismatch_direct(family):
+    estimator = _adapter_estimator(
+        "cross",
+        family,
+        _native_raw_inputs=lambda: ((P_CROSS, P_CROSS[::-1]), P_CROSS),
+    )
+    with pytest.raises(ValueError, match="same dimensionality"):
+        _PREPARERS[(family, "cross")](estimator)
+
+
+def test_adapter_cross_local_error_helper():
+    error = adapter._cross_local_error()
+    assert isinstance(error, UnsupportedOperation)
+    assert str(error) == CROSS_ENTROPY_LOCAL_VALUES_ERROR
+
+
 def test_adapter_tsallis_q_not_one_does_not_touch_base():
     class ExplodingBase:
         def __eq__(self, other):
@@ -863,6 +930,25 @@ def test_native_raw_inputs_direct_fallback_and_snapshot_branches(family):
 
     assert module._snapshot_raw_lookup(None, None) == {}
     assert module._snapshot_raw_lookup((object(),), (object(),)) == {}
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+def test_renyi_tsallis_snapshot_lookup_defensive_shape_branches(family):
+    module = _MODULES[family]
+    view_first = array([[1.0], [2.0]], dtype=float64)
+    view_second = array([[3.0], [4.0]], dtype=float64)
+    raw_first = array([1.0, 2.0], dtype=float64)
+    lookup = module._snapshot_raw_lookup((view_first,), (raw_first,))
+    assert lookup[module._ndarray_metadata_key(view_first)] is raw_first
+    assert module._snapshot_raw_lookup((view_first,), (object(),)) == {}
+    assert module._snapshot_raw_lookup((object(),), (object(),)) == {}
+    lookup = module._snapshot_raw_lookup(((view_first, view_second),), ((raw_first,),))
+    assert lookup[module._ndarray_metadata_key(view_first)] is raw_first
+    assert module._snapshot_raw_lookup(((view_first, view_second),), (None,)) == {}
+    lookup = module._snapshot_raw_lookup((view_first, view_second), (raw_first,))
+    assert lookup[module._ndarray_metadata_key(view_first)] is raw_first
+    assert module._snapshot_raw_lookup((view_first, view_second), None) == {}
+    assert module._snapshot_raw_lookup(None, None) == {}
 
 
 def _deleted_data_outcome(backend, family):

@@ -45,6 +45,14 @@ def test_tsallis_cross_entropy_k1():
     assert result == pytest.approx(1.2059175397628703)
 
 
+def test_tsallis_cross_entropy_zero_branch():
+    """Test Tsallis cross-entropy with q equal to k + 1."""
+    data_p = [0.0, 1.0, 3.0, 6.0, 10.0, 15.0, 21.0, 28.0]
+    data_q = [0.1, 1.2, 2.9, 6.1, 9.8, 15.2, 21.1, 27.9]
+    result = cross_entropy(data_p, data_q, approach="tsallis", k=1, q=2.0)
+    assert result == 0.0
+
+
 @pytest.mark.parametrize("k", [0, -1, -10, None])
 def test_tsallis_entropy_invalid_k(k, default_rng):
     """Test the discrete entropy estimator with invalid k."""
