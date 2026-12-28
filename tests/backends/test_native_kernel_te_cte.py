@@ -1,5 +1,7 @@
 """Real-extension and protocol tests for native kernel TE/CTE operations."""
 
+from contextlib import contextmanager
+from functools import partial
 from io import UnsupportedOperation
 import logging
 from types import SimpleNamespace
@@ -98,25 +100,96 @@ CTE_STEP_WARNING = (
 )
 
 
+_DEFAULT_COND = object()
+
+
+@contextmanager
+def _backend(backend):
+    with warnings.catch_warnings(), im.backend(backend):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        yield
+
+
+def _make_estimator(measure, *data, cond=_DEFAULT_COND, **kwargs):
+    if measure != "te":
+        kwargs["cond"] = COND if cond is _DEFAULT_COND else cond
+    return im.estimator(*data, measure=measure, approach="kernel", **kwargs)
+
+
 def _wire(value):
     descriptor = continuous_variable_descriptor(value)
     assert isinstance(descriptor, NativeGroup), descriptor
     return descriptor.wire
 
 
-def _python_estimate(measure, data, *, cond=None, base="e", local=False, **kwargs):
-    extra = {"cond": cond} if measure == "cte" else {}
-    with warnings.catch_warnings(), im.backend("python"):
-        warnings.simplefilter("ignore", RuntimeWarning)
+def _wire_or_none(value):
+    return None if value is None else _wire(value)
+
+
+def _expect_value_error(match, func, *args, **kwargs):
+    with pytest.raises(ValueError, match=match):
+        func(*args, **kwargs)
+
+
+def _assert_value_error_cases(cases):
+    for label, match, func, args in cases:
         try:
-            estimator = im.estimator(
-                *data,
-                measure=measure,
-                approach="kernel",
-                base=base,
-                **extra,
-                **kwargs,
-            )
+            _expect_value_error(match, func, *args)
+        except Exception as error:
+            raise AssertionError(f"{label}: {error}") from error
+
+
+def _expect_prepare_error(match, prepare, **kwargs):
+    _expect_value_error(match, prepare, _estimator_kwargs(**kwargs))
+
+
+def _assert_rejection(issue, fragments, *, hard=None):
+    assert isinstance(issue, DescriptorRejection)
+    if hard is not None:
+        assert issue.hard is hard
+    for fragment in fragments:
+        assert fragment in issue.reason
+
+
+def _direct_call(
+    native,
+    measure,
+    entry,
+    source_wire,
+    dest_wire,
+    cond_wire,
+    history,
+    bandwidth,
+    kernel,
+    *tail,
+):
+    src_hist = history.get("src_hist_len", 1)
+    dest_hist = history.get("dest_hist_len", 1)
+    step = history.get("step_size", 1)
+    if measure == "te":
+        args = (source_wire, dest_wire, src_hist, dest_hist, step, bandwidth, kernel)
+    else:
+        cond_hist = history.get("cond_hist_len", 1)
+        args = (
+            source_wire,
+            dest_wire,
+            cond_wire,
+            src_hist,
+            dest_hist,
+            cond_hist,
+            step,
+            bandwidth,
+            kernel,
+        )
+    return getattr(native, f"kernel_{measure}_{entry}")(*args, *tail)
+
+
+def _python_estimate(
+    measure, data, *, cond=_DEFAULT_COND, base="e", local=False, **kwargs
+):
+    with _backend("python"):
+        try:
+            estimator = _make_estimator(measure, *data, cond=cond, base=base, **kwargs)
             if local:
                 return (
                     estimator.global_val(),
@@ -133,23 +206,14 @@ def _native_estimate(
     measure,
     data,
     *,
-    cond=None,
+    cond=_DEFAULT_COND,
     base="e",
     local=False,
     backend="rust",
     **kwargs,
 ):
-    extra = {"cond": cond} if measure == "cte" else {}
-    with warnings.catch_warnings(), im.backend(backend):
-        warnings.simplefilter("ignore", RuntimeWarning)
-        estimator = im.estimator(
-            *data,
-            measure=measure,
-            approach="kernel",
-            base=base,
-            **extra,
-            **kwargs,
-        )
+    with _backend(backend):
+        estimator = _make_estimator(measure, *data, cond=cond, base=base, **kwargs)
         if local:
             global_value = estimator.global_val()
             local_values = estimator.local_vals()
@@ -177,19 +241,19 @@ def _estimator_kwargs(**overrides):
     return SimpleNamespace(**values)
 
 
-def _outcome(measure, data, cond, backend, *, base="e", local=False, **kwargs):
-    extra = {"cond": cond} if measure == "cte" else {}
-    with warnings.catch_warnings(), im.backend(backend):
-        warnings.simplefilter("ignore", RuntimeWarning)
+def _outcome(
+    measure,
+    data,
+    cond=_DEFAULT_COND,
+    backend="rust",
+    *,
+    base="e",
+    local=False,
+    **kwargs,
+):
+    with _backend(backend):
         try:
-            estimator = im.estimator(
-                *data,
-                measure=measure,
-                approach="kernel",
-                base=base,
-                **extra,
-                **kwargs,
-            )
+            estimator = _make_estimator(measure, *data, cond=cond, base=base, **kwargs)
             global_value = estimator.global_val()
             local_values = estimator.local_vals() if local else None
             return estimator, global_value, local_values, None
@@ -242,6 +306,38 @@ def _positive_error(measure):
     return TE_POSITIVE_ERROR if measure == "te" else CTE_POSITIVE_ERROR
 
 
+def _cond_for(measure):
+    return COND if measure == "cte" else None
+
+
+def _warning_messages(caplog, needle):
+    return [record.message for record in caplog.records if needle in record.message]
+
+
+def _assert_log_contains(caplog, *fragments):
+    assert any(
+        all(fragment in record.message for fragment in fragments)
+        for record in caplog.records
+    )
+
+
+def _assert_step_warning(caplog, measure, expected=1):
+    needle = _step_warning(measure)
+    assert _warning_messages(caplog, needle) == [needle] * expected
+
+
+def _stat_kwargs(measure, **overrides):
+    values = dict(
+        bandwidth=0.8,
+        kernel="box",
+        base=2,
+        seed=8,
+        cond=_cond_for(measure),
+    )
+    values.update(overrides)
+    return values
+
+
 def _expected_local_length(n, history, measure):
     max_hist = max(
         history.get("src_hist_len", 1),
@@ -288,6 +384,13 @@ def native_spy(monkeypatch, require_native):
     spy = NativeCallSpy(require_native)
     monkeypatch.setattr(common, "load_native", lambda: spy)
     return spy
+
+
+@pytest.fixture
+def fake_native(monkeypatch):
+    native = FakeLazyNative()
+    monkeypatch.setattr(common, "load_native", lambda: native)
+    return native
 
 
 # --- Adapter helper unit tests --------------------------------------------
@@ -408,154 +511,124 @@ def test_adapter_raw_step_warning_non_comparable_attribute():
     ids=["te", "cte"],
 )
 def test_adapter_prepare_emits_step_warning(caplog, prepare, kind):
-    needle = _step_warning(kind)
     caplog.clear()
     with caplog.at_level(logging.WARNING):
         prepared = prepare(_estimator_kwargs(step_size=2))
     assert isinstance(prepared, (adapter._PreparedKernelTE, adapter._PreparedKernelCTE))
-    messages = [record.message for record in caplog.records if needle in record.message]
-    assert messages == [needle]
+    _assert_step_warning(caplog, kind)
 
 
 def test_adapter_te_noninteger_step_warns_before_positive_error(caplog):
-    needle = TE_STEP_WARNING
     caplog.clear()
     with (
         caplog.at_level(logging.WARNING),
         pytest.raises(ValueError, match=TE_POSITIVE_ERROR),
     ):
         adapter._prepare_kernel_te(_estimator_kwargs(step_size=1.5))
-    messages = [record.message for record in caplog.records if needle in record.message]
-    assert messages == [needle]
+    _assert_step_warning(caplog, "te")
 
 
 def test_adapter_prepare_rejections_and_error_precedence():
-    issue = adapter._prepare_kernel_te(
-        _estimator_kwargs(source=array(["a", "b"] * (N // 2)))
-    )
-    assert isinstance(issue, DescriptorRejection)
-    assert issue.hard is False
-    assert "does not support dtype" in issue.reason
+    prepare_te = adapter._prepare_kernel_te
+    prepare_cte = adapter._prepare_kernel_cte
+    issue = prepare_te(_estimator_kwargs(source=array(["a", "b"] * (N // 2))))
+    _assert_rejection(issue, ("does not support dtype",), hard=False)
     assert "using the Python backend instead" in issue.warning
 
-    issue = adapter._prepare_kernel_cte(_estimator_kwargs(cond=NON_CONTIGUOUS_2D[:N]))
-    assert isinstance(issue, DescriptorRejection)
-    assert issue.hard is True
+    issue = prepare_cte(_estimator_kwargs(cond=NON_CONTIGUOUS_2D[:N]))
+    _assert_rejection(issue, (), hard=True)
     assert issue.warning is None
 
-    with pytest.raises(ValueError, match="The bandwidth must be a positive number."):
-        adapter._prepare_kernel_te(_estimator_kwargs(bandwidth=0))
-    with pytest.raises(ValueError, match="Unsupported kernel type: bad"):
-        adapter._prepare_kernel_te(_estimator_kwargs(kernel="bad"))
-    with pytest.raises(ValueError, match=TE_POSITIVE_ERROR):
-        adapter._prepare_kernel_te(_estimator_kwargs(src_hist_len=0))
-    with pytest.raises(ValueError, match=CTE_POSITIVE_ERROR):
-        adapter._prepare_kernel_cte(_estimator_kwargs(cond_hist_len=1.5))
-    with pytest.raises(ValueError, match=TE_HISTORY_ERROR):
-        adapter._prepare_kernel_te(
-            _estimator_kwargs(source=SOURCE[:2], dest=DEST[:2], src_hist_len=2)
-        )
-    with pytest.raises(ValueError, match=CTE_HISTORY_ERROR):
-        adapter._prepare_kernel_cte(
-            _estimator_kwargs(
-                source=SOURCE[:2],
-                dest=DEST[:2],
-                cond=COND[:2],
-                cond_hist_len=2,
-            )
-        )
-    with pytest.raises(ValueError, match=TE_POSITIVE_ERROR):
-        adapter._prepare_kernel_te(
-            _estimator_kwargs(
-                source=SOURCE[:8],
-                dest=DEST[:8],
-                src_hist_len=0,
-                step_size=2,
-                bandwidth=0,
-            )
-        )
-    with pytest.raises(ValueError, match=TE_HISTORY_ERROR):
-        adapter._prepare_kernel_te(
-            _estimator_kwargs(
-                source=SOURCE[:8],
-                dest=DEST[:8],
-                src_hist_len=9,
-                bandwidth=0,
-            )
-        )
-    with pytest.raises(ValueError, match="The bandwidth must be a positive number."):
-        adapter._prepare_kernel_te(_estimator_kwargs(bandwidth=0, kernel="bad"))
+    _expect_prepare_error(
+        "The bandwidth must be a positive number.", prepare_te, bandwidth=0
+    )
+    _expect_prepare_error("Unsupported kernel type: bad", prepare_te, kernel="bad")
+    _expect_prepare_error(TE_POSITIVE_ERROR, prepare_te, src_hist_len=0)
+    _expect_prepare_error(CTE_POSITIVE_ERROR, prepare_cte, cond_hist_len=1.5)
+    _expect_prepare_error(
+        TE_HISTORY_ERROR,
+        prepare_te,
+        source=SOURCE[:2],
+        dest=DEST[:2],
+        src_hist_len=2,
+    )
+    _expect_prepare_error(
+        CTE_HISTORY_ERROR,
+        prepare_cte,
+        source=SOURCE[:2],
+        dest=DEST[:2],
+        cond=COND[:2],
+        cond_hist_len=2,
+    )
+    _expect_prepare_error(
+        TE_POSITIVE_ERROR,
+        prepare_te,
+        source=SOURCE[:8],
+        dest=DEST[:8],
+        src_hist_len=0,
+        step_size=2,
+        bandwidth=0,
+    )
+    _expect_prepare_error(
+        TE_HISTORY_ERROR,
+        prepare_te,
+        source=SOURCE[:8],
+        dest=DEST[:8],
+        src_hist_len=9,
+        bandwidth=0,
+    )
+    _expect_prepare_error(
+        "The bandwidth must be a positive number.",
+        prepare_te,
+        bandwidth=0,
+        kernel="bad",
+    )
 
-    shape = adapter._prepare_kernel_te(
+    shape = prepare_te(
         _estimator_kwargs(
             source=zeros((N, 0), dtype=float64),
             dest=zeros((N, 0), dtype=float64),
         )
     )
-    assert isinstance(shape, DescriptorRejection)
-    assert shape.hard is False
-    assert "0-dimensional or zero-column" in shape.reason
-    zero_dim = adapter._prepare_kernel_te(
-        _estimator_kwargs(source=array(1.0), dest=array(2.0))
-    )
-    assert isinstance(zero_dim, DescriptorRejection)
-    assert "0-dimensional or zero-column" in zero_dim.reason
+    _assert_rejection(shape, ("0-dimensional or zero-column",), hard=False)
+    zero_dim = prepare_te(_estimator_kwargs(source=array(1.0), dest=array(2.0)))
+    _assert_rejection(zero_dim, ("0-dimensional or zero-column",))
 
-    row_issue = adapter._prepare_kernel_te(_estimator_kwargs(dest=DEST[:16]))
-    assert isinstance(row_issue, DescriptorRejection)
-    assert row_issue.hard is False
-    assert "same number of rows" in row_issue.reason
-    assert "all data arrays" in row_issue.reason
-    row_cte = adapter._prepare_kernel_cte(_estimator_kwargs(cond=COND[:16]))
-    assert isinstance(row_cte, DescriptorRejection)
-    assert "same number of rows" in row_cte.reason
-    assert "all data and conditioning arrays" in row_cte.reason
-
-    high_source = zeros((N, 17), dtype=float64)
-    high_dest = zeros((N, 8), dtype=float64)
-    dimension = adapter._prepare_kernel_te(
-        _estimator_kwargs(source=high_source, dest=high_dest)
+    row_issue = prepare_te(_estimator_kwargs(dest=DEST[:16]))
+    _assert_rejection(row_issue, ("same number of rows", "all data arrays"), hard=False)
+    row_cte = prepare_cte(_estimator_kwargs(cond=COND[:16]))
+    _assert_rejection(
+        row_cte, ("same number of rows", "all data and conditioning arrays")
     )
-    assert isinstance(dimension, DescriptorRejection)
-    assert dimension.hard is False
-    assert "at most 32 dimensions" in dimension.reason
-    embedded_dimension = adapter._prepare_kernel_te(
+
+    dimension = prepare_te(
+        _estimator_kwargs(
+            source=zeros((N, 17), dtype=float64), dest=zeros((N, 8), dtype=float64)
+        )
+    )
+    _assert_rejection(dimension, ("at most 32 dimensions",), hard=False)
+    embedded_dimension = prepare_te(
         _estimator_kwargs(src_hist_len=16, dest_hist_len=16)
     )
-    assert isinstance(embedded_dimension, DescriptorRejection)
-    assert "at most 32 dimensions" in embedded_dimension.reason
+    _assert_rejection(embedded_dimension, ("at most 32 dimensions",))
 
-    workers = adapter._prepare_kernel_te(_estimator_kwargs(_requested_workers=0))
-    assert isinstance(workers, DescriptorRejection)
-    assert workers.hard is False
-    assert "worker" in workers.reason
-    bandwidth = adapter._prepare_kernel_te(_estimator_kwargs(bandwidth=nan))
-    assert isinstance(bandwidth, DescriptorRejection)
-    assert bandwidth.hard is False
-    assert "bandwidth" in bandwidth.reason
-    extreme = adapter._prepare_kernel_te(
-        _estimator_kwargs(bandwidth=1e-200, kernel="box")
-    )
-    assert isinstance(extreme, DescriptorRejection)
-    assert "bandwidth" in extreme.reason
+    workers = prepare_te(_estimator_kwargs(_requested_workers=0))
+    _assert_rejection(workers, ("worker",), hard=False)
+    bandwidth = prepare_te(_estimator_kwargs(bandwidth=nan))
+    _assert_rejection(bandwidth, ("bandwidth",), hard=False)
+    extreme = prepare_te(_estimator_kwargs(bandwidth=1e-200, kernel="box"))
+    _assert_rejection(extreme, ("bandwidth",))
 
-    resampling = adapter._prepare_kernel_te(_estimator_kwargs(permute_src=True))
-    assert isinstance(resampling, DescriptorRejection)
-    assert resampling.hard is False
-    assert "orchestrate" in resampling.reason
+    resampling = prepare_te(_estimator_kwargs(permute_src=True))
+    _assert_rejection(resampling, ("orchestrate",), hard=False)
     assert "using the Python backend instead" in resampling.warning
-    resample_cte = adapter._prepare_kernel_cte(
-        _estimator_kwargs(resample_src=np.random.default_rng(1))
-    )
-    assert isinstance(resample_cte, DescriptorRejection)
-    assert "orchestrate" in resample_cte.reason
+    resample_cte = prepare_cte(_estimator_kwargs(resample_src=np.random.default_rng(1)))
+    _assert_rejection(resample_cte, ("orchestrate",))
 
     hard = array([1.0, 2.0], dtype=FOREIGN_FLOAT64)
-    rejection = adapter._prepare_kernel_te(
-        _estimator_kwargs(source=hard, dest=DEST[:2])
+    _assert_rejection(
+        prepare_te(_estimator_kwargs(source=hard, dest=DEST[:2])), (), hard=True
     )
-    assert isinstance(rejection, DescriptorRejection)
-    assert rejection.hard is True
 
 
 def test_adapter_prepare_hard_rejection_precedes_soft_and_resampling(monkeypatch):
@@ -575,17 +648,9 @@ def test_adapter_prepare_hard_rejection_precedes_soft_and_resampling(monkeypatch
 
 def test_kernel_te_raw_capture_after_prop_time_and_views():
     original = SOURCE.copy()
-    with warnings.catch_warnings(), im.backend("python"):
-        warnings.simplefilter("ignore", RuntimeWarning)
-        estimator = im.estimator(
-            original,
-            DEST,
-            measure="te",
-            approach="kernel",
-            bandwidth=0.8,
-            kernel="box",
-            prop_time=2,
-            step_size=2,
+    with _backend("python"):
+        estimator = _make_estimator(
+            "te", original, DEST, bandwidth=0.8, kernel="box", prop_time=2, step_size=2
         )
     sliced_source = original[:-4]
     sliced_dest = DEST[4:]
@@ -614,16 +679,9 @@ def test_kernel_te_raw_capture_after_prop_time_and_views():
 
 
 def test_kernel_cte_raw_capture_cond_snapshot():
-    with warnings.catch_warnings(), im.backend("python"):
-        warnings.simplefilter("ignore", RuntimeWarning)
-        estimator = im.estimator(
-            SOURCE,
-            DEST,
-            measure="cte",
-            approach="kernel",
-            cond=COND,
-            bandwidth=0.8,
-            kernel="box",
+    with _backend("python"):
+        estimator = _make_estimator(
+            "cte", SOURCE, DEST, cond=COND, bandwidth=0.8, kernel="box"
         )
     assert estimator.cond is estimator._native_raw_cond
     assert estimator.cond is estimator._native_cond_snapshot
@@ -638,16 +696,8 @@ def test_kernel_cte_raw_capture_cond_snapshot():
 
 
 def test_kernel_te_private_snapshot_and_raw_fallback():
-    with warnings.catch_warnings(), im.backend("python"):
-        warnings.simplefilter("ignore", RuntimeWarning)
-        estimator = im.estimator(
-            SOURCE,
-            DEST,
-            measure="te",
-            approach="kernel",
-            bandwidth=0.8,
-            kernel="box",
-        )
+    with _backend("python"):
+        estimator = _make_estimator("te", SOURCE, DEST, bandwidth=0.8, kernel="box")
     estimator._native_source_snapshot = None
     assert estimator._native_source_input() is estimator.source
     estimator._native_source_snapshot = estimator.source
@@ -664,19 +714,16 @@ def test_kernel_te_private_snapshot_and_raw_fallback():
 
 
 def _assignment_outcome(measure, assign, backend, **kwargs):
-    extra = {"cond": COND} if measure == "cte" else {}
-    with warnings.catch_warnings(), im.backend(backend):
-        warnings.simplefilter("ignore", RuntimeWarning)
+    with _backend(backend):
         try:
-            estimator = im.estimator(
+            estimator = _make_estimator(
+                measure,
                 SOURCE,
                 DEST,
-                measure=measure,
-                approach="kernel",
+                cond=COND,
                 base="e",
                 bandwidth=0.8,
                 kernel="box",
-                **extra,
                 **kwargs,
             )
             assign(estimator)
@@ -694,16 +741,8 @@ def test_kernel_te_cte_reassignment_and_inplace_mutation(require_native):
         bandwidth=1.0,
         kernel="box",
     )[0]
-    with warnings.catch_warnings(), im.backend("rust"):
-        warnings.simplefilter("ignore", RuntimeWarning)
-        estimator = im.estimator(
-            SOURCE,
-            DEST,
-            measure=measure,
-            approach="kernel",
-            bandwidth=1.0,
-            kernel="box",
-        )
+    with _backend("rust"):
+        estimator = _make_estimator(measure, SOURCE, DEST, bandwidth=1.0, kernel="box")
         assert estimator.global_val() == pytest.approx(
             _python_estimate(measure, (SOURCE, DEST), bandwidth=1.0, kernel="box")[0],
             rel=1e-9,
@@ -718,15 +757,9 @@ def test_kernel_te_cte_reassignment_and_inplace_mutation(require_native):
 
     source_copy = SOURCE.copy()
     dest_copy = DEST.copy()
-    with warnings.catch_warnings(), im.backend("rust"):
-        warnings.simplefilter("ignore", RuntimeWarning)
-        mutated = im.estimator(
-            source_copy,
-            dest_copy,
-            measure="te",
-            approach="kernel",
-            bandwidth=0.8,
-            kernel="box",
+    with _backend("rust"):
+        mutated = _make_estimator(
+            "te", source_copy, dest_copy, bandwidth=0.8, kernel="box"
         )
         first = mutated.global_val()
         source_copy[:] = source_copy[::-1]
@@ -741,16 +774,9 @@ def test_kernel_te_cte_reassignment_and_inplace_mutation(require_native):
     assert second != pytest.approx(first)
 
     cond_copy = COND.copy()
-    with warnings.catch_warnings(), im.backend("rust"):
-        warnings.simplefilter("ignore", RuntimeWarning)
-        mutated_cte = im.estimator(
-            SOURCE,
-            DEST,
-            measure="cte",
-            approach="kernel",
-            cond=cond_copy,
-            bandwidth=0.8,
-            kernel="box",
+    with _backend("rust"):
+        mutated_cte = _make_estimator(
+            "cte", SOURCE, DEST, cond=cond_copy, bandwidth=0.8, kernel="box"
         )
         first_cte = mutated_cte.global_val()
         cond_copy[:] = cond_copy[::-1]
@@ -816,16 +842,13 @@ def test_kernel_te_cte_deleted_input_rust_rejected_and_restored(
         else (lambda estimator: delattr(estimator, "cond"))
     )
     with (
-        warnings.catch_warnings(),
-        im.backend("rust"),
+        _backend("rust"),
         pytest.raises(UnsupportedBackendOperationError),
     ):
-        warnings.simplefilter("ignore", RuntimeWarning)
-        estimator = im.estimator(
+        estimator = _make_estimator(
+            measure,
             SOURCE,
             DEST,
-            measure=measure,
-            approach="kernel",
             cond=COND if measure == "cte" else None,
             bandwidth=0.8,
             kernel="box",
@@ -833,11 +856,10 @@ def test_kernel_te_cte_deleted_input_rust_rejected_and_restored(
         assign(estimator)
         estimator.global_val()
 
-    restored = im.estimator(
+    restored = _make_estimator(
+        measure,
         SOURCE,
         DEST,
-        measure=measure,
-        approach="kernel",
         cond=COND if measure == "cte" else None,
         bandwidth=0.8,
         kernel="box",
@@ -853,8 +875,7 @@ def test_kernel_te_cte_deleted_input_rust_rejected_and_restored(
         bandwidth=0.8,
         kernel="box",
     )[0]
-    with warnings.catch_warnings(), im.backend("rust"):
-        warnings.simplefilter("ignore", RuntimeWarning)
+    with _backend("rust"):
         assert restored.global_val() == pytest.approx(expected, rel=1e-9, abs=1e-10)
     assert restored.backend_used == "rust"
 
@@ -879,155 +900,98 @@ def test_native_kernel_te_cte_capabilities_and_methods(require_native):
         assert callable(getattr(require_native, name))
 
 
-def test_native_kernel_te_direct_abi_parity_and_scaling(require_native):
+@pytest.mark.parametrize(
+    "measure,scale,global_workers,force_cpu,history,history_cond",
+    [
+        pytest.param(
+            "te",
+            2.0,
+            2,
+            True,
+            {"src_hist_len": 2, "dest_hist_len": 1, "step_size": 2},
+            None,
+            id="te",
+        ),
+        pytest.param(
+            "cte",
+            2.5,
+            -1,
+            False,
+            {
+                "src_hist_len": 1,
+                "dest_hist_len": 2,
+                "cond_hist_len": 2,
+                "step_size": 2,
+            },
+            MATRIX_COND,
+            id="cte",
+        ),
+    ],
+)
+def test_native_kernel_te_direct_abi_parity_and_scaling(
+    require_native, measure, scale, global_workers, force_cpu, history, history_cond
+):
+    data = (SOURCE, DEST)
+    cond = _cond_for(measure)
     source_wire = _wire(SOURCE)
     dest_wire = _wire(DEST)
-    expected_global = _python_estimate(
-        "te", (SOURCE, DEST), bandwidth=0.8, kernel="box"
-    )[0]
-    expected_local = _python_estimate(
-        "te", (SOURCE, DEST), bandwidth=0.8, kernel="box", local=True
-    )[1]
-    assert require_native.kernel_te_global(
-        source_wire, dest_wire, 1, 1, 1, 0.8, "box"
-    ) == pytest.approx(expected_global)
-    assert require_native.kernel_te_global(
-        source_wire, dest_wire, 1, 1, 1, 0.8, "box", 2, True
-    ) == pytest.approx(expected_global)
-
-    output = full(N, 424242.0, dtype=float64)
-    global_value = require_native.kernel_te_local(
+    cond_wire = _wire_or_none(cond)
+    direct_global = partial(
+        _direct_call,
+        require_native,
+        measure,
+        "global",
         source_wire,
         dest_wire,
-        1,
-        1,
-        1,
-        0.8,
-        "box",
-        int(output.ctypes.data),
-        1.0,
+        cond_wire,
     )
+    direct_local = partial(
+        _direct_call,
+        require_native,
+        measure,
+        "local",
+        source_wire,
+        dest_wire,
+        cond_wire,
+    )
+    expected_global, expected_local, _, _ = _python_estimate(
+        measure, data, bandwidth=0.8, kernel="box", local=True
+    )
+    assert direct_global({}, 0.8, "box") == pytest.approx(expected_global)
+    assert direct_global({}, 0.8, "box", global_workers, force_cpu) == pytest.approx(
+        expected_global
+    )
+
+    output = full(N, 424242.0, dtype=float64)
+    global_value = direct_local({}, 0.8, "box", int(output.ctypes.data), 1.0)
     assert_allclose(output[: N - 1], expected_local, rtol=1e-9, atol=1e-10)
     assert np.all(output[N - 1 :] == 424242.0)
     assert global_value == pytest.approx(expected_global, rel=1e-9, abs=1e-10)
 
     scaled = full(N - 1, 424242.0, dtype=float64)
-    scaled_global = require_native.kernel_te_local(
-        source_wire,
-        dest_wire,
-        1,
-        1,
-        1,
-        0.8,
-        "box",
-        int(scaled.ctypes.data),
-        2.0,
-        1,
-    )
-    assert_allclose(scaled, expected_local * 2.0, rtol=1e-9, atol=1e-10)
-    assert scaled_global == pytest.approx(expected_global * 2.0, rel=1e-9, abs=1e-10)
+    scaled_global = direct_local({}, 0.8, "box", int(scaled.ctypes.data), scale, 1)
+    assert_allclose(scaled, expected_local * scale, rtol=1e-9, atol=1e-10)
+    assert scaled_global == pytest.approx(expected_global * scale, rel=1e-9, abs=1e-10)
 
+    history_data = (MATRIX_SOURCE, MATRIX_DEST)
     history_global, history_local, _, _ = _python_estimate(
-        "te",
-        (MATRIX_SOURCE, MATRIX_DEST),
+        measure,
+        history_data,
+        cond=history_cond,
         bandwidth=1.0,
         kernel="gaussian",
         local=True,
-        src_hist_len=2,
-        dest_hist_len=1,
-        step_size=2,
+        **history,
     )
-    history_output = empty((N - 2 * 2 + 2 - 1) // 2, dtype=float64)
-    history_result = require_native.kernel_te_local(
+    history_output = empty(_expected_local_length(N, history, measure), dtype=float64)
+    history_result = _direct_call(
+        require_native,
+        measure,
+        "local",
         _wire(MATRIX_SOURCE),
         _wire(MATRIX_DEST),
-        2,
-        1,
-        2,
-        1.0,
-        "gaussian",
-        int(history_output.ctypes.data),
-        1.0,
-    )
-    assert_allclose(history_output, history_local, rtol=1e-9, atol=1e-10)
-    assert history_result == pytest.approx(history_global, rel=1e-9, abs=1e-10)
-
-
-def test_native_kernel_cte_direct_abi_parity_and_scaling(require_native):
-    source_wire = _wire(SOURCE)
-    dest_wire = _wire(DEST)
-    cond_wire = _wire(COND)
-    expected_global = _python_estimate(
-        "cte", (SOURCE, DEST), cond=COND, bandwidth=0.8, kernel="box"
-    )[0]
-    expected_local = _python_estimate(
-        "cte", (SOURCE, DEST), cond=COND, bandwidth=0.8, kernel="box", local=True
-    )[1]
-    assert require_native.kernel_cte_global(
-        source_wire, dest_wire, cond_wire, 1, 1, 1, 1, 0.8, "box"
-    ) == pytest.approx(expected_global)
-    assert require_native.kernel_cte_global(
-        source_wire, dest_wire, cond_wire, 1, 1, 1, 1, 0.8, "box", -1, False
-    ) == pytest.approx(expected_global)
-
-    output = full(N, 424242.0, dtype=float64)
-    global_value = require_native.kernel_cte_local(
-        source_wire,
-        dest_wire,
-        cond_wire,
-        1,
-        1,
-        1,
-        1,
-        0.8,
-        "box",
-        int(output.ctypes.data),
-        1.0,
-    )
-    assert_allclose(output[: N - 1], expected_local, rtol=1e-9, atol=1e-10)
-    assert np.all(output[N - 1 :] == 424242.0)
-    assert global_value == pytest.approx(expected_global, rel=1e-9, abs=1e-10)
-
-    scaled = full(N - 1, 424242.0, dtype=float64)
-    scaled_global = require_native.kernel_cte_local(
-        source_wire,
-        dest_wire,
-        cond_wire,
-        1,
-        1,
-        1,
-        1,
-        0.8,
-        "box",
-        int(scaled.ctypes.data),
-        2.5,
-        1,
-    )
-    assert_allclose(scaled, expected_local * 2.5, rtol=1e-9, atol=1e-10)
-    assert scaled_global == pytest.approx(expected_global * 2.5, rel=1e-9, abs=1e-10)
-
-    history_global, history_local, _, _ = _python_estimate(
-        "cte",
-        (MATRIX_SOURCE, MATRIX_DEST),
-        cond=MATRIX_COND,
-        bandwidth=1.0,
-        kernel="gaussian",
-        local=True,
-        src_hist_len=1,
-        dest_hist_len=2,
-        cond_hist_len=2,
-        step_size=2,
-    )
-    local_length = (N - 2 * 2 + 2 - 1) // 2
-    history_output = empty(local_length, dtype=float64)
-    history_result = require_native.kernel_cte_local(
-        _wire(MATRIX_SOURCE),
-        _wire(MATRIX_DEST),
-        _wire(MATRIX_COND),
-        1,
-        2,
-        2,
-        2,
+        _wire_or_none(history_cond),
+        history,
         1.0,
         "gaussian",
         int(history_output.ctypes.data),
@@ -1138,157 +1102,179 @@ def test_native_kernel_te_cte_direct_error_validation(require_native):
     dest_wire = _wire(DEST)
     cond_wire = _wire(COND)
     output = zeros(N, dtype=float64)
-    with pytest.raises(ValueError, match="must not be null"):
-        require_native.kernel_te_local(
-            source_wire, dest_wire, 1, 1, 1, 0.8, "box", 0, 1.0
-        )
-    with pytest.raises(ValueError, match="aligned to 8 bytes"):
-        require_native.kernel_te_local(
-            source_wire,
-            dest_wire,
-            1,
-            1,
-            1,
-            0.8,
-            "box",
-            int(output.ctypes.data) + 1,
-            1.0,
-        )
-    with pytest.raises(ValueError, match="aligned to 8 bytes"):
-        require_native.kernel_cte_local(
-            source_wire,
-            dest_wire,
-            cond_wire,
-            1,
-            1,
-            1,
-            1,
-            0.8,
-            "box",
-            int(output.ctypes.data) + 1,
-            1.0,
-        )
-    with pytest.raises(ValueError, match="The bandwidth must be a positive"):
-        require_native.kernel_te_global(source_wire, dest_wire, 1, 1, 1, 0.0, "box")
-    with pytest.raises(ValueError, match="The bandwidth must be a positive"):
-        require_native.kernel_cte_global(
-            source_wire, dest_wire, cond_wire, 1, 1, 1, 1, nan, "box"
-        )
-    with pytest.raises(ValueError, match="Unsupported kernel type: Box"):
-        require_native.kernel_te_global(source_wire, dest_wire, 1, 1, 1, 1.0, "Box")
-    with pytest.raises(ValueError, match="Invalid number of workers 0"):
-        require_native.kernel_te_global(source_wire, dest_wire, 1, 1, 1, 1.0, "box", 0)
-    with pytest.raises(ValueError, match="Invalid number of workers -2"):
-        require_native.kernel_cte_global(
-            source_wire, dest_wire, cond_wire, 1, 1, 1, 1, 1.0, "box", -2
-        )
-    with pytest.raises(ValueError, match=TE_HISTORY_ERROR):
-        require_native.kernel_te_global(
-            _wire(SOURCE[:2]), _wire(DEST[:2]), 2, 1, 1, 1.0, "box"
-        )
-    with pytest.raises(ValueError, match=CTE_HISTORY_ERROR):
-        require_native.kernel_cte_global(
-            _wire(SOURCE[:2]),
-            _wire(DEST[:2]),
-            _wire(COND[:2]),
-            1,
-            1,
-            2,
-            1,
-            1.0,
-            "box",
-        )
+    local_pointer = int(output.ctypes.data)
+    te_global = partial(require_native.kernel_te_global, source_wire, dest_wire)
+    te_local = partial(require_native.kernel_te_local, source_wire, dest_wire)
+    cte_global = partial(
+        require_native.kernel_cte_global, source_wire, dest_wire, cond_wire
+    )
+    cte_local = partial(
+        require_native.kernel_cte_local, source_wire, dest_wire, cond_wire
+    )
+    short_source = _wire(SOURCE[:2])
+    short_dest = _wire(DEST[:2])
+    short_cond = _wire(COND[:2])
+    other_dest = _wire(DEST[:4])
+    other_cond = _wire(COND[:4])
     bad_source = SOURCE.copy()
     bad_source[3] = nan
-    with pytest.raises(ValueError, match="data must be finite"):
-        require_native.kernel_te_global(
-            _wire(bad_source), dest_wire, 1, 1, 1, 1.0, "box"
-        )
     bad_cond = COND.copy()
     bad_cond[2] = inf
-    with pytest.raises(ValueError, match="data must be finite"):
-        require_native.kernel_cte_global(
-            source_wire, dest_wire, _wire(bad_cond), 1, 1, 1, 1, 1.0, "box"
-        )
-    with pytest.raises(ValueError, match="same number of rows"):
-        require_native.kernel_te_global(
-            source_wire, _wire(DEST[:8]), 1, 1, 1, 1.0, "box"
-        )
-    with pytest.raises(ValueError, match="same number of rows"):
-        require_native.kernel_cte_global(
-            source_wire, dest_wire, _wire(COND[:8]), 1, 1, 1, 1, 1.0, "box"
-        )
-    short_source = _wire(SOURCE[:2])
-    other_dest = _wire(DEST[:4])
-    local_pointer = int(output.ctypes.data)
-    with pytest.raises(ValueError, match="same number of rows"):
-        require_native.kernel_te_global(short_source, other_dest, 2, 1, 1, 1.0, "box")
-    with pytest.raises(ValueError, match="same number of rows"):
-        require_native.kernel_te_local(
-            short_source,
-            other_dest,
-            2,
-            1,
-            1,
-            1.0,
-            "box",
-            local_pointer,
-            1.0,
-        )
-    other_cond = _wire(COND[:4])
-    with pytest.raises(ValueError, match="same number of rows"):
-        require_native.kernel_cte_global(
-            short_source, other_dest, other_cond, 2, 1, 1, 1, 1.0, "box"
-        )
-    with pytest.raises(ValueError, match="same number of rows"):
-        require_native.kernel_cte_local(
-            short_source,
-            other_dest,
-            other_cond,
-            2,
-            1,
-            1,
-            1,
-            1.0,
-            "box",
-            local_pointer,
-            1.0,
-        )
-    with pytest.raises(ValueError, match="Gaussian kernel requires at least 2"):
-        require_native.kernel_te_global(
-            _wire(array([1.0, 2.0])),
-            _wire(array([2.0, 1.0])),
-            1,
-            1,
-            1,
-            1.0,
-            "gaussian",
-        )
-    with pytest.raises(ValueError, match="effective rank zero"):
-        require_native.kernel_te_global(
-            _wire(zeros(4)),
-            _wire(zeros(4)),
-            1,
-            1,
-            1,
-            1.0,
-            "gaussian",
-        )
-    with pytest.raises(ValueError, match="at most 32 dimensions"):
-        require_native.kernel_te_global(
-            _wire(zeros((4, 17), dtype=float64)),
-            _wire(zeros((4, 8), dtype=float64)),
-            1,
-            1,
-            1,
-            1.0,
-            "box",
-        )
     empty_descriptor = (int(array([1.0]).ctypes.data), 0, 1, 11, 8, 0)
-    with pytest.raises(ValueError, match="kernel estimator requires non-empty"):
-        require_native.kernel_te_global(
-            (empty_descriptor,), dest_wire, 1, 1, 1, 1.0, "box"
-        )
+    cases = (
+        ("null-pointer", "must not be null", te_local, (1, 1, 1, 0.8, "box", 0, 1.0)),
+        (
+            "te-misaligned",
+            "aligned to 8 bytes",
+            te_local,
+            (1, 1, 1, 0.8, "box", local_pointer + 1, 1.0),
+        ),
+        (
+            "cte-misaligned",
+            "aligned to 8 bytes",
+            cte_local,
+            (1, 1, 1, 1, 0.8, "box", local_pointer + 1, 1.0),
+        ),
+        (
+            "te-bandwidth",
+            "The bandwidth must be a positive",
+            te_global,
+            (1, 1, 1, 0.0, "box"),
+        ),
+        (
+            "cte-bandwidth",
+            "The bandwidth must be a positive",
+            cte_global,
+            (1, 1, 1, 1, nan, "box"),
+        ),
+        (
+            "te-kernel",
+            "Unsupported kernel type: Box",
+            te_global,
+            (1, 1, 1, 1.0, "Box"),
+        ),
+        (
+            "te-workers",
+            "Invalid number of workers 0",
+            te_global,
+            (1, 1, 1, 1.0, "box", 0),
+        ),
+        (
+            "cte-workers",
+            "Invalid number of workers -2",
+            cte_global,
+            (1, 1, 1, 1, 1.0, "box", -2),
+        ),
+        (
+            "te-history",
+            TE_HISTORY_ERROR,
+            partial(require_native.kernel_te_global, short_source, short_dest),
+            (2, 1, 1, 1.0, "box"),
+        ),
+        (
+            "cte-history",
+            CTE_HISTORY_ERROR,
+            partial(
+                require_native.kernel_cte_global, short_source, short_dest, short_cond
+            ),
+            (1, 1, 2, 1, 1.0, "box"),
+        ),
+        (
+            "te-nonfinite",
+            "data must be finite",
+            partial(require_native.kernel_te_global, _wire(bad_source), dest_wire),
+            (1, 1, 1, 1.0, "box"),
+        ),
+        (
+            "cte-nonfinite",
+            "data must be finite",
+            partial(
+                require_native.kernel_cte_global,
+                source_wire,
+                dest_wire,
+                _wire(bad_cond),
+            ),
+            (1, 1, 1, 1, 1.0, "box"),
+        ),
+        (
+            "te-row-short-dest",
+            "same number of rows",
+            partial(require_native.kernel_te_global, source_wire, _wire(DEST[:8])),
+            (1, 1, 1, 1.0, "box"),
+        ),
+        (
+            "cte-row-short-cond",
+            "same number of rows",
+            partial(
+                require_native.kernel_cte_global,
+                source_wire,
+                dest_wire,
+                _wire(COND[:8]),
+            ),
+            (1, 1, 1, 1, 1.0, "box"),
+        ),
+        (
+            "te-row-short-source",
+            "same number of rows",
+            partial(require_native.kernel_te_global, short_source, other_dest),
+            (2, 1, 1, 1.0, "box"),
+        ),
+        (
+            "te-local-row-short-source",
+            "same number of rows",
+            partial(require_native.kernel_te_local, short_source, other_dest),
+            (2, 1, 1, 1.0, "box", local_pointer, 1.0),
+        ),
+        (
+            "cte-row-short-source",
+            "same number of rows",
+            partial(
+                require_native.kernel_cte_global, short_source, other_dest, other_cond
+            ),
+            (2, 1, 1, 1, 1.0, "box"),
+        ),
+        (
+            "cte-local-row-short-source",
+            "same number of rows",
+            partial(
+                require_native.kernel_cte_local, short_source, other_dest, other_cond
+            ),
+            (2, 1, 1, 1, 1.0, "box", local_pointer, 1.0),
+        ),
+        (
+            "gaussian-too-few-samples",
+            "Gaussian kernel requires at least 2",
+            partial(
+                require_native.kernel_te_global,
+                _wire(array([1.0, 2.0])),
+                _wire(array([2.0, 1.0])),
+            ),
+            (1, 1, 1, 1.0, "gaussian"),
+        ),
+        (
+            "gaussian-rank-zero",
+            "effective rank zero",
+            partial(require_native.kernel_te_global, _wire(zeros(4)), _wire(zeros(4))),
+            (1, 1, 1, 1.0, "gaussian"),
+        ),
+        (
+            "too-many-dimensions",
+            "at most 32 dimensions",
+            partial(
+                require_native.kernel_te_global,
+                _wire(zeros((4, 17), dtype=float64)),
+                _wire(zeros((4, 8), dtype=float64)),
+            ),
+            (1, 1, 1, 1.0, "box"),
+        ),
+        (
+            "empty-descriptor",
+            "kernel estimator requires non-empty",
+            partial(require_native.kernel_te_global, (empty_descriptor,), dest_wire),
+            (1, 1, 1, 1.0, "box"),
+        ),
+    )
+    _assert_value_error_cases(cases)
 
 
 @pytest.mark.parametrize("value", [0, -1])
@@ -1361,17 +1347,14 @@ def test_native_kernel_te_cte_parity_global_and_local(
 def test_native_kernel_te_cte_matches_cmi_identity(
     require_native, prep_guard, measure, kernel, base
 ):
-    cond = COND if measure == "cte" else None
     history_cond = (
         DEST[:-1] if measure == "te" else np.column_stack((DEST[:-1], COND[:-1]))
     )
-    with warnings.catch_warnings(), im.backend("python"):
-        warnings.simplefilter("ignore", RuntimeWarning)
-        cmi_estimator = im.estimator(
+    with _backend("python"):
+        cmi_estimator = _make_estimator(
+            "cmi",
             SOURCE[:-1],
             DEST[1:],
-            measure="cmi",
-            approach="kernel",
             cond=history_cond,
             bandwidth=0.8,
             kernel=kernel,
@@ -1383,7 +1366,6 @@ def test_native_kernel_te_cte_matches_cmi_identity(
     global_value, local_values, estimator = _native_estimate(
         measure,
         (SOURCE, DEST),
-        cond=cond,
         bandwidth=0.8,
         kernel=kernel,
         base=base,
@@ -1401,11 +1383,9 @@ def test_native_kernel_te_cte_matches_cmi_identity(
 def test_native_kernel_te_cte_base_scaling_parity(
     require_native, prep_guard, measure, kernel, base
 ):
-    cond = COND if measure == "cte" else None
     expected_global, expected_local, _, _ = _python_estimate(
         measure,
         (SOURCE, DEST),
-        cond=cond,
         base=base,
         local=True,
         bandwidth=0.8,
@@ -1415,7 +1395,6 @@ def test_native_kernel_te_cte_base_scaling_parity(
     global_value, local_values, estimator = _native_estimate(
         measure,
         (SOURCE, DEST),
-        cond=cond,
         base=base,
         local=True,
         bandwidth=0.8,
@@ -1482,32 +1461,26 @@ def test_native_kernel_cte_prop_time_and_offset_rejected(
     require_native, kernel, prop_time, backend
 ):
     with (
-        warnings.catch_warnings(),
-        im.backend(backend),
+        _backend(backend),
         pytest.raises(ValueError, match="not compatible"),
     ):
-        warnings.simplefilter("ignore", RuntimeWarning)
-        im.estimator(
+        _make_estimator(
+            "cte",
             SOURCE,
             DEST,
-            measure="cte",
-            approach="kernel",
             cond=COND,
             bandwidth=0.8,
             kernel=kernel,
             prop_time=prop_time,
         ).global_val()
     with (
-        warnings.catch_warnings(),
-        im.backend(backend),
+        _backend(backend),
         pytest.raises(ValueError, match="not compatible"),
     ):
-        warnings.simplefilter("ignore", RuntimeWarning)
-        im.estimator(
+        _make_estimator(
+            "cte",
             SOURCE,
             DEST,
-            measure="cte",
-            approach="kernel",
             cond=COND,
             bandwidth=0.8,
             kernel=kernel,
@@ -1616,11 +1589,9 @@ def test_native_kernel_te_cte_worker_modes_parity(
     measure,
 ):
     estimator_args = {} if workers == "omitted" else {"workers": workers}
-    cond = COND if measure == "cte" else None
     expected_global, expected_local, _, _ = _python_estimate(
         measure,
         (SOURCE, DEST),
-        cond=cond,
         bandwidth=0.8,
         kernel="gaussian",
         base=2,
@@ -1631,7 +1602,6 @@ def test_native_kernel_te_cte_worker_modes_parity(
     global_value, local_values, estimator = _native_estimate(
         measure,
         (SOURCE, DEST),
-        cond=cond,
         bandwidth=0.8,
         kernel="gaussian",
         base=2,
@@ -1668,12 +1638,10 @@ def test_native_kernel_te_cte_lazy_flow_and_caching(
     expected_global_calls,
     expected_local_calls,
 ):
-    cond = COND if measure == "cte" else None
     kwargs = dict(bandwidth=0.8, kernel="gaussian", base=2)
     expected_global, expected_local, _, _ = _python_estimate(
         measure,
         (SOURCE, DEST),
-        cond=cond,
         local=True,
         **kwargs,
     )
@@ -1681,16 +1649,8 @@ def test_native_kernel_te_cte_lazy_flow_and_caching(
     native_spy.reset()
     global_name = "kernel_te_global" if measure == "te" else "kernel_cte_global"
     local_name = "kernel_te_local" if measure == "te" else "kernel_cte_local"
-    with warnings.catch_warnings(), im.backend("rust"):
-        warnings.simplefilter("ignore", RuntimeWarning)
-        estimator = im.estimator(
-            SOURCE,
-            DEST,
-            measure=measure,
-            approach="kernel",
-            cond=cond,
-            **kwargs,
-        )
+    with _backend("rust"):
+        estimator = _make_estimator(measure, SOURCE, DEST, **kwargs)
         if intent == "global":
             global_value = estimator.global_val()
             assert estimator.res_local is None
@@ -1732,11 +1692,9 @@ def test_native_kernel_te_cte_lazy_flow_and_caching(
 def test_native_kernel_te_cte_numpy_scalar_bases_use_native(
     require_native, prep_guard, measure, base
 ):
-    cond = COND if measure == "cte" else None
     expected_value = _python_estimate(
         measure,
         (SOURCE, DEST),
-        cond=cond,
         base=base,
         bandwidth=0.8,
         kernel="box",
@@ -1745,7 +1703,6 @@ def test_native_kernel_te_cte_numpy_scalar_bases_use_native(
     value, estimator = _native_estimate(
         measure,
         (SOURCE, DEST),
-        cond=cond,
         base=base,
         bandwidth=0.8,
         kernel="box",
@@ -1764,21 +1721,12 @@ def test_native_kernel_te_cte_numpy_scalar_bases_use_native(
 def test_native_kernel_te_cte_invalid_bandwidth_errors(
     require_native, measure, bandwidth, backend
 ):
-    cond = COND if measure == "cte" else None
     with (
-        warnings.catch_warnings(),
-        im.backend(backend),
+        _backend(backend),
         pytest.raises(ValueError, match="The bandwidth must be a positive number."),
     ):
-        warnings.simplefilter("ignore", RuntimeWarning)
-        im.estimator(
-            SOURCE,
-            DEST,
-            measure=measure,
-            approach="kernel",
-            cond=cond,
-            bandwidth=bandwidth,
-            kernel="box",
+        _make_estimator(
+            measure, SOURCE, DEST, bandwidth=bandwidth, kernel="box"
         ).global_val()
 
 
@@ -1788,24 +1736,15 @@ def test_native_kernel_te_cte_invalid_bandwidth_errors(
 def test_native_kernel_te_cte_invalid_kernel_errors(
     require_native, measure, kernel, backend
 ):
-    cond = COND if measure == "cte" else None
     with (
-        warnings.catch_warnings(),
-        im.backend(backend),
+        _backend(backend),
         pytest.raises(
             ValueError,
             match=f"Unsupported kernel type: {kernel}. Use 'gaussian' or 'box'.",
         ),
     ):
-        warnings.simplefilter("ignore", RuntimeWarning)
-        im.estimator(
-            SOURCE,
-            DEST,
-            measure=measure,
-            approach="kernel",
-            cond=cond,
-            bandwidth=0.8,
-            kernel=kernel,
+        _make_estimator(
+            measure, SOURCE, DEST, bandwidth=0.8, kernel=kernel
         ).global_val()
 
 
@@ -1815,14 +1754,11 @@ def test_native_kernel_te_cte_invalid_kernel_errors(
 def test_native_kernel_te_cte_invalid_positive_history_errors(
     require_native, measure, field, value, backend
 ):
-    cond = COND if measure == "cte" else None
     with im.backend(backend), pytest.raises(ValueError, match=_positive_error(measure)):
-        im.estimator(
+        _make_estimator(
+            measure,
             SOURCE,
             DEST,
-            measure=measure,
-            approach="kernel",
-            cond=cond,
             bandwidth=0.8,
             kernel="box",
             **{field: value},
@@ -1834,17 +1770,14 @@ def test_native_kernel_te_cte_invalid_positive_history_errors(
 def test_native_kernel_te_cte_huge_history_errors(
     require_native, measure, field, backend
 ):
-    cond = COND if measure == "cte" else None
     with (
         im.backend(backend),
         pytest.raises(ValueError, match=_history_error(measure)),
     ):
-        im.estimator(
+        _make_estimator(
+            measure,
             SOURCE,
             DEST,
-            measure=measure,
-            approach="kernel",
-            cond=cond,
             bandwidth=0.8,
             kernel="box",
             **{field: 2**100},
@@ -1867,27 +1800,17 @@ def test_native_kernel_te_cte_too_short_history_warning_precedence(
     source = array([1.0, 2.0])
     dest = array([2.0, 1.0])
     cond = array([0.5, 0.5])
-    extra = {"cond": cond} if measure == "cte" else {}
     caplog.clear()
     with (
         caplog.at_level(logging.WARNING),
         im.backend(backend),
         pytest.raises(ValueError, match=_history_error(measure)),
     ):
-        im.estimator(
-            source,
-            dest,
-            measure=measure,
-            approach="kernel",
-            bandwidth=0.8,
-            kernel="box",
-            **extra,
-            **settings,
+        _make_estimator(
+            measure, source, dest, bandwidth=0.8, kernel="box", cond=cond, **settings
         ).global_val()
-    needle = _step_warning(measure)
-    messages = [record.message for record in caplog.records if needle in record.message]
     silent = settings["src_hist_len"] > 1 or settings["dest_hist_len"] > 1
-    assert messages == ([] if silent else [needle])
+    _assert_step_warning(caplog, measure, expected=0 if silent else 1)
 
 
 @pytest.mark.parametrize("measure", ["te", "cte"])
@@ -1896,26 +1819,22 @@ def test_native_kernel_te_cte_empty_data_history_error_and_warning(
     require_native, caplog, measure, backend
 ):
     empty = array([], dtype=float64)
-    extra = {"cond": empty} if measure == "cte" else {}
-    needle = _step_warning(measure)
     caplog.clear()
     with (
         caplog.at_level(logging.WARNING),
         im.backend(backend),
         pytest.raises(ValueError, match=_history_error(measure)),
     ):
-        im.estimator(
+        _make_estimator(
+            measure,
             empty,
             empty,
-            measure=measure,
-            approach="kernel",
+            cond=empty,
             bandwidth=0.8,
             kernel="box",
             step_size=2,
-            **extra,
         ).global_val()
-    messages = [record.message for record in caplog.records if needle in record.message]
-    assert messages == [needle]
+    _assert_step_warning(caplog, measure)
 
 
 @pytest.mark.parametrize("measure", ["te", "cte"])
@@ -1926,25 +1845,13 @@ def test_native_kernel_te_cte_empty_data_history_error_and_warning(
 def test_native_kernel_te_cte_step_warning_once_for_native_flows(
     require_native, caplog, measure, flow, backend
 ):
-    cond = COND if measure == "cte" else None
-    extra = {"cond": cond} if measure == "cte" else {}
-    needle = _step_warning(measure)
     caplog.clear()
     with (
         caplog.at_level(logging.WARNING),
-        warnings.catch_warnings(),
-        im.backend(backend),
+        _backend(backend),
     ):
-        warnings.simplefilter("ignore", RuntimeWarning)
-        estimator = im.estimator(
-            SOURCE,
-            DEST,
-            measure=measure,
-            approach="kernel",
-            bandwidth=0.8,
-            kernel="box",
-            step_size=2,
-            **extra,
+        estimator = _make_estimator(
+            measure, SOURCE, DEST, bandwidth=0.8, kernel="box", step_size=2
         )
         if flow == "global":
             estimator.global_val()
@@ -1957,14 +1864,13 @@ def test_native_kernel_te_cte_step_warning_once_for_native_flows(
             estimator.global_val()
             estimator.local_vals()
     assert estimator.backend_used == "rust"
-    messages = [record.message for record in caplog.records if needle in record.message]
-    assert messages == [needle]
+    _assert_step_warning(caplog, measure)
 
 
 def _nonfinite_transfer_case(measure, field, bad_value):
     source = SOURCE
     dest = DEST
-    cond = COND if measure == "cte" else None
+    cond = _cond_for(measure)
     if field == "source":
         source = SOURCE.copy()
         source[3] = bad_value
@@ -1985,15 +1891,9 @@ def test_native_kernel_te_cte_nonfinite_values_rejected(
     require_native, measure, field, kernel, bad_value, backend
 ):
     data, cond = _nonfinite_transfer_case(measure, field, bad_value)
-    with warnings.catch_warnings(), im.backend(backend):
-        warnings.simplefilter("ignore", RuntimeWarning)
-        estimator = im.estimator(
-            *data,
-            measure=measure,
-            approach="kernel",
-            cond=cond,
-            bandwidth=0.8,
-            kernel=kernel,
+    with _backend(backend):
+        estimator = _make_estimator(
+            measure, *data, cond=cond, bandwidth=0.8, kernel=kernel
         )
         with pytest.raises(ValueError, match="data must be finite"):
             estimator.global_val()
@@ -2013,28 +1913,16 @@ def test_native_kernel_te_cte_nonfinite_values_rejected(
 def test_native_kernel_te_cte_step_warning_before_hard_validation_errors(
     require_native, caplog, measure, backend, overrides, match
 ):
-    cond = COND if measure == "cte" else None
-    needle = _step_warning(measure)
     kwargs = {"bandwidth": 0.8, "kernel": "box", "step_size": 2}
     kwargs.update(overrides)
     caplog.clear()
     with (
         caplog.at_level(logging.WARNING),
-        warnings.catch_warnings(),
-        im.backend(backend),
+        _backend(backend),
         pytest.raises(ValueError, match=match),
     ):
-        warnings.simplefilter("ignore", RuntimeWarning)
-        im.estimator(
-            SOURCE,
-            DEST,
-            measure=measure,
-            approach="kernel",
-            cond=cond,
-            **kwargs,
-        ).global_val()
-    messages = [record.message for record in caplog.records if needle in record.message]
-    assert messages == [needle]
+        _make_estimator(measure, SOURCE, DEST, **kwargs).global_val()
+    _assert_step_warning(caplog, measure)
 
 
 @pytest.mark.parametrize(
@@ -2046,26 +1934,16 @@ def test_native_kernel_te_cte_step_warning_before_hard_validation_errors(
 def test_native_kernel_te_cte_noninteger_step_positive_error_warning_parity(
     require_native, caplog, measure, expected_warnings, backend
 ):
-    cond = COND if measure == "cte" else None
-    needle = _step_warning(measure)
     caplog.clear()
     with (
         caplog.at_level(logging.WARNING),
         im.backend(backend),
         pytest.raises(ValueError, match=_positive_error(measure)),
     ):
-        im.estimator(
-            SOURCE,
-            DEST,
-            measure=measure,
-            approach="kernel",
-            cond=cond,
-            bandwidth=0.8,
-            kernel="box",
-            step_size=1.5,
+        _make_estimator(
+            measure, SOURCE, DEST, bandwidth=0.8, kernel="box", step_size=1.5
         ).global_val()
-    messages = [record.message for record in caplog.records if needle in record.message]
-    assert len(messages) == expected_warnings
+    _assert_step_warning(caplog, measure, expected=expected_warnings)
 
 
 @pytest.mark.parametrize("measure", ["te", "cte"])
@@ -2073,29 +1951,22 @@ def test_native_kernel_te_cte_noninteger_step_positive_error_warning_parity(
 def test_native_kernel_te_cte_step_warning_before_hard_layout_error(
     require_native, caplog, measure, backend
 ):
-    cond = COND if measure == "cte" else None
     foreign_source = array(SOURCE, dtype=FOREIGN_FLOAT64)
-    needle = _step_warning(measure)
     caplog.clear()
     with (
         caplog.at_level(logging.WARNING),
-        warnings.catch_warnings(),
-        im.backend(backend),
+        _backend(backend),
         pytest.raises(UnsupportedBackendOperationError, match="non-native byte order"),
     ):
-        warnings.simplefilter("ignore", RuntimeWarning)
-        im.estimator(
+        _make_estimator(
+            measure,
             foreign_source,
             DEST,
-            measure=measure,
-            approach="kernel",
-            cond=cond,
             bandwidth=0.8,
             kernel="box",
             step_size=2,
         ).global_val()
-    messages = [record.message for record in caplog.records if needle in record.message]
-    assert messages == [needle]
+    _assert_step_warning(caplog, measure)
 
 
 @pytest.mark.parametrize("measure", ["te", "cte"])
@@ -2104,28 +1975,24 @@ def test_native_kernel_te_cte_step_warning_before_hard_layout_error(
 def test_native_kernel_te_cte_one_sample_history_error(
     require_native, measure, kernel, backend
 ):
-    extra = {"cond": array([1.0])} if measure == "cte" else {}
+    cond = array([1.0]) if measure == "cte" else None
     with (
-        warnings.catch_warnings(),
-        im.backend(backend),
+        _backend(backend),
         pytest.raises(ValueError, match=_history_error(measure)),
     ):
-        warnings.simplefilter("ignore", RuntimeWarning)
-        im.estimator(
+        _make_estimator(
+            measure,
             array([1.0]),
             array([2.0]),
-            measure=measure,
-            approach="kernel",
+            cond=cond,
             bandwidth=0.8,
             kernel=kernel,
-            **extra,
         ).global_val()
 
 
 @pytest.mark.parametrize("measure", ["te", "cte"])
 def test_native_kernel_te_cte_box_two_samples(require_native, measure):
     cond = array([2.0, 1.0]) if measure == "cte" else None
-    extra = {"cond": cond} if measure == "cte" else {}
     expected_global, expected_local, _, _ = _python_estimate(
         measure,
         (array([1.0, 2.0]), array([2.0, 1.0])),
@@ -2134,16 +2001,14 @@ def test_native_kernel_te_cte_box_two_samples(require_native, measure):
         kernel="box",
         local=True,
     )
-    with warnings.catch_warnings(), im.backend("rust"):
-        warnings.simplefilter("ignore", RuntimeWarning)
-        estimator = im.estimator(
+    with _backend("rust"):
+        estimator = _make_estimator(
+            measure,
             array([1.0, 2.0]),
             array([2.0, 1.0]),
-            measure=measure,
-            approach="kernel",
+            cond=cond,
             bandwidth=0.8,
             kernel="box",
-            **extra,
         )
         assert estimator.global_val() == pytest.approx(
             expected_global, rel=1e-9, abs=1e-12
@@ -2157,39 +2022,33 @@ def test_native_kernel_te_cte_box_two_samples(require_native, measure):
 def test_native_kernel_te_cte_gaussian_degenerate_errors(
     require_native, measure, backend
 ):
-    extra2 = {"cond": array([2.0, 1.0])} if measure == "cte" else {}
+    cond = array([2.0, 1.0]) if measure == "cte" else None
     with (
-        warnings.catch_warnings(),
-        im.backend(backend),
+        _backend(backend),
         pytest.raises(
             ValueError,
             match=r"Gaussian kernel requires at least 2 samples, got 1",
         ),
     ):
-        warnings.simplefilter("ignore", RuntimeWarning)
-        im.estimator(
+        _make_estimator(
+            measure,
             array([1.0, 2.0]),
             array([2.0, 1.0]),
-            measure=measure,
-            approach="kernel",
+            cond=cond,
             bandwidth=0.8,
             kernel="gaussian",
-            **extra2,
         ).global_val()
     with (
-        warnings.catch_warnings(),
-        im.backend(backend),
+        _backend(backend),
         pytest.raises(
             ValueError,
             match="Gaussian covariance has effective rank zero",
         ),
     ):
-        warnings.simplefilter("ignore", RuntimeWarning)
-        im.estimator(
+        _make_estimator(
+            measure,
             zeros(6),
             zeros(6),
-            measure=measure,
-            approach="kernel",
             cond=zeros(6) if measure == "cte" else None,
             bandwidth=0.8,
             kernel="gaussian",
@@ -2199,7 +2058,7 @@ def test_native_kernel_te_cte_gaussian_degenerate_errors(
 @pytest.mark.parametrize("measure", ["te", "cte"])
 @pytest.mark.parametrize("base", [0, 1, -2, True, nan, inf, "10"])
 def test_native_kernel_te_cte_invalid_base_policy(require_native, measure, base):
-    cond = COND if measure == "cte" else None
+    cond = _cond_for(measure)
     python_outcome = _outcome(
         measure,
         (SOURCE, DEST),
@@ -2209,17 +2068,9 @@ def test_native_kernel_te_cte_invalid_base_policy(require_native, measure, base)
         bandwidth=0.8,
         kernel="box",
     )
-    with warnings.catch_warnings(), im.backend("auto"):
-        warnings.simplefilter("ignore", RuntimeWarning)
-        estimator = im.estimator(
-            SOURCE,
-            DEST,
-            measure=measure,
-            approach="kernel",
-            cond=cond,
-            base=base,
-            bandwidth=0.8,
-            kernel="box",
+    with _backend("auto"):
+        estimator = _make_estimator(
+            measure, SOURCE, DEST, base=base, bandwidth=0.8, kernel="box"
         )
         if python_outcome[3] is not None:
             with pytest.raises(python_outcome[3][0]) as error:
@@ -2230,22 +2081,13 @@ def test_native_kernel_te_cte_invalid_base_policy(require_native, measure, base)
             assert estimator.backend_used == "python"
             assert_allclose(value, python_outcome[1], equal_nan=True)
     with (
-        warnings.catch_warnings(),
-        im.backend("rust"),
+        _backend("rust"),
         pytest.raises(
             UnsupportedBackendOperationError, match="positive base other than 1"
         ),
     ):
-        warnings.simplefilter("ignore", RuntimeWarning)
-        im.estimator(
-            SOURCE,
-            DEST,
-            measure=measure,
-            approach="kernel",
-            cond=cond,
-            base=base,
-            bandwidth=0.8,
-            kernel="box",
+        _make_estimator(
+            measure, SOURCE, DEST, base=base, bandwidth=0.8, kernel="box"
         ).global_val()
 
 
@@ -2258,7 +2100,7 @@ def test_native_kernel_te_cte_invalid_base_policy(require_native, measure, base)
 def test_native_kernel_te_cte_nonfinite_and_extreme_bandwidth_soft_fallback(
     require_native, caplog, measure, kernel, bandwidth
 ):
-    cond = COND if measure == "cte" else None
+    cond = _cond_for(measure)
     python_outcome = _outcome(
         measure,
         (SOURCE, DEST),
@@ -2278,25 +2120,13 @@ def test_native_kernel_te_cte_nonfinite_and_extreme_bandwidth_soft_fallback(
             kernel=kernel,
         )
     _assert_outcomes_match(auto_outcome, python_outcome)
-    assert any(
-        "bandwidth" in record.message
-        and "using the Python backend instead" in record.message
-        for record in caplog.records
-    )
+    _assert_log_contains(caplog, "bandwidth", "using the Python backend instead")
     with (
-        warnings.catch_warnings(),
-        im.backend("rust"),
+        _backend("rust"),
         pytest.raises(UnsupportedBackendOperationError, match="bandwidth"),
     ):
-        warnings.simplefilter("ignore", RuntimeWarning)
-        im.estimator(
-            SOURCE,
-            DEST,
-            measure=measure,
-            approach="kernel",
-            cond=cond,
-            bandwidth=bandwidth,
-            kernel=kernel,
+        _make_estimator(
+            measure, SOURCE, DEST, bandwidth=bandwidth, kernel=kernel
         ).global_val()
 
 
@@ -2346,14 +2176,12 @@ def test_native_kernel_te_cte_numeric_layout_hard_errors(
 ):
     data = {"source": SOURCE, "dest": DEST, "cond": COND if measure == "cte" else None}
     data[field] = value
-    with warnings.catch_warnings(), im.backend(backend):
-        warnings.simplefilter("ignore", RuntimeWarning)
+    with _backend(backend):
         with pytest.raises(UnsupportedBackendOperationError) as error:
-            im.estimator(
+            _make_estimator(
+                measure,
                 data["source"],
                 data["dest"],
-                measure=measure,
-                approach="kernel",
                 cond=data["cond"],
                 bandwidth=0.8,
                 kernel="box",
@@ -2382,20 +2210,13 @@ def test_native_kernel_te_cte_unaligned_input_hard_rejection(
         cases.append(((SOURCE, DEST), unaligned_cond))
     for data, cond in cases:
         with (
-            warnings.catch_warnings(),
-            im.backend(backend),
+            _backend(backend),
             pytest.raises(
                 UnsupportedBackendOperationError, match="not aligned to 8 bytes"
             ),
         ):
-            warnings.simplefilter("ignore", RuntimeWarning)
-            im.estimator(
-                *data,
-                measure=measure,
-                approach="kernel",
-                cond=cond,
-                bandwidth=0.8,
-                kernel="box",
+            _make_estimator(
+                measure, *data, cond=cond, bandwidth=0.8, kernel="box"
             ).global_val()
 
 
@@ -2412,7 +2233,7 @@ def test_native_kernel_te_cte_unaligned_input_hard_rejection(
 def test_native_kernel_te_cte_nonnumeric_fallback_and_rust_error(
     require_native, caplog, measure, bad_value
 ):
-    cond = COND if measure == "cte" else None
+    cond = _cond_for(measure)
     python_outcome = _outcome(
         measure,
         (bad_value, DEST),
@@ -2432,25 +2253,15 @@ def test_native_kernel_te_cte_nonnumeric_fallback_and_rust_error(
             kernel="box",
         )
     _assert_outcomes_match(auto_outcome, python_outcome)
-    assert any(
-        "does not support dtype" in record.message
-        and "using the Python backend instead" in record.message
-        for record in caplog.records
+    _assert_log_contains(
+        caplog, "does not support dtype", "using the Python backend instead"
     )
     with (
-        warnings.catch_warnings(),
-        im.backend("rust"),
+        _backend("rust"),
         pytest.raises(UnsupportedBackendOperationError, match="does not support dtype"),
     ):
-        warnings.simplefilter("ignore", RuntimeWarning)
-        im.estimator(
-            bad_value,
-            DEST,
-            measure=measure,
-            approach="kernel",
-            cond=cond,
-            bandwidth=0.8,
-            kernel="box",
+        _make_estimator(
+            measure, bad_value, DEST, bandwidth=0.8, kernel="box"
         ).global_val()
 
 
@@ -2461,7 +2272,7 @@ def test_native_kernel_te_cte_zero_column_soft_fallback(
 ):
     value = zeros((N, 0), dtype=float64)
     dest = DEST
-    cond = COND if measure == "cte" else None
+    cond = _cond_for(measure)
     python_outcome = _outcome(
         measure,
         (value, dest),
@@ -2481,26 +2292,14 @@ def test_native_kernel_te_cte_zero_column_soft_fallback(
             kernel=kernel,
         )
     _assert_outcomes_match(auto_outcome, python_outcome)
-    assert any(
-        "0-dimensional or zero-column" in record.message
-        and "using the Python backend instead" in record.message
-        for record in caplog.records
+    _assert_log_contains(
+        caplog, "0-dimensional or zero-column", "using the Python backend instead"
     )
     with (
-        warnings.catch_warnings(),
-        im.backend("rust"),
+        _backend("rust"),
         pytest.raises(UnsupportedBackendOperationError, match="0-dimensional"),
     ):
-        warnings.simplefilter("ignore", RuntimeWarning)
-        im.estimator(
-            value,
-            dest,
-            measure=measure,
-            approach="kernel",
-            cond=cond,
-            bandwidth=1.0,
-            kernel=kernel,
-        ).global_val()
+        _make_estimator(measure, value, dest, bandwidth=1.0, kernel=kernel).global_val()
 
 
 @pytest.mark.parametrize("measure", ["te", "cte"])
@@ -2519,22 +2318,17 @@ def test_native_kernel_te_cte_zero_dimensional_reassignment_fallback(
     else:
         assert auto_outcome[2] is None
         assert_allclose(auto_outcome[1], python_outcome[1], equal_nan=True)
-    assert any(
-        "0-dimensional or zero-column" in record.message
-        and "using the Python backend instead" in record.message
-        for record in caplog.records
+    _assert_log_contains(
+        caplog, "0-dimensional or zero-column", "using the Python backend instead"
     )
     with (
-        warnings.catch_warnings(),
-        im.backend("rust"),
+        _backend("rust"),
         pytest.raises(UnsupportedBackendOperationError, match="0-dimensional"),
     ):
-        warnings.simplefilter("ignore", RuntimeWarning)
-        estimator = im.estimator(
+        estimator = _make_estimator(
+            measure,
             SOURCE,
             DEST,
-            measure=measure,
-            approach="kernel",
             cond=COND if measure == "cte" else None,
             bandwidth=0.8,
             kernel="box",
@@ -2566,16 +2360,9 @@ def test_native_kernel_te_cte_32_dimensions_native(
         local=True,
     )
     caplog.clear()
-    with warnings.catch_warnings(), caplog.at_level("WARNING"), im.backend("rust"):
-        warnings.simplefilter("ignore", RuntimeWarning)
-        estimator = im.estimator(
-            source,
-            dest,
-            measure=measure,
-            approach="kernel",
-            cond=cond,
-            bandwidth=1.0,
-            kernel=kernel,
+    with caplog.at_level("WARNING"), _backend("rust"):
+        estimator = _make_estimator(
+            measure, source, dest, cond=cond, bandwidth=1.0, kernel=kernel
         )
         global_value = estimator.global_val()
         local_values = estimator.local_vals()
@@ -2623,25 +2410,15 @@ def test_native_kernel_te_cte_33_dimensions_soft_fallback(
             kernel=kernel,
         )
     _assert_outcomes_match(auto_outcome, python_outcome)
-    assert any(
-        "at most 32 dimensions" in record.message
-        and "using the Python backend instead" in record.message
-        for record in caplog.records
+    _assert_log_contains(
+        caplog, "at most 32 dimensions", "using the Python backend instead"
     )
     with (
-        warnings.catch_warnings(),
-        im.backend("rust"),
+        _backend("rust"),
         pytest.raises(UnsupportedBackendOperationError, match="at most 32 dimensions"),
     ):
-        warnings.simplefilter("ignore", RuntimeWarning)
-        im.estimator(
-            source,
-            dest,
-            measure=measure,
-            approach="kernel",
-            cond=cond,
-            bandwidth=1.0,
-            kernel=kernel,
+        _make_estimator(
+            measure, source, dest, cond=cond, bandwidth=1.0, kernel=kernel
         ).global_val()
 
 
@@ -2667,24 +2444,21 @@ def test_native_kernel_te_cte_embedded_32_dimensions_boundary(require_native):
         dest_hist_len=11,
         cond_hist_len=10,
     )[0]
-    with warnings.catch_warnings(), im.backend("rust"):
-        warnings.simplefilter("ignore", RuntimeWarning)
-        te_estimator = im.estimator(
+    with _backend("rust"):
+        te_estimator = _make_estimator(
+            "te",
             source,
             dest,
-            measure="te",
-            approach="kernel",
             bandwidth=0.8,
             kernel="box",
             src_hist_len=16,
             dest_hist_len=15,
         )
         te_value = te_estimator.global_val()
-        cte_estimator = im.estimator(
+        cte_estimator = _make_estimator(
+            "cte",
             source,
             dest,
-            measure="cte",
-            approach="kernel",
             cond=cond,
             bandwidth=0.8,
             kernel="box",
@@ -2704,16 +2478,8 @@ def test_native_kernel_te_cte_missing_extension_fallback_and_rust_error(
 ):
     expected = _python_estimate("te", (SOURCE, DEST), bandwidth=0.8, kernel="box")[0]
     monkeypatch.setattr(common, "load_native", lambda: None)
-    with warnings.catch_warnings(), im.backend("auto"):
-        warnings.simplefilter("ignore", RuntimeWarning)
-        estimator = im.estimator(
-            SOURCE,
-            DEST,
-            measure="te",
-            approach="kernel",
-            bandwidth=0.8,
-            kernel="box",
-        )
+    with _backend("auto"):
+        estimator = _make_estimator("te", SOURCE, DEST, bandwidth=0.8, kernel="box")
         value = estimator.global_val()
     assert estimator.backend_used == "python"
     assert_allclose(value, expected, rtol=1e-9, atol=1e-10)
@@ -2721,14 +2487,7 @@ def test_native_kernel_te_cte_missing_extension_fallback_and_rust_error(
         im.backend("rust"),
         pytest.raises(BackendUnavailableError, match="not installed"),
     ):
-        im.estimator(
-            SOURCE,
-            DEST,
-            measure="te",
-            approach="kernel",
-            bandwidth=0.8,
-            kernel="box",
-        ).global_val()
+        _make_estimator("te", SOURCE, DEST, bandwidth=0.8, kernel="box").global_val()
 
 
 def test_native_kernel_te_cte_runtime_error_does_not_fallback(
@@ -2748,16 +2507,8 @@ def test_native_kernel_te_cte_runtime_error_does_not_fallback(
             raise RuntimeError("kernel te native failure")
 
     monkeypatch.setattr(common, "load_native", lambda: BrokenNative())
-    with warnings.catch_warnings(), im.backend("auto"):
-        warnings.simplefilter("ignore", RuntimeWarning)
-        estimator = im.estimator(
-            SOURCE,
-            DEST,
-            measure="te",
-            approach="kernel",
-            bandwidth=0.8,
-            kernel="box",
-        )
+    with _backend("auto"):
+        estimator = _make_estimator("te", SOURCE, DEST, bandwidth=0.8, kernel="box")
         with pytest.raises(RuntimeError, match="kernel te native failure"):
             estimator.global_val()
     assert estimator.backend_used is None
@@ -2776,31 +2527,15 @@ def test_native_kernel_te_cte_missing_capability_falls_back_or_raises(
     expected_local = _python_estimate(
         "te", (SOURCE, DEST), bandwidth=0.8, kernel="box", local=True
     )[1]
-    with warnings.catch_warnings(), im.backend("auto"):
-        warnings.simplefilter("ignore", RuntimeWarning)
-        local_first = im.estimator(
-            SOURCE,
-            DEST,
-            measure="te",
-            approach="kernel",
-            bandwidth=0.8,
-            kernel="box",
-        )
+    with _backend("auto"):
+        local_first = _make_estimator("te", SOURCE, DEST, bandwidth=0.8, kernel="box")
         local_values = local_first.local_vals()
     assert local_first.backend_used == "python"
     assert_allclose(local_values, expected_local, rtol=1e-9, atol=1e-10)
     assert native.kernel_te_global_calls == 0
 
-    with warnings.catch_warnings(), im.backend("auto"):
-        warnings.simplefilter("ignore", RuntimeWarning)
-        estimator = im.estimator(
-            SOURCE,
-            DEST,
-            measure="te",
-            approach="kernel",
-            bandwidth=0.8,
-            kernel="box",
-        )
+    with _backend("auto"):
+        estimator = _make_estimator("te", SOURCE, DEST, bandwidth=0.8, kernel="box")
         assert estimator.global_val() == pytest.approx(
             _python_estimate("te", (SOURCE, DEST), bandwidth=0.8, kernel="box")[0],
             rel=1e-9,
@@ -2815,19 +2550,10 @@ def test_native_kernel_te_cte_missing_capability_falls_back_or_raises(
     assert native.kernel_te_global_calls == 1
 
     with (
-        warnings.catch_warnings(),
-        im.backend("rust"),
+        _backend("rust"),
         pytest.raises(UnsupportedBackendOperationError),
     ):
-        warnings.simplefilter("ignore", RuntimeWarning)
-        im.estimator(
-            SOURCE,
-            DEST,
-            measure="te",
-            approach="kernel",
-            bandwidth=0.8,
-            kernel="box",
-        ).local_vals()
+        _make_estimator("te", SOURCE, DEST, bandwidth=0.8, kernel="box").local_vals()
 
 
 # --- Resampling flags and statistical tests --------------------------------
@@ -2838,59 +2564,36 @@ def test_native_kernel_te_cte_missing_capability_falls_back_or_raises(
 def test_kernel_te_cte_resampling_flags_auto_warns_and_falls_back(
     require_native, caplog, measure, flag
 ):
-    cond = COND if measure == "cte" else None
-    extra = {"cond": cond} if measure == "cte" else {}
     caplog.clear()
     with (
         caplog.at_level(logging.WARNING),
-        warnings.catch_warnings(),
-        im.backend("auto"),
+        _backend("auto"),
     ):
-        warnings.simplefilter("ignore", RuntimeWarning)
-        estimator = im.estimator(
-            SOURCE,
-            DEST,
-            measure=measure,
-            approach="kernel",
-            bandwidth=0.8,
-            kernel="box",
-            base=2,
-            **extra,
+        estimator = _make_estimator(
+            measure, SOURCE, DEST, bandwidth=0.8, kernel="box", base=2
         )
         setattr(estimator, flag, True)
         value = estimator.global_val()
     assert estimator.backend_used == "python"
     assert np.isfinite(value)
-    assert any(
-        "cannot orchestrate source permutation or resampling" in record.message
-        and "using the Python backend instead" in record.message
-        for record in caplog.records
+    _assert_log_contains(
+        caplog,
+        "cannot orchestrate source permutation or resampling",
+        "using the Python backend instead",
     )
 
 
 @pytest.mark.parametrize("measure", ["te", "cte"])
 @pytest.mark.parametrize("flag", ["permute_src", "resample_src"])
 def test_kernel_te_cte_resampling_flags_rust_unsupported(require_native, measure, flag):
-    cond = COND if measure == "cte" else None
-    extra = {"cond": cond} if measure == "cte" else {}
     with (
-        warnings.catch_warnings(),
-        im.backend("rust"),
+        _backend("rust"),
         pytest.raises(
             UnsupportedBackendOperationError,
             match="cannot orchestrate source permutation or resampling",
         ),
     ):
-        warnings.simplefilter("ignore", RuntimeWarning)
-        estimator = im.estimator(
-            SOURCE,
-            DEST,
-            measure=measure,
-            approach="kernel",
-            bandwidth=0.8,
-            kernel="box",
-            **extra,
-        )
+        estimator = _make_estimator(measure, SOURCE, DEST, bandwidth=0.8, kernel="box")
         setattr(estimator, flag, np.random.default_rng(7))
         estimator.global_val()
 
@@ -2899,21 +2602,12 @@ def test_kernel_te_cte_resampling_flags_rust_unsupported(require_native, measure
 def test_kernel_te_cte_both_resampling_flags_auto_matches_python(
     require_native, caplog, measure
 ):
-    cond = COND if measure == "cte" else None
-    extra = {"cond": cond} if measure == "cte" else {}
 
     def run(backend):
-        with warnings.catch_warnings(), im.backend(backend):
-            warnings.simplefilter("ignore", RuntimeWarning)
+        with _backend(backend):
             try:
-                estimator = im.estimator(
-                    SOURCE,
-                    DEST,
-                    measure=measure,
-                    approach="kernel",
-                    bandwidth=0.8,
-                    kernel="box",
-                    **extra,
+                estimator = _make_estimator(
+                    measure, SOURCE, DEST, bandwidth=0.8, kernel="box"
                 )
                 estimator.permute_src = np.random.default_rng(1)
                 estimator.resample_src = np.random.default_rng(2)
@@ -2927,49 +2621,32 @@ def test_kernel_te_cte_both_resampling_flags_auto_matches_python(
         auto_outcome = run("auto")
     assert auto_outcome[2] == python_outcome[2]
     assert "Only one of permute_src or resample_src" in str(auto_outcome[2][1])
-    assert any(
-        "using the Python backend instead" in record.message
-        for record in caplog.records
-    )
+    _assert_log_contains(caplog, "using the Python backend instead")
 
 
 @pytest.mark.parametrize("measure", ["te", "cte"])
 def test_kernel_te_cte_resampling_fallback_step_warning_not_duplicated(
     require_native, caplog, measure
 ):
-    cond = COND if measure == "cte" else None
-    extra = {"cond": cond} if measure == "cte" else {}
-    needle = _step_warning(measure)
     caplog.clear()
     with (
         caplog.at_level(logging.WARNING),
-        warnings.catch_warnings(),
-        im.backend("auto"),
+        _backend("auto"),
     ):
-        warnings.simplefilter("ignore", RuntimeWarning)
-        estimator = im.estimator(
-            SOURCE,
-            DEST,
-            measure=measure,
-            approach="kernel",
-            bandwidth=0.8,
-            kernel="box",
-            step_size=2,
-            **extra,
+        estimator = _make_estimator(
+            measure, SOURCE, DEST, bandwidth=0.8, kernel="box", step_size=2
         )
         estimator.resample_src = lambda n: np.arange(n)
         estimator.global_val()
     assert estimator.backend_used == "python"
-    messages = [record.message for record in caplog.records if needle in record.message]
-    assert messages == [needle]
+    _assert_step_warning(caplog, measure)
 
 
 @pytest.mark.parametrize("measure", ["te", "cte"])
 def test_kernel_te_cte_soft_fallback_step_warning_not_duplicated(
     require_native, caplog, measure
 ):
-    cond = COND if measure == "cte" else None
-    needle = _step_warning(measure)
+    cond = _cond_for(measure)
     caplog.clear()
     with caplog.at_level(logging.WARNING):
         _outcome(
@@ -2981,30 +2658,16 @@ def test_kernel_te_cte_soft_fallback_step_warning_not_duplicated(
             kernel="box",
             step_size=2,
         )
-    messages = [record.message for record in caplog.records if needle in record.message]
-    assert messages == [needle]
-    assert any(
-        "non-finite bandwidth" in record.message
-        and "using the Python backend instead" in record.message
-        for record in caplog.records
+    _assert_step_warning(caplog, measure)
+    _assert_log_contains(
+        caplog, "non-finite bandwidth", "using the Python backend instead"
     )
 
 
 @pytest.mark.parametrize("measure", ["te", "cte"])
 def test_kernel_te_cte_python_reference_resampling_works(measure):
-    cond = COND if measure == "cte" else None
-    extra = {"cond": cond} if measure == "cte" else {}
-    with warnings.catch_warnings(), im.backend("python"):
-        warnings.simplefilter("ignore", RuntimeWarning)
-        estimator = im.estimator(
-            SOURCE,
-            DEST,
-            measure=measure,
-            approach="kernel",
-            bandwidth=0.8,
-            kernel="box",
-            **extra,
-        )
+    with _backend("python"):
+        estimator = _make_estimator(measure, SOURCE, DEST, bandwidth=0.8, kernel="box")
         estimator.resample_src = lambda n: np.arange(n)
         value = estimator.global_val()
     assert np.isfinite(value)
@@ -3023,38 +2686,16 @@ def test_kernel_te_cte_python_reference_resampling_works(measure):
 def test_native_kernel_te_cte_statistical_test_restores_and_observes(
     require_native, measure, method, block_len
 ):
-    cond = COND if measure == "cte" else None
-    extra = {"cond": cond} if measure == "cte" else {}
-    kwargs = dict(
-        bandwidth=0.8,
-        kernel="box",
-        base=2,
-        seed=8,
-        **extra,
-    )
-    python_est = im.estimator(
-        SOURCE,
-        DEST,
-        measure=measure,
-        approach="kernel",
-        **kwargs,
-    )
-    with warnings.catch_warnings(), im.backend("python"):
-        warnings.simplefilter("ignore", RuntimeWarning)
+    kwargs = _stat_kwargs(measure)
+    python_est = _make_estimator(measure, SOURCE, DEST, **kwargs)
+    with _backend("python"):
         python_result = python_est.statistical_test(
             n_tests=4, method=method, block_len=block_len
         )
     python_observed = python_est.global_val()
 
-    with warnings.catch_warnings(), im.backend("auto"):
-        warnings.simplefilter("ignore", RuntimeWarning)
-        estimator = im.estimator(
-            SOURCE,
-            DEST,
-            measure=measure,
-            approach="kernel",
-            **kwargs,
-        )
+    with _backend("auto"):
+        estimator = _make_estimator(measure, SOURCE, DEST, **kwargs)
         native_global = estimator.global_val()
         original_source = estimator.source
         original_dest = estimator.dest
@@ -3078,15 +2719,8 @@ def test_native_kernel_te_cte_statistical_test_restores_and_observes(
     assert result.p_value == pytest.approx(python_result.p_value)
     assert_allclose(result.test_values, python_result.test_values)
 
-    fresh = im.estimator(
-        SOURCE,
-        DEST,
-        measure=measure,
-        approach="kernel",
-        **kwargs,
-    )
-    with warnings.catch_warnings(), im.backend("auto"):
-        warnings.simplefilter("ignore", RuntimeWarning)
+    fresh = _make_estimator(measure, SOURCE, DEST, **kwargs)
+    with _backend("auto"):
         fresh_result = fresh.statistical_test(
             n_tests=4, method=method, block_len=block_len
         )
@@ -3094,8 +2728,7 @@ def test_native_kernel_te_cte_statistical_test_restores_and_observes(
         python_observed, rel=1e-9, abs=1e-10
     )
     assert fresh_result.p_value == pytest.approx(python_result.p_value)
-    with warnings.catch_warnings(), im.backend("auto"):
-        warnings.simplefilter("ignore", RuntimeWarning)
+    with _backend("auto"):
         assert fresh.global_val() == pytest.approx(python_observed)
     assert fresh.backend_used == "rust"
 
@@ -3104,43 +2737,21 @@ def test_native_kernel_te_cte_statistical_test_restores_and_observes(
 def test_native_kernel_te_cte_statistical_test_under_rust_context(
     require_native, measure
 ):
-    cond = COND if measure == "cte" else None
-    extra = {"cond": cond} if measure == "cte" else {}
-    kwargs = dict(bandwidth=0.8, kernel="box", base=2, seed=8, **extra)
-    python_est = im.estimator(
-        SOURCE,
-        DEST,
-        measure=measure,
-        approach="kernel",
-        **kwargs,
-    )
-    with warnings.catch_warnings(), im.backend("python"):
-        warnings.simplefilter("ignore", RuntimeWarning)
+    kwargs = _stat_kwargs(measure)
+    python_est = _make_estimator(measure, SOURCE, DEST, **kwargs)
+    with _backend("python"):
         python_result = python_est.statistical_test(n_tests=4, method="bootstrap")
-    estimator = im.estimator(
-        SOURCE,
-        DEST,
-        measure=measure,
-        approach="kernel",
-        **kwargs,
-    )
-    with warnings.catch_warnings(), im.backend("rust"):
-        warnings.simplefilter("ignore", RuntimeWarning)
+    estimator = _make_estimator(measure, SOURCE, DEST, **kwargs)
+    with _backend("rust"):
         result = estimator.statistical_test(n_tests=4, method="bootstrap")
     assert result.p_value == pytest.approx(python_result.p_value)
     assert_allclose(result.test_values, python_result.test_values)
     assert np.ptp(result.test_values) > 0
     assert estimator.backend_used is None
     expected = _python_estimate(
-        measure,
-        (SOURCE, DEST),
-        cond=cond,
-        base=2,
-        bandwidth=0.8,
-        kernel="box",
+        measure, (SOURCE, DEST), base=2, bandwidth=0.8, kernel="box"
     )[0]
-    with warnings.catch_warnings(), im.backend("auto"):
-        warnings.simplefilter("ignore", RuntimeWarning)
+    with _backend("auto"):
         assert estimator.global_val() == pytest.approx(expected)
     assert estimator.backend_used == "rust"
 
@@ -3149,33 +2760,14 @@ def test_native_kernel_te_cte_statistical_test_under_rust_context(
 def test_native_kernel_te_cte_statistical_test_preserves_global_only_lazy_loader(
     require_native, native_spy, measure
 ):
-    cond = COND if measure == "cte" else None
-    extra = {"cond": cond} if measure == "cte" else {}
     expected_global, expected_local, _, _ = _python_estimate(
-        measure,
-        (SOURCE, DEST),
-        cond=cond,
-        bandwidth=0.8,
-        kernel="box",
-        base=2,
-        local=True,
+        measure, (SOURCE, DEST), local=True, **_stat_kwargs(measure)
     )
     global_name = "kernel_te_global" if measure == "te" else "kernel_cte_global"
     local_name = "kernel_te_local" if measure == "te" else "kernel_cte_local"
     native_spy.reset()
-    with warnings.catch_warnings(), im.backend("rust"):
-        warnings.simplefilter("ignore", RuntimeWarning)
-        estimator = im.estimator(
-            SOURCE,
-            DEST,
-            measure=measure,
-            approach="kernel",
-            bandwidth=0.8,
-            kernel="box",
-            base=2,
-            seed=8,
-            **extra,
-        )
+    with _backend("rust"):
+        estimator = _make_estimator(measure, SOURCE, DEST, **_stat_kwargs(measure))
         assert estimator.global_val() == pytest.approx(
             expected_global, rel=1e-9, abs=1e-10
         )
@@ -3221,21 +2813,8 @@ def test_native_kernel_te_cte_statistical_test_preserves_global_only_lazy_loader
 def test_native_kernel_te_cte_statistical_test_nested_native_stays_python(
     monkeypatch, require_native, measure
 ):
-    cond = COND if measure == "cte" else None
-    extra = {"cond": cond} if measure == "cte" else {}
-    with warnings.catch_warnings(), im.backend("rust"):
-        warnings.simplefilter("ignore", RuntimeWarning)
-        estimator = im.estimator(
-            SOURCE,
-            DEST,
-            measure=measure,
-            approach="kernel",
-            bandwidth=0.8,
-            kernel="box",
-            base=2,
-            seed=8,
-            **extra,
-        )
+    with _backend("rust"):
+        estimator = _make_estimator(measure, SOURCE, DEST, **_stat_kwargs(measure))
         cached_global = estimator.global_val()
         cached_local = np.array(estimator.local_vals(), copy=True)
         assert estimator.backend_used == "rust"
@@ -3255,28 +2834,12 @@ def test_native_kernel_te_cte_statistical_test_nested_native_stays_python(
 
 @pytest.mark.parametrize("measure", ["te", "cte"])
 def test_native_kernel_te_cte_effective_value_parity(require_native, measure):
-    cond = COND if measure == "cte" else None
-    extra = {"cond": cond} if measure == "cte" else {}
-    kwargs = dict(bandwidth=0.8, kernel="box", base=2, seed=8, **extra)
-    python_est = im.estimator(
-        SOURCE,
-        DEST,
-        measure=measure,
-        approach="kernel",
-        **kwargs,
-    )
-    with warnings.catch_warnings(), im.backend("python"):
-        warnings.simplefilter("ignore", RuntimeWarning)
+    kwargs = _stat_kwargs(measure)
+    python_est = _make_estimator(measure, SOURCE, DEST, **kwargs)
+    with _backend("python"):
         py_effective = python_est.effective_val(method="bootstrap")
-    native_est = im.estimator(
-        SOURCE,
-        DEST,
-        measure=measure,
-        approach="kernel",
-        **kwargs,
-    )
-    with warnings.catch_warnings(), im.backend("rust"):
-        warnings.simplefilter("ignore", RuntimeWarning)
+    native_est = _make_estimator(measure, SOURCE, DEST, **kwargs)
+    with _backend("rust"):
         native_effective = native_est.effective_val(method="bootstrap")
     assert native_est.backend_used is None
     assert_allclose(native_effective, py_effective, atol=1e-12)
@@ -3293,10 +2856,8 @@ def test_native_kernel_te_cte_effective_value_parity(require_native, measure):
     ],
 )
 def test_fake_native_kernel_te_cte_protocol_flow(
-    monkeypatch, measure, cond, global_counter, local_counter
+    fake_native, measure, cond, global_counter, local_counter
 ):
-    native = FakeLazyNative()
-    monkeypatch.setattr(common, "load_native", lambda: native)
     expected_global, expected_local, _, _ = _python_estimate(
         measure,
         (SOURCE, DEST),
@@ -3306,17 +2867,9 @@ def test_fake_native_kernel_te_cte_protocol_flow(
         base=2,
         local=True,
     )
-    with warnings.catch_warnings(), im.backend("rust"):
-        warnings.simplefilter("ignore", RuntimeWarning)
-        estimator = im.estimator(
-            SOURCE,
-            DEST,
-            measure=measure,
-            approach="kernel",
-            cond=cond,
-            bandwidth=0.8,
-            kernel="box",
-            base=2,
+    with _backend("rust"):
+        estimator = _make_estimator(
+            measure, SOURCE, DEST, cond=cond, bandwidth=0.8, kernel="box", base=2
         )
         assert estimator.global_val() == pytest.approx(
             expected_global, rel=1e-9, abs=1e-10
@@ -3324,8 +2877,8 @@ def test_fake_native_kernel_te_cte_protocol_flow(
         assert estimator.backend_used == "rust"
         local_values = estimator.local_vals()
         assert_allclose(local_values, expected_local, rtol=1e-9, atol=1e-10)
-    assert getattr(native, global_counter) == 1
-    assert getattr(native, local_counter) == 1
+    assert getattr(fake_native, global_counter) == 1
+    assert getattr(fake_native, local_counter) == 1
 
 
 @pytest.mark.parametrize(
@@ -3356,7 +2909,7 @@ def test_fake_native_kernel_te_cte_protocol_flow(
     ids=["te-matrix-history", "cte-matrix-history"],
 )
 def test_fake_native_kernel_te_cte_multivariate_local_first_flow(
-    monkeypatch,
+    fake_native,
     measure,
     cond,
     data,
@@ -3364,25 +2917,15 @@ def test_fake_native_kernel_te_cte_multivariate_local_first_flow(
     global_counter,
     local_counter,
 ):
-    native = FakeLazyNative()
-    monkeypatch.setattr(common, "load_native", lambda: native)
-    kwargs = dict(bandwidth=1.0, kernel="box", base=2, **history)
+    kwargs = _stat_kwargs(measure, bandwidth=1.0, cond=cond, **history)
     expected_global, expected_local, _, _ = _python_estimate(
         measure,
         data,
-        cond=cond,
         local=True,
         **kwargs,
     )
-    with warnings.catch_warnings(), im.backend("rust"):
-        warnings.simplefilter("ignore", RuntimeWarning)
-        estimator = im.estimator(
-            *data,
-            measure=measure,
-            approach="kernel",
-            cond=cond,
-            **kwargs,
-        )
+    with _backend("rust"):
+        estimator = _make_estimator(measure, *data, **kwargs)
         local_values = estimator.local_vals()
         assert estimator.res_global == pytest.approx(
             expected_global, rel=1e-9, abs=1e-10
@@ -3392,5 +2935,5 @@ def test_fake_native_kernel_te_cte_multivariate_local_first_flow(
     assert local_values.shape == (_expected_local_length(N, history, measure),)
     assert_allclose(local_values, expected_local, rtol=1e-9, atol=1e-10)
     assert global_value == pytest.approx(expected_global, rel=1e-9, abs=1e-10)
-    assert getattr(native, global_counter) == 0
-    assert getattr(native, local_counter) == 1
+    assert getattr(fake_native, global_counter) == 0
+    assert getattr(fake_native, local_counter) == 1

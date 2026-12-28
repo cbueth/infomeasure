@@ -1610,23 +1610,6 @@ KERNEL_TE_CTE_CASES = (
 )
 
 
-def _python_kernel_te_cte(measure, data, cond, *, base="e", local=False, **kwargs):
-    extra = {"cond": cond} if measure == "cte" else {}
-    with warnings.catch_warnings(), im.backend("python"):
-        warnings.simplefilter("ignore", RuntimeWarning)
-        estimator = im.estimator(
-            *data,
-            measure=measure,
-            approach="kernel",
-            base=base,
-            **extra,
-            **kwargs,
-        )
-        if local:
-            return estimator.global_val(), estimator.local_vals()
-        return estimator.global_val()
-
-
 def _kernel_te_cte_estimator(measure, data, cond, *, base="e", **kwargs):
     extra = {"cond": cond} if measure == "cte" else {}
     return im.estimator(
@@ -1637,6 +1620,19 @@ def _kernel_te_cte_estimator(measure, data, cond, *, base="e", **kwargs):
         **extra,
         **kwargs,
     )
+
+
+def _kernel_te_cte_cond(measure):
+    return KERNEL_TE_COND if measure == "cte" else None
+
+
+def _python_kernel_te_cte(measure, data, cond, *, base="e", local=False, **kwargs):
+    with warnings.catch_warnings(), im.backend("python"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        estimator = _kernel_te_cte_estimator(measure, data, cond, base=base, **kwargs)
+        if local:
+            return estimator.global_val(), estimator.local_vals()
+        return estimator.global_val()
 
 
 def _exercise_kernel_te_cte_flow(measure, data, cond, kwargs, flow, base="e"):
@@ -1668,7 +1664,7 @@ def test_native_kernel_te_cte_global_paths_avoid_prep_and_locals(
     measure,
     kernel,
 ):
-    cond = KERNEL_TE_COND if measure == "cte" else None
+    cond = _kernel_te_cte_cond(measure)
     data = (KERNEL_TE_SOURCE, KERNEL_TE_DEST)
     kwargs = dict(bandwidth=0.8, kernel=kernel)
     expected = _python_kernel_te_cte(measure, data, cond, **kwargs)
@@ -1708,7 +1704,7 @@ def test_native_kernel_te_cte_local_intents_are_lazy_and_cached(
     expected_global_calls,
     expected_local_calls,
 ):
-    cond = KERNEL_TE_COND if measure == "cte" else None
+    cond = _kernel_te_cte_cond(measure)
     data = (KERNEL_TE_SOURCE, KERNEL_TE_DEST)
     kwargs = dict(bandwidth=0.8, kernel=kernel, base=2)
     expected_global, expected_local = _python_kernel_te_cte(
@@ -1755,7 +1751,7 @@ def test_native_kernel_te_cte_local_first_derives_global_and_shape(
     base,
     settings,
 ):
-    cond = KERNEL_TE_COND if measure == "cte" else None
+    cond = _kernel_te_cte_cond(measure)
     data = (KERNEL_TE_SOURCE, KERNEL_TE_DEST)
     kwargs = {"bandwidth": 0.8, "kernel": "box", **settings}
     expected_global, expected_local = _python_kernel_te_cte(
@@ -1794,7 +1790,7 @@ def test_native_kernel_te_cte_multivariate_strided_descriptors_avoid_prep(
     measure,
     kernel,
 ):
-    cond = KERNEL_TE_COND if measure == "cte" else None
+    cond = _kernel_te_cte_cond(measure)
     data = (KERNEL_TE_MATRIX_SOURCE, KERNEL_TE_MATRIX_DEST)
     kwargs = {"bandwidth": 1.1, "kernel": kernel}
     expected_global, expected_local = _python_kernel_te_cte(

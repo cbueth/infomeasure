@@ -105,23 +105,14 @@ class PrepGuard:
             "kde_probability_density_function",
             fail("kde_probability_density_function"),
         )
-        monkeypatch.setattr(
-            te_kernel_estimator_module,
+        for name in (
             "te_observations",
-            fail("te_observations"),
-        )
-        monkeypatch.setattr(
-            te_kernel_estimator_module,
             "cte_observations",
-            fail("cte_observations"),
-        )
-        monkeypatch.setattr(
-            te_kernel_estimator_module,
             "kde_probability_density_function",
-            fail("kde_probability_density_function"),
-        )
-        monkeypatch.setattr(te_kernel_estimator_module, "isinf", fail("isinf"))
-        monkeypatch.setattr(te_kernel_estimator_module, "isnan", fail("isnan"))
+            "isinf",
+            "isnan",
+        ):
+            monkeypatch.setattr(te_kernel_estimator_module, name, fail(name))
         monkeypatch.setattr(
             kde_module,
             "kde_probability_density_function",
@@ -133,8 +124,8 @@ class PrepGuard:
             fail("gaussian_kernel_densities"),
         )
         monkeypatch.setattr(kde_module, "query_chunk", fail("query_chunk"))
-        monkeypatch.setattr(kde_module, "KDTree", fail("KDTree"))
-        monkeypatch.setattr(kde_module, "gaussian_kde", fail("gaussian_kde"))
+        for name in ("KDTree", "gaussian_kde"):
+            monkeypatch.setattr(kde_module, name, fail(name))
 
     def assert_clean(self):
         assert self.calls == []
