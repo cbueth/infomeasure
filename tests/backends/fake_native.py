@@ -641,6 +641,9 @@ class FakeLazyNative(_FakeNativeBase):
         "te.kernel.local",
         "cte.kernel.global",
         "cte.kernel.local",
+        "entropy.kl.global",
+        "entropy.kl.local",
+        "cross_entropy.kl.global",
         "entropy.ordinal.global",
         "entropy.ordinal.local",
         "cross_entropy.ordinal.global",
@@ -697,6 +700,10 @@ class FakeLazyNative(_FakeNativeBase):
         self.kernel_cte_local_calls = 0
         self.kernel_te_args = None
         self.kernel_cte_args = None
+        self.kl_global_calls = 0
+        self.kl_local_calls = 0
+        self.kl_cross_global_calls = 0
+        self.kl_args = None
         self.ordinal_global_calls = 0
         self.ordinal_local_calls = 0
         self.ordinal_cross_global_calls = 0
@@ -983,6 +990,164 @@ class FakeLazyNative(_FakeNativeBase):
         self.cmi_bayes_calls += 1
         self.cmi_bayes_args = (alpha_kind, alpha_value, k_override)
         return 2.5
+
+    # --- KL continuous descriptor API ---
+    def _kl_matrix(self, group):
+        import numpy as np
+
+        return np.asarray(self._kernel_matrix(group), dtype=float)
+
+    @staticmethod
+    def _kl_noise(matrix, noise_level, rng=None):
+        import numpy as np
+
+        if noise_level and noise_level != 0:
+            return matrix + rng.normal(0.0, noise_level, matrix.shape)
+        return matrix
+
+    @staticmethod
+    def _kl_entropy_local_nats(matrix, k, ksg_id, minkowski_p):
+        import numpy as np
+        from scipy.spatial import KDTree
+
+        from infomeasure.estimators.utils.unit_ball_volume import unit_ball_volume
+
+        n_samples, dimension = matrix.shape
+        distances, _ = KDTree(matrix).query(matrix, k + 1, p=minkowski_p)
+        distances = distances[:, -1]
+        c_d = unit_ball_volume(dimension, r=0.5, p=minkowski_p)
+        psi_k = digamma(k)
+        if ksg_id == 2:
+            psi_k -= 1.0 / k
+        with np.errstate(divide="ignore", invalid="ignore"):
+            local = (
+                -psi_k
+                + digamma(n_samples)
+                + math.log(c_d)
+                + dimension * np.log(2.0 * distances)
+            )
+        local[np.isnan(local)] = 0.0
+        return local
+
+    @staticmethod
+    def _kl_cross_nats(matrix_p, matrix_q, k, ksg_id, minkowski_p):
+        import numpy as np
+        from scipy.spatial import KDTree
+
+        from infomeasure.estimators.utils.unit_ball_volume import unit_ball_volume
+
+        n_p, dimension = matrix_p.shape
+        n_q = matrix_q.shape[0]
+        if n_p == 0 or n_q == 0:
+            return float("nan")
+        distances, _ = KDTree(matrix_q).query(matrix_p, k, p=minkowski_p)
+        if distances.ndim > 1:
+            distances = distances[:, -1]
+        c_d = unit_ball_volume(dimension, r=0.5, p=minkowski_p)
+        psi_k = digamma(k)
+        if ksg_id == 2:
+            psi_k -= 1.0 / k
+        hx = (
+            -psi_k
+            + digamma(n_q)
+            + math.log(c_d)
+            + dimension * np.sum(np.log(2.0 * distances[distances > 0])) / n_p
+        )
+        return float(hx)
+
+    def kl_entropy_global(
+        self,
+        data,
+        k,
+        ksg_id,
+        noise_level,
+        minkowski_p,
+        noise_seed=None,
+        workers=None,
+        force_cpu=False,
+    ):
+        import numpy as np
+
+        self.kl_global_calls += 1
+        self.kl_args = (
+            k,
+            ksg_id,
+            noise_level,
+            minkowski_p,
+            noise_seed,
+            workers,
+            force_cpu,
+        )
+        matrix = self._kl_matrix(data)
+        if noise_level:
+            rng = np.random.default_rng(noise_seed)
+            matrix = self._kl_noise(matrix, noise_level, rng)
+        local = self._kl_entropy_local_nats(matrix, k, ksg_id, minkowski_p)
+        return float(sum(local) / len(local)) if len(local) else float("nan")
+
+    def kl_entropy_local(
+        self,
+        data,
+        k,
+        ksg_id,
+        noise_level,
+        minkowski_p,
+        noise_seed,
+        local_address,
+        scale,
+        workers=None,
+        force_cpu=False,
+    ):
+        import numpy as np
+
+        self.kl_local_calls += 1
+        self.kl_args = (
+            k,
+            ksg_id,
+            noise_level,
+            minkowski_p,
+            noise_seed,
+            workers,
+            force_cpu,
+        )
+        matrix = self._kl_matrix(data)
+        if noise_level:
+            rng = np.random.default_rng(noise_seed)
+            matrix = self._kl_noise(matrix, noise_level, rng)
+        local = self._kl_entropy_local_nats(matrix, k, ksg_id, minkowski_p)
+        return self._write_scaled_local(local_address, list(local), scale)
+
+    def kl_cross_entropy_global(
+        self,
+        p_data,
+        q_data,
+        k,
+        ksg_id,
+        noise_level,
+        minkowski_p,
+        noise_seed=None,
+        workers=None,
+        force_cpu=False,
+    ):
+        import numpy as np
+
+        self.kl_cross_global_calls += 1
+        self.kl_args = (
+            k,
+            ksg_id,
+            noise_level,
+            minkowski_p,
+            noise_seed,
+            workers,
+            force_cpu,
+        )
+        p_matrix = self._kl_matrix(p_data)
+        q_matrix = self._kl_matrix(q_data)
+        if noise_level:
+            rng = np.random.default_rng(noise_seed)
+            p_matrix = self._kl_noise(p_matrix, noise_level, rng)
+            q_matrix = self._kl_noise(q_matrix, noise_level, rng)
+        return self._kl_cross_nats(p_matrix, q_matrix, k, ksg_id, minkowski_p)
 
     # --- Ordinal continuous descriptor API ---
     def _ordinal_series(self, group):

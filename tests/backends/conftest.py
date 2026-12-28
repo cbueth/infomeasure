@@ -35,6 +35,9 @@ class PrepGuard:
             return wrapped
 
         from infomeasure.estimators.entropy import discrete as entropy_discrete
+        from infomeasure.estimators.entropy import (
+            kozachenko_leonenko as kl_estimator_module,
+        )
         from infomeasure.estimators.entropy import kernel as kernel_estimator_module
         from infomeasure.estimators.entropy import ordinal as ordinal_estimator_module
         from infomeasure.estimators.mutual_information import (
@@ -92,6 +95,9 @@ class PrepGuard:
             kernel_estimator_module, "column_stack", fail("column_stack")
         )
         monkeypatch.setattr(kernel_estimator_module, "isnan", fail("isnan"))
+        monkeypatch.setattr(kl_estimator_module, "column_stack", fail("column_stack"))
+        monkeypatch.setattr(kl_estimator_module, "KDTree", fail("KDTree"))
+        monkeypatch.setattr(kl_estimator_module, "isnan", fail("isnan"))
         monkeypatch.setattr(
             kernel_estimator_module,
             "kde_probability_density_function",

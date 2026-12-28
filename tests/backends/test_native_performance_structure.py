@@ -21,6 +21,7 @@ from infomeasure.backends import common
 from infomeasure.backends import discrete_entropy as entropy_adapter
 from infomeasure.backends import discrete_mi_cmi as mi_cmi_adapter
 from infomeasure.backends import discrete_te_cte as te_cte_adapter
+from infomeasure.backends import expfam_kl as expfam_kl_adapter
 from infomeasure.backends import kernel_entropy as kernel_adapter
 from infomeasure.backends import kernel_mi_cmi as kernel_mi_cmi_adapter
 from infomeasure.backends import kernel_te_cte as kernel_te_cte_adapter
@@ -37,6 +38,7 @@ from infomeasure.estimators import base as estimator_base
 from infomeasure.estimators import entropy as entropy_module
 from infomeasure.estimators import mutual_information as mutual_information_module
 from infomeasure.estimators import transfer_entropy as transfer_entropy_module
+from infomeasure.estimators.entropy import kozachenko_leonenko as kl_estimator_module
 from infomeasure.estimators.mutual_information import discrete as mi_discrete_module
 from infomeasure.estimators.transfer_entropy import discrete as te_discrete_module
 from infomeasure.estimators.transfer_entropy import kernel as te_kernel_module
@@ -349,6 +351,9 @@ def strict_prep_guard(monkeypatch, prep_guard):
         monkeypatch.setattr(np, "ascontiguousarray", fail("np.ascontiguousarray"))
         from infomeasure.estimators.entropy import ordinal as ordinal_estimator_module
 
+        for name in ("column_stack", "KDTree", "isnan", "unit_ball_volume"):
+            monkeypatch.setattr(kl_estimator_module, name, fail(name))
+
         monkeypatch.setattr(
             ordinal_estimator_module,
             "symbolize_series",
@@ -432,6 +437,7 @@ def forbid_local_allocation(monkeypatch):
     monkeypatch.setattr(entropy_adapter, "empty", fail)
     monkeypatch.setattr(mi_cmi_adapter, "empty", fail)
     monkeypatch.setattr(te_cte_adapter, "empty", fail)
+    monkeypatch.setattr(expfam_kl_adapter, "empty", fail)
     monkeypatch.setattr(kernel_adapter, "empty", fail)
     monkeypatch.setattr(kernel_mi_cmi_adapter, "empty", fail)
     monkeypatch.setattr(kernel_te_cte_adapter, "empty", fail)
@@ -2119,3 +2125,177 @@ def test_native_kernel_mi_cmi_global_then_local_structural_flow(
     assert native_spy.count(global_name) == 1
     assert native_spy.count(local_name) == 1
     assert guard.calls == []
+
+
+# --- Native KL entropy/cross-entropy structure ----------------------------
+
+
+def _python_kl_entropy(data, *, base="e", local=False, **kwargs):
+    with warnings.catch_warnings(), im.backend("python"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        estimator = im.estimator(
+            data, measure="h", approach="kl", base=base, noise_level=0, **kwargs
+        )
+        if local:
+            return estimator.global_val(), estimator.local_vals()
+        return estimator.global_val()
+
+
+def _python_kl_cross(p, q, *, base="e", **kwargs):
+    with warnings.catch_warnings(), im.backend("python"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        return im.cross_entropy(p, q, approach="kl", base=base, noise_level=0, **kwargs)
+
+
+def _kl_entropy_flow(data, kwargs, flow, *, base="e"):
+    with warnings.catch_warnings(), im.backend("rust"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        estimator = im.estimator(
+            data, measure="h", approach="kl", base=base, noise_level=0, **kwargs
+        )
+        if flow == "global":
+            return estimator, estimator.global_val(), None
+        if flow == "local":
+            local_values = estimator.local_vals()
+            return estimator, estimator.res_global, local_values
+        if flow == "local_first":
+            local_values = estimator.local_vals()
+            return estimator, estimator.global_val(), local_values
+        if flow == "global_then_local":
+            global_value = estimator.global_val()
+            local_values = estimator.local_vals()
+            return estimator, global_value, local_values
+    raise ValueError(f"Unknown flow: {flow!r}")
+
+
+@pytest.mark.parametrize(
+    "data",
+    [KERNEL_DATA, (KERNEL_DATA, KERNEL_OTHER)],
+    ids=["1d", "joint-tuple"],
+)
+def test_native_kl_entropy_global_paths_avoid_prep_and_locals(
+    require_native,
+    native_spy,
+    strict_prep_guard,
+    forbid_local_allocation,
+    monkeypatch,
+    data,
+):
+    expected = _python_kl_entropy(data, k=3)
+    guard = strict_prep_guard()
+
+    def fail(*args, **kwargs):
+        raise AssertionError("unexpected Python KL calculation")
+
+    kl_class = kl_estimator_module.KozachenkoLeonenkoEntropyEstimator
+    monkeypatch.setattr(kl_class, "_simple_entropy", fail)
+    monkeypatch.setattr(kl_class, "_joint_entropy", fail)
+    native_spy.reset()
+    estimator, value, _ = _kl_entropy_flow(data, {"k": 3}, "global")
+    assert estimator.backend_used == "rust"
+    assert_allclose(value, expected, rtol=1e-9, atol=1e-10)
+    assert estimator.res_local is None
+    assert native_spy.count_suffix("_global") == 1
+    assert native_spy.count_suffix("_local") == 0
+    assert guard.calls == []
+
+    assert estimator.global_val() == value
+    assert native_spy.count_suffix("_global") == 1
+    assert native_spy.count_suffix("_local") == 0
+    assert guard.calls == []
+
+
+@pytest.mark.parametrize(
+    "intent,expected_global_calls,expected_local_calls", LOCAL_INTENT_EXPECTATIONS
+)
+@pytest.mark.parametrize("base", ["e", 2, 10])
+def test_native_kl_entropy_local_intents_are_lazy_and_cached(
+    require_native,
+    native_spy,
+    strict_prep_guard,
+    intent,
+    expected_global_calls,
+    expected_local_calls,
+    base,
+):
+    data = (KERNEL_DATA, KERNEL_OTHER)
+    expected_global, expected_local = _python_kl_entropy(
+        data, k=3, base=base, local=True
+    )
+    guard = strict_prep_guard()
+    native_spy.reset()
+    estimator, global_value, local_values = _kl_entropy_flow(
+        data, {"k": 3}, intent, base=base
+    )
+    assert estimator.backend_used == "rust"
+    assert_allclose(global_value, expected_global, rtol=1e-9, atol=1e-10)
+    assert_allclose(local_values, expected_local, rtol=1e-9, atol=1e-10)
+    assert native_spy.count_suffix("_global") == expected_global_calls
+    assert native_spy.count_suffix("_local") == expected_local_calls
+    assert guard.calls == []
+
+    cached_local = estimator.local_vals()
+    cached_global = estimator.global_val()
+    assert cached_local is local_values
+    assert_allclose(cached_global, global_value, rtol=1e-9, atol=1e-10)
+    assert native_spy.count_suffix("_global") == expected_global_calls
+    assert native_spy.count_suffix("_local") == expected_local_calls
+    assert guard.calls == []
+
+
+def test_native_kl_cross_global_paths_avoid_prep_and_locals(
+    require_native,
+    native_spy,
+    strict_prep_guard,
+    forbid_local_allocation,
+    monkeypatch,
+):
+    expected = _python_kl_cross(KERNEL_DATA, KERNEL_OTHER, k=3, base=2)
+    guard = strict_prep_guard()
+
+    def fail(*args, **kwargs):
+        raise AssertionError("unexpected Python KL calculation")
+
+    monkeypatch.setattr(
+        kl_estimator_module.KozachenkoLeonenkoEntropyEstimator,
+        "_cross_entropy",
+        fail,
+    )
+    native_spy.reset()
+    with warnings.catch_warnings(), im.backend("rust"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        estimator = im.estimator(
+            KERNEL_DATA,
+            KERNEL_OTHER,
+            measure="cross_entropy",
+            approach="kl",
+            base=2,
+            k=3,
+            noise_level=0,
+        )
+        value = estimator.global_val()
+    assert estimator.backend_used == "rust"
+    assert_allclose(value, expected, rtol=1e-9, atol=1e-10)
+    assert estimator.res_local is None
+    assert native_spy.count_suffix("_global") == 1
+    assert native_spy.count_suffix("_local") == 0
+    assert guard.calls == []
+
+
+def test_structural_prep_guard_catches_reintroduced_kl_python_path(strict_prep_guard):
+    guard = strict_prep_guard()
+    estimator = im.estimator(
+        KERNEL_DATA, measure="h", approach="kl", k=3, noise_level=0
+    )
+    with pytest.raises(
+        AssertionError, match="unexpected Python preparation call: KDTree"
+    ):
+        kl_estimator_module.KDTree(estimator.data[0])
+    assert "KDTree" in guard.calls
+    guard.calls.clear()
+    with pytest.raises(
+        AssertionError, match="unexpected Python preparation call: column_stack"
+    ):
+        kl_estimator_module.column_stack((KERNEL_DATA, KERNEL_OTHER))
+    assert "column_stack" in guard.calls
+    guard.calls.clear()

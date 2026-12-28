@@ -17,6 +17,7 @@ mod discrete_cross_entropy;
 mod discrete_entropy;
 mod discrete_mi_cmi;
 mod discrete_te_cte;
+mod expfam_kl;
 mod kernel_entropy;
 mod kernel_mi_cmi;
 mod kernel_te_cte;
@@ -35,6 +36,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     capabilities.extend_from_slice(discrete_cross_entropy::CAPABILITIES);
     capabilities.extend_from_slice(discrete_mi_cmi::CAPABILITIES);
     capabilities.extend_from_slice(discrete_te_cte::CAPABILITIES);
+    capabilities.extend_from_slice(expfam_kl::CAPABILITIES);
     capabilities.extend_from_slice(kernel_entropy::CAPABILITIES);
     capabilities.extend_from_slice(kernel_mi_cmi::CAPABILITIES);
     capabilities.extend_from_slice(kernel_te_cte::CAPABILITIES);
@@ -47,6 +49,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     discrete_cross_entropy::register(module)?;
     discrete_mi_cmi::register(module)?;
     discrete_te_cte::register(module)?;
+    expfam_kl::register(module)?;
     kernel_entropy::register(module)?;
     kernel_mi_cmi::register(module)?;
     kernel_te_cte::register(module)?;
