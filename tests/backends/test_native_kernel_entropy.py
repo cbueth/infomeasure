@@ -866,6 +866,44 @@ def test_native_kernel_worker_modes_parity_and_request_tracking(
     assert guard.calls == []
 
 
+@pytest.mark.parametrize(
+    "workers,requested,expected_argument",
+    [
+        (1, 1, 1),
+        (2, 2, 2),
+        (3, 3, 3),
+        (-1, -1, None),
+        (None, None, None),
+        ("omitted", 1, 1),
+    ],
+)
+def test_native_kernel_cross_entropy_worker_modes_parity(
+    require_native,
+    native_spy,
+    prep_guard,
+    workers,
+    requested,
+    expected_argument,
+):
+    kwargs = dict(bandwidth=0.6, kernel="gaussian", base=2)
+    estimator_args = {} if workers == "omitted" else {"workers": workers}
+    expected = _python_cross(P_CROSS, Q_CROSS, **kwargs)
+    guard = prep_guard()
+    native_spy.reset()
+    value, estimator = _native_cross(P_CROSS, Q_CROSS, **kwargs, **estimator_args)
+    assert estimator.backend_used == "rust"
+    assert estimator._requested_workers == requested
+    assert_allclose(value, expected, rtol=1e-9, atol=1e-10)
+    calls = [
+        args
+        for name, args, _ in native_spy.arguments
+        if name == "kernel_cross_entropy_global"
+    ]
+    assert calls
+    assert calls[-1][-1] == expected_argument
+    assert guard.calls == []
+
+
 def test_native_kernel_worker_mapping_uses_requested_not_resolved(
     require_native, native_spy
 ):

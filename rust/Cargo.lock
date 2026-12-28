@@ -375,6 +375,7 @@ dependencies = [
  "ndarray-stats",
  "rand",
  "rand_distr",
+ "rayon",
  "rustc-hash",
  "statrs",
 ]
