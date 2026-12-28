@@ -15,6 +15,7 @@ mod continuous;
 mod descriptor;
 mod discrete_cross_entropy;
 mod discrete_entropy;
+mod discrete_jsd;
 mod discrete_mi_cmi;
 mod discrete_te_cte;
 mod expfam_kl;
@@ -33,6 +34,7 @@ const CORE_VERSION: &str = "0.7.0";
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     let mut capabilities = Vec::new();
     capabilities.extend_from_slice(discrete_entropy::CAPABILITIES);
+    capabilities.extend_from_slice(discrete_jsd::CAPABILITIES);
     capabilities.extend_from_slice(discrete_cross_entropy::CAPABILITIES);
     capabilities.extend_from_slice(discrete_mi_cmi::CAPABILITIES);
     capabilities.extend_from_slice(discrete_te_cte::CAPABILITIES);
@@ -46,6 +48,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("CORE_VERSION", CORE_VERSION)?;
     module.add("CAPABILITIES", capabilities)?;
     discrete_entropy::register(module)?;
+    discrete_jsd::register(module)?;
     discrete_cross_entropy::register(module)?;
     discrete_mi_cmi::register(module)?;
     discrete_te_cte::register(module)?;
