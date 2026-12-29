@@ -36,7 +36,7 @@ from .descriptors import (
     NativeGroup,
     continuous_variable_descriptor,
 )
-from .expfam_kl import _derive_noise_seed, _parse_noise_level
+from .expfam_kl import _derive_noise_seed, _parse_optional_noise_level
 from .expfam_renyi_tsallis import (
     _NATURAL_BASE,
     _force_cpu,
@@ -191,9 +191,7 @@ def _empty_rejection(measure: str) -> DescriptorRejection:
 
 
 def _measure_noise_level(estimator, measure: str):
-    if estimator.noise_level is None:
-        return 0.0, None
-    return _parse_noise_level(estimator, measure)
+    return _parse_optional_noise_level(estimator, measure)
 
 
 def _row_count_rejection(

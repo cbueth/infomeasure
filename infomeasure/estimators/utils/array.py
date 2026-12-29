@@ -29,6 +29,52 @@ def native_mi_cond_input(estimator):
     return current
 
 
+def ndarray_metadata_key(value):
+    """Return the O(1) identity metadata key for a NumPy array."""
+    return (
+        int(value.ctypes.data),
+        value.shape,
+        value.strides,
+        value.dtype,
+    )
+
+
+def current_native_input(
+    estimator, attribute: str, snapshot_attribute: str, raw_attribute: str
+):
+    """Map the current public input to its raw pre-slicing/pre-view array.
+
+    Construction snapshots the public ndarray and keeps the raw input before
+    eager view conversion. A current ndarray whose O(1) metadata matches the
+    snapshot maps back to that raw input. Other ndarray assignments are passed
+    through as new raw inputs, while missing, ``None`` or non-array assignments
+    return ``None`` so the shared protocol falls back under ``auto`` and raises
+    an unsupported error under explicit ``rust``.
+    """
+    current = getattr(estimator, attribute, _MISSING)
+    if current is _MISSING or current is None:
+        return None
+    if not isinstance(current, ndarray):
+        return None
+    snapshot = getattr(estimator, snapshot_attribute, None)
+    raw = getattr(estimator, raw_attribute, None)
+    if isinstance(snapshot, ndarray) and isinstance(raw, ndarray):
+        if ndarray_metadata_key(current) == ndarray_metadata_key(snapshot):
+            return raw
+    return current
+
+
+def capture_transfer_inputs(estimator, *, include_cond: bool = False) -> None:
+    """Capture raw transfer inputs and public snapshots without copying values."""
+    estimator._native_raw_source = estimator.source
+    estimator._native_raw_dest = estimator.dest
+    estimator._native_source_snapshot = estimator.source
+    estimator._native_dest_snapshot = estimator.dest
+    if include_cond:
+        estimator._native_raw_cond = estimator.cond
+        estimator._native_cond_snapshot = estimator.cond
+
+
 def assure_2d_data(data) -> ndarray | tuple[ndarray, ...]:
     """Assure the data is 2D.
 

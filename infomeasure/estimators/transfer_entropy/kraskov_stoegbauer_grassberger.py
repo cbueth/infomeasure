@@ -10,6 +10,7 @@ from ..base import (
     TransferEntropyEstimator,
     ConditionalTransferEntropyEstimator,
 )
+from ..utils.array import capture_transfer_inputs, current_native_input
 from ..utils.te_slicing import te_observations, cte_observations
 from ... import Config
 from ...utils.types import LogBaseType
@@ -137,6 +138,36 @@ class BaseKSGTEEstimator(ABC):
         self.ksg_id = ksg_id
         self.noise_level = noise_level
         self.minkowski_p = minkowski_p
+        # Keep raw inputs after base prop_time/offset slicing and before native
+        # descriptor preparation, so strided views are not copied.
+        capture_transfer_inputs(self, include_cond=cond is not None)
+
+    def _native_source_input(self):
+        """Raw source array for zero-copy native KSG TE/CTE adapters."""
+        return current_native_input(
+            self,
+            "source",
+            "_native_source_snapshot",
+            "_native_raw_source",
+        )
+
+    def _native_dest_input(self):
+        """Raw destination array for zero-copy native KSG TE/CTE adapters."""
+        return current_native_input(
+            self,
+            "dest",
+            "_native_dest_snapshot",
+            "_native_raw_dest",
+        )
+
+    def _native_cond_input(self):
+        """Raw conditional array for zero-copy native KSG CTE adapters."""
+        return current_native_input(
+            self,
+            "cond",
+            "_native_cond_snapshot",
+            "_native_raw_cond",
+        )
 
 
 class KSGTEEstimator(BaseKSGTEEstimator, TransferEntropyEstimator):

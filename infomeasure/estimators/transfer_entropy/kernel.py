@@ -2,7 +2,7 @@
 
 from abc import ABC
 
-from numpy import isinf, isnan, ndarray
+from numpy import isinf, isnan
 
 from ... import Config
 from ...utils.config import logger
@@ -13,34 +13,12 @@ from ..base import (
 )
 from ..mixins import WorkersMixin
 from ..utils.kde import kde_probability_density_function
+from ..utils.array import (
+    capture_transfer_inputs,
+    current_native_input as _current_native_input,
+    ndarray_metadata_key as _ndarray_metadata_key,
+)
 from ..utils.te_slicing import cte_observations, te_observations
-
-_MISSING_DATA = object()
-
-
-def _ndarray_metadata_key(value):
-    return (
-        int(value.ctypes.data),
-        value.shape,
-        value.strides,
-        value.dtype,
-    )
-
-
-def _current_native_input(
-    estimator, attribute: str, snapshot_attribute: str, raw_attribute: str
-):
-    current = getattr(estimator, attribute, _MISSING_DATA)
-    if current is _MISSING_DATA or current is None:
-        return None
-    if not isinstance(current, ndarray):
-        return None
-    snapshot = getattr(estimator, snapshot_attribute, None)
-    raw = getattr(estimator, raw_attribute, None)
-    if isinstance(snapshot, ndarray) and isinstance(raw, ndarray):
-        if _ndarray_metadata_key(current) == _ndarray_metadata_key(snapshot):
-            return raw
-    return current
 
 
 class BaseKernelTEEstimator(WorkersMixin, ABC):
@@ -152,13 +130,7 @@ class BaseKernelTEEstimator(WorkersMixin, ABC):
         self.kernel = kernel
         # Keep raw inputs after base prop_time/offset slicing and before the
         # native adapter describes them, so strided views are not copied.
-        self._native_raw_source = self.source
-        self._native_raw_dest = self.dest
-        self._native_source_snapshot = self.source
-        self._native_dest_snapshot = self.dest
-        if cond is not None:
-            self._native_raw_cond = self.cond
-            self._native_cond_snapshot = self.cond
+        capture_transfer_inputs(self, include_cond=cond is not None)
 
     def _native_source_input(self):
         """Raw source array for zero-copy native kernel transfer adapters.
