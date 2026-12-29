@@ -153,7 +153,7 @@ class StatisticalTestingMixin(RandomGeneratorMixin):
         Statistical tests always run on the Python backend. A cached observed
         result is reused regardless of whether Python or the native backend
         produced it, without consuming additional RNG. An uncached estimator is
-        evaluated on the Python path without changing its cache; for fresh
+        evaluated on the Python path without changing its cache. For fresh
         stochastic estimators, repeated calls therefore recompute the noisy
         observed value from the advancing RNG stream.
         """
