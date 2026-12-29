@@ -702,6 +702,10 @@ class FakeLazyNative(_FakeNativeBase):
         "mi.ksg.local",
         "cmi.ksg.global",
         "cmi.ksg.local",
+        "te.ksg.global",
+        "te.ksg.local",
+        "cte.ksg.global",
+        "cte.ksg.local",
         "mi.renyi.global",
         "cmi.renyi.global",
         "mi.tsallis.global",
@@ -792,6 +796,12 @@ class FakeLazyNative(_FakeNativeBase):
         self.ksg_cmi_local_calls = 0
         self.ksg_mi_args = None
         self.ksg_cmi_args = None
+        self.ksg_te_global_calls = 0
+        self.ksg_te_local_calls = 0
+        self.ksg_cte_global_calls = 0
+        self.ksg_cte_local_calls = 0
+        self.ksg_te_args = None
+        self.ksg_cte_args = None
         self.ordinal_global_calls = 0
         self.ordinal_local_calls = 0
         self.ordinal_cross_global_calls = 0
@@ -1928,6 +1938,281 @@ class FakeLazyNative(_FakeNativeBase):
             matrices, cond_matrix, noise_level, noise_seed
         )
         local = self._ksg_cmi_local_nats(matrices, cond_matrix, k, ksg_id, minkowski_p)
+        return self._write_scaled_local(local_address, list(local), scale)
+
+    @staticmethod
+    def _ksg_transfer_noise(matrices, noise_level, noise_seed):
+        import numpy as np
+
+        if not noise_level:
+            return matrices
+        rng = np.random.default_rng(noise_seed)
+        return [
+            matrix.astype(float).copy() + rng.normal(0.0, noise_level, matrix.shape)
+            for matrix in matrices
+        ]
+
+    @staticmethod
+    def _ksg_transfer_spaces(
+        source,
+        dest,
+        cond,
+        src_hist_len,
+        dest_hist_len,
+        cond_hist_len,
+        step_size,
+    ):
+        import numpy as np
+
+        n = source.shape[0]
+        max_hist = max(
+            src_hist_len,
+            dest_hist_len,
+            cond_hist_len if cond is not None else 1,
+        )
+        max_delay = max_hist * step_size
+        base = np.arange(max_delay, n, step_size)
+        src_offsets = np.arange(step_size, (src_hist_len + 1) * step_size, step_size)[
+            ::-1
+        ]
+        dest_offsets = np.arange(step_size, (dest_hist_len + 1) * step_size, step_size)[
+            ::-1
+        ]
+        src_history = source[base[:, None] - src_offsets].reshape(len(base), -1)
+        dest_history = dest[base[:, None] - dest_offsets].reshape(len(base), -1)
+        dest_future = dest[base].reshape(len(base), -1)
+        if cond is None:
+            condition = dest_history
+        else:
+            cond_offsets = np.arange(
+                step_size, (cond_hist_len + 1) * step_size, step_size
+            )[::-1]
+            cond_history = cond[base[:, None] - cond_offsets].reshape(len(base), -1)
+            condition = np.column_stack((dest_history, cond_history))
+        return [src_history, dest_future], condition
+
+    def _ksg_te_cte_local(
+        self,
+        source_args,
+        dest_args,
+        cond_args,
+        k,
+        ksg_id,
+        minkowski_p,
+        noise_level,
+        noise_seed,
+        src_hist_len,
+        dest_hist_len,
+        cond_hist_len,
+        step_size,
+    ):
+        source = self._kl_matrix(source_args)
+        dest = self._kl_matrix(dest_args)
+        if cond_args is None:
+            matrices = self._ksg_transfer_noise([source, dest], noise_level, noise_seed)
+            source, dest = matrices
+            cond = None
+        else:
+            cond = self._kl_matrix(cond_args)
+            matrices = self._ksg_transfer_noise(
+                [source, dest, cond], noise_level, noise_seed
+            )
+            source, dest, cond = matrices
+        variables, condition = self._ksg_transfer_spaces(
+            source,
+            dest,
+            cond,
+            src_hist_len,
+            dest_hist_len,
+            cond_hist_len,
+            step_size,
+        )
+        return self._ksg_cmi_local_nats(variables, condition, k, ksg_id, minkowski_p)
+
+    def ksg_te_global(
+        self,
+        source_args,
+        dest_args,
+        k,
+        ksg_id,
+        noise_level,
+        minkowski_p,
+        src_hist_len,
+        dest_hist_len,
+        step_size,
+        noise_seed=None,
+        workers=None,
+        force_cpu=False,
+    ):
+        self.ksg_te_global_calls += 1
+        self.ksg_te_args = (
+            k,
+            ksg_id,
+            noise_level,
+            minkowski_p,
+            src_hist_len,
+            dest_hist_len,
+            step_size,
+            noise_seed,
+            workers,
+            force_cpu,
+        )
+        local = self._ksg_te_cte_local(
+            source_args,
+            dest_args,
+            None,
+            k,
+            ksg_id,
+            minkowski_p,
+            noise_level,
+            noise_seed,
+            src_hist_len,
+            dest_hist_len,
+            1,
+            step_size,
+        )
+        return float(sum(local) / len(local)) if len(local) else float("nan")
+
+    def ksg_te_local(
+        self,
+        source_args,
+        dest_args,
+        k,
+        ksg_id,
+        noise_level,
+        minkowski_p,
+        src_hist_len,
+        dest_hist_len,
+        step_size,
+        noise_seed,
+        local_address,
+        scale,
+        workers=None,
+        force_cpu=False,
+    ):
+        self.ksg_te_local_calls += 1
+        self.ksg_te_args = (
+            k,
+            ksg_id,
+            noise_level,
+            minkowski_p,
+            src_hist_len,
+            dest_hist_len,
+            step_size,
+            noise_seed,
+            workers,
+            force_cpu,
+        )
+        local = self._ksg_te_cte_local(
+            source_args,
+            dest_args,
+            None,
+            k,
+            ksg_id,
+            minkowski_p,
+            noise_level,
+            noise_seed,
+            src_hist_len,
+            dest_hist_len,
+            1,
+            step_size,
+        )
+        return self._write_scaled_local(local_address, list(local), scale)
+
+    def ksg_cte_global(
+        self,
+        source_args,
+        dest_args,
+        cond_args,
+        k,
+        ksg_id,
+        noise_level,
+        minkowski_p,
+        src_hist_len,
+        dest_hist_len,
+        cond_hist_len,
+        step_size,
+        noise_seed=None,
+        workers=None,
+        force_cpu=False,
+    ):
+        self.ksg_cte_global_calls += 1
+        self.ksg_cte_args = (
+            k,
+            ksg_id,
+            noise_level,
+            minkowski_p,
+            src_hist_len,
+            dest_hist_len,
+            cond_hist_len,
+            step_size,
+            noise_seed,
+            workers,
+            force_cpu,
+        )
+        local = self._ksg_te_cte_local(
+            source_args,
+            dest_args,
+            cond_args,
+            k,
+            ksg_id,
+            minkowski_p,
+            noise_level,
+            noise_seed,
+            src_hist_len,
+            dest_hist_len,
+            cond_hist_len,
+            step_size,
+        )
+        return float(sum(local) / len(local)) if len(local) else float("nan")
+
+    def ksg_cte_local(
+        self,
+        source_args,
+        dest_args,
+        cond_args,
+        k,
+        ksg_id,
+        noise_level,
+        minkowski_p,
+        src_hist_len,
+        dest_hist_len,
+        cond_hist_len,
+        step_size,
+        noise_seed,
+        local_address,
+        scale,
+        workers=None,
+        force_cpu=False,
+    ):
+        self.ksg_cte_local_calls += 1
+        self.ksg_cte_args = (
+            k,
+            ksg_id,
+            noise_level,
+            minkowski_p,
+            src_hist_len,
+            dest_hist_len,
+            cond_hist_len,
+            step_size,
+            noise_seed,
+            workers,
+            force_cpu,
+        )
+        local = self._ksg_te_cte_local(
+            source_args,
+            dest_args,
+            cond_args,
+            k,
+            ksg_id,
+            minkowski_p,
+            noise_level,
+            noise_seed,
+            src_hist_len,
+            dest_hist_len,
+            cond_hist_len,
+            step_size,
+        )
         return self._write_scaled_local(local_address, list(local), scale)
 
     # --- Ordinal continuous descriptor API ---

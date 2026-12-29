@@ -53,6 +53,9 @@ class PrepGuard:
             kraskov_stoegbauer_grassberger as mi_ksg_estimator_module,
         )
         from infomeasure.estimators.transfer_entropy import (
+            kraskov_stoegbauer_grassberger as te_ksg_estimator_module,
+        )
+        from infomeasure.estimators.transfer_entropy import (
             kernel as te_kernel_estimator_module,
         )
         from infomeasure.estimators.utils import kde as kde_module
@@ -162,6 +165,12 @@ class PrepGuard:
             "isnan",
         ):
             monkeypatch.setattr(te_kernel_estimator_module, name, fail(name))
+        for name in (
+            "KDTree",
+            "te_observations",
+            "cte_observations",
+        ):
+            monkeypatch.setattr(te_ksg_estimator_module, name, fail(name))
         monkeypatch.setattr(
             kde_module,
             "kde_probability_density_function",

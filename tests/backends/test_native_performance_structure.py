@@ -47,6 +47,9 @@ from infomeasure.estimators.mutual_information import discrete as mi_discrete_mo
 from infomeasure.estimators.mutual_information import (
     kraskov_stoegbauer_grassberger as ksg_estimator_module,
 )
+from infomeasure.estimators.transfer_entropy import (
+    kraskov_stoegbauer_grassberger as te_ksg_estimator_module,
+)
 from infomeasure.estimators.transfer_entropy import discrete as te_discrete_module
 from infomeasure.estimators.transfer_entropy import kernel as te_kernel_module
 from infomeasure.estimators.utils import ordinal as ordinal_utils
@@ -382,6 +385,8 @@ def strict_prep_guard(monkeypatch, prep_guard):
             monkeypatch.setattr(exponential_family_module, name, fail(name))
         for name in ("column_stack", "KDTree"):
             monkeypatch.setattr(ksg_estimator_module, name, fail(name))
+        for name in ("KDTree", "te_observations", "cte_observations"):
+            monkeypatch.setattr(te_ksg_estimator_module, name, fail(name))
 
         monkeypatch.setattr(
             ordinal_estimator_module,
@@ -444,6 +449,8 @@ def strict_prep_guard(monkeypatch, prep_guard):
             + (
                 te_kernel_module.KernelTEEstimator,
                 te_kernel_module.KernelCTEEstimator,
+                te_ksg_estimator_module.KSGTEEstimator,
+                te_ksg_estimator_module.KSGCTEEstimator,
             )
         ):
             monkeypatch.setattr(
@@ -2443,7 +2450,7 @@ KSG_CASES = (
 
 
 def _python_ksg(measure, data, cond, *, base="e", local=False, **kwargs):
-    extra = {"cond": cond} if measure == "cmi" else {}
+    extra = {"cond": cond} if measure in ("cmi", "cte") else {}
     with warnings.catch_warnings(), im.backend("python"):
         warnings.simplefilter("ignore", RuntimeWarning)
         estimator = im.estimator(
@@ -2460,7 +2467,7 @@ def _python_ksg(measure, data, cond, *, base="e", local=False, **kwargs):
 
 
 def _ksg_estimator(measure, data, cond, *, base="e", **kwargs):
-    extra = {"cond": cond} if measure == "cmi" else {}
+    extra = {"cond": cond} if measure in ("cmi", "cte") else {}
     return im.estimator(
         *data,
         measure=measure,
@@ -2621,4 +2628,164 @@ def test_structural_prep_guard_catches_reintroduced_ksg_python_path(
     ):
         ksg_estimator_module.column_stack((KSG_X, KSG_Y))
     assert "column_stack" in guard.calls
+    guard.calls.clear()
+
+
+# --- KSG TE/CTE continuous operations -------------------------------------
+
+KSG_TE_CTE_CASES = (
+    ("te", (KSG_X, KSG_Y), None, {}),
+    (
+        "te",
+        (KSG_X, KSG_Y),
+        None,
+        {"src_hist_len": 2, "dest_hist_len": 2, "step_size": 2},
+    ),
+    ("cte", (KSG_X, KSG_Y), KSG_Z, {}),
+    (
+        "cte",
+        (KSG_MATRIX_X, KSG_MATRIX_Y),
+        KSG_MATRIX_Z,
+        {"src_hist_len": 2, "dest_hist_len": 1, "cond_hist_len": 2, "step_size": 2},
+    ),
+)
+
+
+def _ksg_transfer_local_length(n, history, measure):
+    max_hist = max(
+        history.get("src_hist_len", 1),
+        history.get("dest_hist_len", 1),
+        history.get("cond_hist_len", 1) if measure == "cte" else 1,
+    )
+    step = history.get("step_size", 1)
+    return (n - max_hist * step + step - 1) // step
+
+
+@pytest.mark.parametrize("measure,data,cond,history", KSG_TE_CTE_CASES)
+def test_native_ksg_te_cte_global_paths_avoid_prep_and_locals(
+    require_native,
+    native_spy,
+    strict_prep_guard,
+    forbid_local_allocation,
+    measure,
+    data,
+    cond,
+    history,
+):
+    kwargs = {"k": 2, "ksg_id": 1, "minkowski_p": 2, "noise_level": 0, **history}
+    expected = _python_ksg(measure, data, cond, **kwargs)
+    guard = strict_prep_guard()
+    native_spy.reset()
+    estimator, value, _ = _exercise_ksg_flow(measure, data, cond, kwargs, "global")
+    assert estimator.backend_used == "rust"
+    assert_allclose(value, expected, rtol=1e-9, atol=1e-10)
+    assert estimator.res_local is None
+    assert native_spy.count_suffix("_global") == 1
+    assert native_spy.count_suffix("_local") == 0
+    assert guard.calls == []
+
+    repeated = estimator.global_val()
+    assert_allclose(repeated, value, rtol=1e-9, atol=1e-10)
+    assert native_spy.count_suffix("_global") == 1
+    assert native_spy.count_suffix("_local") == 0
+    assert guard.calls == []
+
+
+@pytest.mark.parametrize("measure,data,cond,history", KSG_TE_CTE_CASES)
+@pytest.mark.parametrize(
+    "intent,expected_global_calls,expected_local_calls",
+    [
+        ("local", 0, 1),
+        ("local_first", 0, 1),
+        ("global_then_local", 1, 1),
+    ],
+)
+def test_native_ksg_te_cte_local_intents_are_lazy_and_cached(
+    require_native,
+    native_spy,
+    strict_prep_guard,
+    measure,
+    data,
+    cond,
+    history,
+    intent,
+    expected_global_calls,
+    expected_local_calls,
+):
+    kwargs = {"k": 2, "ksg_id": 2, "minkowski_p": 2, "noise_level": 0, **history}
+    expected_global, expected_local = _python_ksg(
+        measure, data, cond, base=2, local=True, **kwargs
+    )
+    guard = strict_prep_guard()
+    native_spy.reset()
+    estimator, global_value, local_values = _exercise_ksg_flow(
+        measure, data, cond, kwargs, intent, base=2
+    )
+    assert estimator.backend_used == "rust"
+    assert_allclose(global_value, expected_global, rtol=1e-9, atol=1e-10)
+    assert_allclose(local_values, expected_local, rtol=1e-9, atol=1e-10)
+    assert local_values.shape == (
+        _ksg_transfer_local_length(len(data[0]), history, measure),
+    )
+    assert native_spy.count_suffix("_global") == expected_global_calls
+    assert native_spy.count_suffix("_local") == expected_local_calls
+    assert guard.calls == []
+
+    cached_local = estimator.local_vals()
+    cached_global = estimator.global_val()
+    assert cached_local is local_values
+    assert_allclose(cached_global, global_value, rtol=1e-9, atol=1e-10)
+    assert native_spy.count_suffix("_global") == expected_global_calls
+    assert native_spy.count_suffix("_local") == expected_local_calls
+    assert guard.calls == []
+
+
+@pytest.mark.parametrize("measure,data,cond,history", KSG_TE_CTE_CASES)
+def test_native_ksg_te_cte_global_paths_avoid_python_calculation(
+    require_native,
+    native_spy,
+    strict_prep_guard,
+    monkeypatch,
+    measure,
+    data,
+    cond,
+    history,
+):
+    kwargs = {"k": 2, "noise_level": 0, **history}
+    expected = _python_ksg(measure, data, cond, **kwargs)
+    guard = strict_prep_guard()
+
+    def fail(*args, **kwargs):
+        raise AssertionError("unexpected Python KSG transfer calculation")
+
+    monkeypatch.setattr(te_ksg_estimator_module.KSGTEEstimator, "_calculate", fail)
+    monkeypatch.setattr(te_ksg_estimator_module.KSGCTEEstimator, "_calculate", fail)
+    native_spy.reset()
+    estimator, value, _ = _exercise_ksg_flow(measure, data, cond, kwargs, "global")
+    assert estimator.backend_used == "rust"
+    assert_allclose(value, expected, rtol=1e-9, atol=1e-10)
+    assert native_spy.count_suffix("_global") == 1
+    assert native_spy.count_suffix("_local") == 0
+    assert guard.calls == []
+
+
+def test_structural_prep_guard_catches_reintroduced_ksg_transfer_python_path(
+    strict_prep_guard,
+):
+    guard = strict_prep_guard()
+    estimator = im.estimator(
+        KSG_X, KSG_Y, measure="te", approach="ksg", k=2, noise_level=0
+    )
+    with pytest.raises(
+        AssertionError, match="unexpected Python preparation call: KDTree"
+    ):
+        te_ksg_estimator_module.KDTree(estimator.source)
+    assert "KDTree" in guard.calls
+    guard.calls.clear()
+    with pytest.raises(
+        AssertionError,
+        match="unexpected Python preparation call: te_observations",
+    ):
+        te_ksg_estimator_module.te_observations(KSG_X, KSG_Y)
+    assert "te_observations" in guard.calls
     guard.calls.clear()
