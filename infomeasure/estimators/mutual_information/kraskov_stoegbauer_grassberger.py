@@ -1,8 +1,24 @@
-"""Module for the Kraskov-Stoegbauer-Grassberger (KSG) mutual information estimator."""
+"""Module for the Kraskov-Stoegbauer-Grassberger (KSG) mutual information estimator.
+
+Known exact-tie limitation: with ``noise_level=0`` on symmetric or equispaced
+grid data where distances tie exactly, Type I strict-boundary counting in the
+native core sorted-space scan can differ from SciPy by floating-point boundary
+rounding. Native values may therefore differ from the Python reference on such
+tie cases even though ordinary and fixture data match.
+"""
 
 from abc import ABC
 
-from numpy import column_stack, inf, array, ndarray, log, nextafter
+from numpy import (
+    array,
+    column_stack,
+    inf,
+    integer,
+    issubdtype,
+    log,
+    ndarray,
+    nextafter,
+)
 from scipy.spatial import KDTree
 from scipy.special import digamma
 
@@ -13,6 +29,42 @@ from ..base import (
 from ..utils.array import assure_2d_data
 from ... import Config
 from ...utils.types import LogBaseType
+
+_MISSING_DATA = object()
+
+
+def _ndarray_metadata_key(value):
+    return (
+        int(value.ctypes.data),
+        value.shape,
+        value.strides,
+        value.dtype,
+    )
+
+
+def _snapshot_raw_lookup(snapshot, raw):
+    """Map every snapshot ndarray view metadata key to its raw descriptor."""
+    lookup = {}
+
+    def visit(snapshot_item, raw_item):
+        if isinstance(snapshot_item, ndarray):
+            if isinstance(raw_item, ndarray):
+                lookup[_ndarray_metadata_key(snapshot_item)] = raw_item
+            return
+        if isinstance(snapshot_item, (tuple, list)):
+            raw_items = raw_item if isinstance(raw_item, (tuple, list)) else ()
+            for index, item in enumerate(snapshot_item):
+                if index < len(raw_items):
+                    visit(item, raw_items[index])
+
+    if isinstance(snapshot, (tuple, list)):
+        raw_items = raw if isinstance(raw, (tuple, list)) else ()
+        for index, item in enumerate(snapshot):
+            if index < len(raw_items):
+                visit(item, raw_items[index])
+    elif isinstance(snapshot, ndarray) and isinstance(raw, ndarray):
+        lookup[_ndarray_metadata_key(snapshot)] = raw
+    return lookup
 
 
 class BaseKSGMIEstimator(ABC):
@@ -45,6 +97,20 @@ class BaseKSGMIEstimator(ABC):
         Not compatible with the ``cond`` parameter / conditional MI.
     normalize : bool, optional
         If True, normalize the data before analysis.
+
+    Notes
+    -----
+    The Rust backend captures raw post-offset/post-normalization inputs before
+    the eager 2D view conversion for zero-copy descriptors. Native ``self.data``
+    and ``self.cond`` attributes keep their normal public view semantics and are
+    not mutated during calculation. Statistical tests and resampling remain
+    Python-owned. Unsupported dimensions, dtypes, layouts, RNGs and degenerate
+    sample bounds follow the shared fallback and explicit-error policy.
+
+    With ``noise_level=0`` on symmetric or equispaced grid data with exact
+    distance ties, Type I strict-boundary counting can differ from SciPy due
+    to core tie-boundary floating-point rounding. This is a documented core
+    limitation and Python does not attempt to compensate for it.
     """
 
     def __init__(
@@ -87,6 +153,20 @@ class BaseKSGMIEstimator(ABC):
             Delay/lag/shift between the variables. Default is no shift.
             Not compatible with the ``cond`` parameter / conditional MI.
         """
+        if not issubdtype(type(k), integer) or k <= 0:
+            raise ValueError(
+                "The number of nearest neighbors (k) must be a positive "
+                f"integer, but got {k}."
+            )
+        if noise_level < 0:
+            raise ValueError(
+                f"The noise level must be non-negative, but got {noise_level}."
+            )
+        if not (1 <= minkowski_p <= inf):
+            raise ValueError(
+                "The Minkowski power parameter must be positive, "
+                f"but got {minkowski_p}."
+            )
         self.data: tuple[ndarray] = None
         self.cond = None
         if cond is None:
@@ -106,6 +186,13 @@ class BaseKSGMIEstimator(ABC):
                 base=base,
                 **kwargs,
             )
+        raw_data = self.data
+        raw_cond = self.cond
+        # Capture raw post-offset/post-normalization inputs before eager 2D
+        # view conversion so native adapters can use O(1) descriptors.
+        self._native_raw_data = raw_data
+        self._native_raw_cond = raw_cond
+        if cond is not None:
             # Ensure self.cond is a 2D array
             self.cond = assure_2d_data(self.cond)
         self.k = k
@@ -114,8 +201,75 @@ class BaseKSGMIEstimator(ABC):
         self.ksg_id = ksg_id
         self.noise_level = noise_level
         self.minkowski_p = minkowski_p
-        # Ensure self.data_x and self.data_y are 2D arrays
-        self.data = tuple(assure_2d_data(var) for var in self.data)
+        # Ensure self.data are 2D arrays
+        self.data = tuple(assure_2d_data(var) for var in raw_data)
+        self._native_data_snapshot = self.data
+        self._native_cond_snapshot = self.cond if cond is not None else None
+
+    def _native_raw_inputs(self):
+        """Raw observation arrays for zero-copy native KSG adapters.
+
+        Public ``self.data`` keeps normal attribute semantics. Construction
+        captures raw inputs after offset/normalization and before eager 2D view
+        conversion. A metadata lookup over all snapshot variable views maps any
+        current ndarray matching a snapshot view (including slice/``view()``
+        wrappers, reordered, duplicated, or arity-changed snapshot views) to
+        its original raw descriptor regardless of position. Other ndarrays are
+        accepted only as new 2D-assured assignments. Bare ndarrays, tuples with
+        fewer than two variables, non-ndarray variable entries, unassured 1D
+        variables and missing attributes return ``None`` so the shared
+        protocol falls back to Python under ``auto`` and raises an unsupported
+        error under explicit Rust.
+        """
+        current = getattr(self, "data", _MISSING_DATA)
+        if current is _MISSING_DATA or current is None:
+            return None
+        if not isinstance(current, (tuple, list)):
+            return None
+        if len(current) < 2:
+            return None
+        snapshot = getattr(self, "_native_data_snapshot", None)
+        raw = getattr(self, "_native_raw_data", None)
+        lookup = _snapshot_raw_lookup(snapshot, raw)
+        mapped = []
+        for value in current:
+            if not isinstance(value, ndarray):
+                return None
+            raw_value = lookup.get(_ndarray_metadata_key(value), _MISSING_DATA)
+            if raw_value is not _MISSING_DATA:
+                mapped.append(raw_value)
+                continue
+            if value.ndim == 2:
+                mapped.append(value)
+                continue
+            return None
+        return tuple(mapped)
+
+    def _native_cond_input(self):
+        """Raw conditional array for zero-copy native KSG CMI adapters.
+
+        Construction captures the raw conditioning array after
+        offset/normalization and before eager 2D view conversion. Current
+        ``self.cond`` snapshot views map back to that raw array. New valid 2D
+        ndarray assignments are accepted. Missing, deleted, non-ndarray or
+        unassured 1D assignments return ``None`` so the shared protocol falls
+        back to Python under ``auto`` and raises an unsupported error under
+        explicit Rust.
+        """
+        current = getattr(self, "cond", _MISSING_DATA)
+        if current is _MISSING_DATA or current is None:
+            return None
+        if not isinstance(current, ndarray):
+            return None
+        snapshot = getattr(self, "_native_cond_snapshot", None)
+        raw = getattr(self, "_native_raw_cond", None)
+        lookup = _snapshot_raw_lookup(snapshot, raw)
+        raw_value = lookup.get(_ndarray_metadata_key(current), _MISSING_DATA)
+        if raw_value is not _MISSING_DATA:
+            return raw_value
+        if current.ndim == 2:
+            return current
+        return None
 
 
 class KSGMIEstimator(BaseKSGMIEstimator, MutualInformationEstimator):
