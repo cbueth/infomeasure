@@ -81,8 +81,17 @@ pub(crate) fn expfam_error_message(error: &ExpfamError, family: &str) -> String 
         ExpfamError::InvalidBase { base } => {
             format!("Logarithm base must be finite, positive and not 1, got {base}")
         }
+        ExpfamError::TooFewConditionBlocks { minimum, actual } => {
+            format!(
+                "{family} conditional estimation requires at least {minimum} condition block(s), \
+                 got {actual}."
+            )
+        }
         ExpfamError::InvalidMetric { p } => {
             format!("The Minkowski power parameter must be positive, but got {p}.")
+        }
+        ExpfamError::InvalidNoise { noise_level } => {
+            format!("The noise level must be finite and non-negative, got {noise_level}.")
         }
         ExpfamError::InvalidWorkers { workers } => {
             format!("Invalid number of workers {workers}, must be -1 or > 0")
@@ -98,7 +107,7 @@ pub(crate) fn expfam_error_message(error: &ExpfamError, family: &str) -> String 
 }
 
 /// Convert a core expfam error into a Python exception.
-fn expfam_error(error: ExpfamError, family: &str) -> PyErr {
+pub(crate) fn expfam_error(error: ExpfamError, family: &str) -> PyErr {
     let message = expfam_error_message(&error, family);
     match error {
         ExpfamError::WorkerPoolFailed { .. } | ExpfamError::RandomSourceFailed { .. } => {
@@ -109,13 +118,17 @@ fn expfam_error(error: ExpfamError, family: &str) -> PyErr {
 }
 
 #[derive(Clone, Copy)]
-enum InputRole {
+pub(crate) enum InputRole {
     Entropy,
     CrossQuery,
     CrossReference,
 }
 
-fn decode_group(group: &RawGroup, role: InputRole, family: &str) -> PyResult<ContinuousMatrix> {
+pub(crate) fn decode_group(
+    group: &RawGroup,
+    role: InputRole,
+    family: &str,
+) -> PyResult<ContinuousMatrix> {
     match unsafe { read_f64_matrix_group(group) } {
         Ok(matrix) => Ok(matrix),
         Err(MatrixError::NonFinite { .. }) => {
