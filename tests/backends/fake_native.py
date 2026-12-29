@@ -698,6 +698,10 @@ class FakeLazyNative(_FakeNativeBase):
         "cross_entropy.renyi.global",
         "entropy.tsallis.global",
         "cross_entropy.tsallis.global",
+        "mi.ksg.global",
+        "mi.ksg.local",
+        "cmi.ksg.global",
+        "cmi.ksg.local",
         "entropy.ordinal.global",
         "entropy.ordinal.local",
         "cross_entropy.ordinal.global",
@@ -770,6 +774,12 @@ class FakeLazyNative(_FakeNativeBase):
         self.tsallis_global_calls = 0
         self.tsallis_cross_global_calls = 0
         self.tsallis_args = None
+        self.ksg_mi_global_calls = 0
+        self.ksg_mi_local_calls = 0
+        self.ksg_cmi_global_calls = 0
+        self.ksg_cmi_local_calls = 0
+        self.ksg_mi_args = None
+        self.ksg_cmi_args = None
         self.ordinal_global_calls = 0
         self.ordinal_local_calls = 0
         self.ordinal_cross_global_calls = 0
@@ -1435,6 +1445,261 @@ class FakeLazyNative(_FakeNativeBase):
         self.tsallis_args = (k, q, base, minkowski_p, workers, force_cpu)
         components = self._expfam_cross_components(p_data, q_data, k, minkowski_p)
         return self._tsallis_value(components, k, q, base, self_query=False)
+
+    # --- KSG continuous descriptor API ---
+    @staticmethod
+    def _ksg_mi_local_nats(matrices, k, ksg_id, minkowski_p):
+        import numpy as np
+        from scipy.spatial import KDTree
+
+        joint = np.column_stack(matrices)
+        distances, _ = KDTree(joint).query(joint, k=k + 1, p=minkowski_p)
+        kth = distances[:, -1]
+        trees = [KDTree(matrix) for matrix in matrices]
+        n_samples = matrices[0].shape[0]
+        variables = len(matrices)
+        if ksg_id == 1:
+            counts = [
+                tree.query_ball_point(
+                    matrix,
+                    r=np.nextafter(kth, -np.inf),
+                    p=minkowski_p,
+                    return_length=True,
+                )
+                - (kth > 0).astype(int)
+                for tree, matrix in zip(trees, matrices)
+            ]
+            local = np.array(
+                [
+                    digamma(k)
+                    - sum(digamma(count + 1) for count in values)
+                    + (variables - 1) * digamma(n_samples)
+                    for values in zip(*counts)
+                ]
+            )
+        else:
+            counts = [
+                tree.query_ball_point(
+                    matrix,
+                    r=kth,
+                    p=minkowski_p,
+                    return_length=True,
+                )
+                for tree, matrix in zip(trees, matrices)
+            ]
+            local = np.array(
+                [
+                    digamma(k)
+                    - 1.0 / k
+                    - sum(digamma(count) for count in values)
+                    + (variables - 1) * digamma(n_samples)
+                    for values in zip(*counts)
+                ]
+            )
+        return local
+
+    @staticmethod
+    def _ksg_cmi_local_nats(matrices, cond, k, ksg_id, minkowski_p):
+        import numpy as np
+        from scipy.spatial import KDTree
+
+        joint = np.column_stack((*matrices, cond))
+        distances, _ = KDTree(joint).query(joint, k=k + 1, p=minkowski_p)
+        kth = distances[:, -1]
+        trees_xz = [KDTree(np.column_stack((matrix, cond))) for matrix in matrices]
+        tree_z = KDTree(cond)
+        if ksg_id == 1:
+            radius = np.nextafter(kth, -np.inf)
+            self_terms = [tree_z] + trees_xz
+            queries = [cond] + [np.column_stack((matrix, cond)) for matrix in matrices]
+            counts = [
+                tree.query_ball_point(
+                    query,
+                    r=radius,
+                    p=minkowski_p,
+                    return_length=True,
+                )
+                - (kth > 0).astype(int)
+                for tree, query in zip(self_terms, queries)
+            ]
+            count_z, *count_data = counts
+            local = digamma(k) + np.array(
+                [
+                    digamma(cz + 1) - sum(digamma(count + 1) for count in values)
+                    for cz, *values in zip(count_z, *count_data)
+                ]
+            )
+        else:
+            self_terms = [tree_z] + trees_xz
+            queries = [cond] + [np.column_stack((matrix, cond)) for matrix in matrices]
+            counts = [
+                tree.query_ball_point(
+                    query,
+                    r=kth,
+                    p=minkowski_p,
+                    return_length=True,
+                )
+                for tree, query in zip(self_terms, queries)
+            ]
+            count_z, *count_data = counts
+            local = (
+                digamma(k)
+                - 1.0 / k
+                + np.array(
+                    [
+                        digamma(cz) - sum(digamma(count) for count in values)
+                        for cz, *values in zip(count_z, *count_data)
+                    ]
+                )
+            )
+        return local
+
+    @staticmethod
+    def _ksg_mi_noise(matrices, noise_level, noise_seed):
+        import numpy as np
+
+        if not noise_level:
+            return matrices
+        rng = np.random.default_rng(noise_seed)
+        noisy = []
+        for matrix in matrices:
+            values = matrix.astype(float).copy()
+            for row in range(values.shape[0]):
+                values[row] += rng.normal(0.0, noise_level, values[row].shape)
+            noisy.append(values)
+        return noisy
+
+    @staticmethod
+    def _ksg_cmi_noise(matrices, cond, noise_level, noise_seed):
+        import numpy as np
+
+        if not noise_level:
+            return matrices, cond
+        rng = np.random.default_rng(noise_seed)
+        noisy = [
+            matrix.astype(float).copy() + rng.normal(0.0, noise_level, matrix.shape)
+            for matrix in matrices
+        ]
+        noisy_cond = cond.astype(float).copy() + rng.normal(
+            0.0, noise_level, cond.shape
+        )
+        return noisy, noisy_cond
+
+    def ksg_mi_global(
+        self,
+        variables,
+        k,
+        ksg_id,
+        noise_level,
+        minkowski_p,
+        noise_seed=None,
+        workers=None,
+        force_cpu=False,
+    ):
+        self.ksg_mi_global_calls += 1
+        self.ksg_mi_args = (
+            k,
+            ksg_id,
+            noise_level,
+            minkowski_p,
+            noise_seed,
+            workers,
+            force_cpu,
+        )
+        matrices = [self._kl_matrix(group) for group in variables]
+        matrices = self._ksg_mi_noise(matrices, noise_level, noise_seed)
+        local = self._ksg_mi_local_nats(matrices, k, ksg_id, minkowski_p)
+        return float(sum(local) / len(local)) if len(local) else float("nan")
+
+    def ksg_mi_local(
+        self,
+        variables,
+        k,
+        ksg_id,
+        noise_level,
+        minkowski_p,
+        noise_seed,
+        local_address,
+        scale,
+        workers=None,
+        force_cpu=False,
+    ):
+        self.ksg_mi_local_calls += 1
+        self.ksg_mi_args = (
+            k,
+            ksg_id,
+            noise_level,
+            minkowski_p,
+            noise_seed,
+            workers,
+            force_cpu,
+        )
+        matrices = [self._kl_matrix(group) for group in variables]
+        matrices = self._ksg_mi_noise(matrices, noise_level, noise_seed)
+        local = self._ksg_mi_local_nats(matrices, k, ksg_id, minkowski_p)
+        return self._write_scaled_local(local_address, list(local), scale)
+
+    def ksg_cmi_global(
+        self,
+        data,
+        cond,
+        k,
+        ksg_id,
+        noise_level,
+        minkowski_p,
+        noise_seed=None,
+        workers=None,
+        force_cpu=False,
+    ):
+        self.ksg_cmi_global_calls += 1
+        self.ksg_cmi_args = (
+            k,
+            ksg_id,
+            noise_level,
+            minkowski_p,
+            noise_seed,
+            workers,
+            force_cpu,
+        )
+        matrices = [self._kl_matrix(group) for group in data]
+        cond_matrix = self._kl_matrix(cond)
+        matrices, cond_matrix = self._ksg_cmi_noise(
+            matrices, cond_matrix, noise_level, noise_seed
+        )
+        local = self._ksg_cmi_local_nats(matrices, cond_matrix, k, ksg_id, minkowski_p)
+        return float(sum(local) / len(local)) if len(local) else float("nan")
+
+    def ksg_cmi_local(
+        self,
+        data,
+        cond,
+        k,
+        ksg_id,
+        noise_level,
+        minkowski_p,
+        noise_seed,
+        local_address,
+        scale,
+        workers=None,
+        force_cpu=False,
+    ):
+        self.ksg_cmi_local_calls += 1
+        self.ksg_cmi_args = (
+            k,
+            ksg_id,
+            noise_level,
+            minkowski_p,
+            noise_seed,
+            workers,
+            force_cpu,
+        )
+        matrices = [self._kl_matrix(group) for group in data]
+        cond_matrix = self._kl_matrix(cond)
+        matrices, cond_matrix = self._ksg_cmi_noise(
+            matrices, cond_matrix, noise_level, noise_seed
+        )
+        local = self._ksg_cmi_local_nats(matrices, cond_matrix, k, ksg_id, minkowski_p)
+        return self._write_scaled_local(local_address, list(local), scale)
 
     # --- Ordinal continuous descriptor API ---
     def _ordinal_series(self, group):
