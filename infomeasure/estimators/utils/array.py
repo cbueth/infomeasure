@@ -4,6 +4,30 @@ from typing import Generator
 
 from numpy import ndarray, newaxis, asarray
 
+_MISSING = object()
+
+
+def native_mi_inputs(estimator):
+    """Return raw post-offset/post-normalization MI variable arrays if valid."""
+    current = getattr(estimator, "data", _MISSING)
+    if current is _MISSING or current is None:
+        return None
+    if not isinstance(current, (tuple, list)) or len(current) < 2:
+        return None
+    if not all(isinstance(value, ndarray) for value in current):
+        return None
+    return tuple(current)
+
+
+def native_mi_cond_input(estimator):
+    """Return the raw conditional array for native CMI adapters if valid."""
+    current = getattr(estimator, "cond", _MISSING)
+    if current is _MISSING or current is None:
+        return None
+    if not isinstance(current, ndarray):
+        return None
+    return current
+
 
 def assure_2d_data(data) -> ndarray | tuple[ndarray, ...]:
     """Assure the data is 2D.
