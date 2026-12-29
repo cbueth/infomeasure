@@ -702,6 +702,10 @@ class FakeLazyNative(_FakeNativeBase):
         "mi.ksg.local",
         "cmi.ksg.global",
         "cmi.ksg.local",
+        "mi.renyi.global",
+        "cmi.renyi.global",
+        "mi.tsallis.global",
+        "cmi.tsallis.global",
         "entropy.ordinal.global",
         "entropy.ordinal.local",
         "cross_entropy.ordinal.global",
@@ -770,10 +774,18 @@ class FakeLazyNative(_FakeNativeBase):
         self.kl_args = None
         self.renyi_global_calls = 0
         self.renyi_cross_global_calls = 0
+        self.renyi_mi_global_calls = 0
+        self.renyi_cmi_global_calls = 0
         self.renyi_args = None
+        self.renyi_mi_args = None
+        self.renyi_cmi_args = None
         self.tsallis_global_calls = 0
         self.tsallis_cross_global_calls = 0
+        self.tsallis_mi_global_calls = 0
+        self.tsallis_cmi_global_calls = 0
         self.tsallis_args = None
+        self.tsallis_mi_args = None
+        self.tsallis_cmi_args = None
         self.ksg_mi_global_calls = 0
         self.ksg_mi_local_calls = 0
         self.ksg_cmi_global_calls = 0
@@ -1445,6 +1457,223 @@ class FakeLazyNative(_FakeNativeBase):
         self.tsallis_args = (k, q, base, minkowski_p, workers, force_cpu)
         components = self._expfam_cross_components(p_data, q_data, k, minkowski_p)
         return self._tsallis_value(components, k, q, base, self_query=False)
+
+    def _expfam_entropy_value(self, family, matrix, k, parameter, base, minkowski_p):
+        components = self._expfam_components(matrix, k, None, minkowski_p)
+        value = self._renyi_value if family == "renyi" else self._tsallis_value
+        return value(components, k, parameter, base, self_query=True)
+
+    def _expfam_mi_value(
+        self,
+        family,
+        variable_groups,
+        k,
+        parameter,
+        base,
+        noise_level,
+        minkowski_p,
+        noise_seed,
+    ):
+        import numpy as np
+
+        matrices = [self._kl_matrix(group) for group in variable_groups]
+        matrices = self._ksg_mi_noise(matrices, noise_level, noise_seed)
+        marginal = sum(
+            self._expfam_entropy_value(family, matrix, k, parameter, base, minkowski_p)
+            for matrix in matrices
+        )
+        joint = self._expfam_entropy_value(
+            family,
+            np.column_stack(matrices),
+            k,
+            parameter,
+            base,
+            minkowski_p,
+        )
+        return float(marginal - joint)
+
+    def _expfam_cmi_value(
+        self,
+        family,
+        data_groups,
+        cond_group,
+        k,
+        parameter,
+        base,
+        noise_level,
+        minkowski_p,
+        noise_seed,
+    ):
+        import numpy as np
+
+        matrices = [self._kl_matrix(group) for group in data_groups]
+        cond_matrix = self._kl_matrix(cond_group)
+        matrices, cond_matrix = self._ksg_cmi_noise(
+            matrices, cond_matrix, noise_level, noise_seed
+        )
+        marginal = sum(
+            self._expfam_entropy_value(
+                family,
+                np.column_stack((matrix, cond_matrix)),
+                k,
+                parameter,
+                base,
+                minkowski_p,
+            )
+            for matrix in matrices
+        )
+        joint = self._expfam_entropy_value(
+            family,
+            np.column_stack((*matrices, cond_matrix)),
+            k,
+            parameter,
+            base,
+            minkowski_p,
+        )
+        cond_entropy = self._expfam_entropy_value(
+            family, cond_matrix, k, parameter, base, minkowski_p
+        )
+        return float(marginal - joint - cond_entropy)
+
+    def renyi_mi_global(
+        self,
+        variables,
+        k,
+        alpha,
+        base,
+        noise_level,
+        minkowski_p,
+        noise_seed=None,
+        workers=None,
+        force_cpu=False,
+    ):
+        self.renyi_mi_global_calls += 1
+        self.renyi_mi_args = (
+            k,
+            alpha,
+            base,
+            noise_level,
+            minkowski_p,
+            noise_seed,
+            workers,
+            force_cpu,
+        )
+        return self._expfam_mi_value(
+            "renyi",
+            variables,
+            k,
+            alpha,
+            base,
+            noise_level,
+            minkowski_p,
+            noise_seed,
+        )
+
+    def renyi_cmi_global(
+        self,
+        data,
+        cond,
+        k,
+        alpha,
+        base,
+        noise_level,
+        minkowski_p,
+        noise_seed=None,
+        workers=None,
+        force_cpu=False,
+    ):
+        self.renyi_cmi_global_calls += 1
+        self.renyi_cmi_args = (
+            k,
+            alpha,
+            base,
+            noise_level,
+            minkowski_p,
+            noise_seed,
+            workers,
+            force_cpu,
+        )
+        return self._expfam_cmi_value(
+            "renyi",
+            data,
+            cond,
+            k,
+            alpha,
+            base,
+            noise_level,
+            minkowski_p,
+            noise_seed,
+        )
+
+    def tsallis_mi_global(
+        self,
+        variables,
+        k,
+        q,
+        base,
+        noise_level,
+        minkowski_p,
+        noise_seed=None,
+        workers=None,
+        force_cpu=False,
+    ):
+        self.tsallis_mi_global_calls += 1
+        self.tsallis_mi_args = (
+            k,
+            q,
+            base,
+            noise_level,
+            minkowski_p,
+            noise_seed,
+            workers,
+            force_cpu,
+        )
+        return self._expfam_mi_value(
+            "tsallis",
+            variables,
+            k,
+            q,
+            base,
+            noise_level,
+            minkowski_p,
+            noise_seed,
+        )
+
+    def tsallis_cmi_global(
+        self,
+        data,
+        cond,
+        k,
+        q,
+        base,
+        noise_level,
+        minkowski_p,
+        noise_seed=None,
+        workers=None,
+        force_cpu=False,
+    ):
+        self.tsallis_cmi_global_calls += 1
+        self.tsallis_cmi_args = (
+            k,
+            q,
+            base,
+            noise_level,
+            minkowski_p,
+            noise_seed,
+            workers,
+            force_cpu,
+        )
+        return self._expfam_cmi_value(
+            "tsallis",
+            data,
+            cond,
+            k,
+            q,
+            base,
+            noise_level,
+            minkowski_p,
+            noise_seed,
+        )
 
     # --- KSG continuous descriptor API ---
     @staticmethod
