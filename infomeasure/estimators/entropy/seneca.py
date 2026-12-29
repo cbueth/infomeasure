@@ -1,7 +1,7 @@
 """Module for the SENECA entropy estimator."""
 
-from numpy import clip, e, sum as np_sum
-from scipy.optimize import fixed_point
+from numpy import clip, e, errstate, expm1, log1p, sum as np_sum
+from scipy.optimize import root_scalar
 
 from .chao_shen import HorvitzThompsonEntropyEstimator
 from ...utils.config import logger
@@ -13,8 +13,8 @@ class SenecaEntropyEstimator(HorvitzThompsonEntropyEstimator):
     r"""SENECA entropy estimator.
 
     SENECA is a :class:`HorvitzThompsonEntropyEstimator`, like the Chao-Shen
-    estimator, that employs an alternative missing mass estimate based on
-    fixed-point iteration :cite:p:`mccabeSENECASmallSampleDiscrete2026`.
+    estimator, that employs an alternative "self-consistent" missing mass
+    estimate :cite:p:`mccabeSENECASmallSampleDiscrete2026`.
 
     Parameters
     ----------
@@ -120,7 +120,7 @@ class SenecaEntropyEstimator(HorvitzThompsonEntropyEstimator):
         return clip(K - observed, 1, upper)
 
     def _missing_mass(self):
-        r"""Estimate the missing mass by fixed-point iteration.
+        r"""Estimate the "self-consistent" missing mass.
 
         If only one category is observed, the missing mass estimate is 0.
         Otherwise, it is the fixed point of the following:
@@ -136,6 +136,24 @@ class SenecaEntropyEstimator(HorvitzThompsonEntropyEstimator):
         categories, and :math:`\upsilon` is the clipped estimate of the number of
         unobserved categories.
 
+        To ensure reliable convergence when :math:`m` is small (vs. explicit
+        fixed-point iteration), we calculate the fixed point as the root of
+        :math:`m - \mu(m)` on :math:`[0, 1]`. The expression in the ``residual``
+        subfunction arises from:
+
+        .. math::
+
+            m - \mu(m)
+            &= m - m \left(1 - \frac{m}{\upsilon}\right)^N - \mu_{obs}(m) \\
+            &= m \left(1 - \left(1 - \frac{m}{\upsilon}\right)^N\right)
+            - \mu_{obs}(m) \\
+            &= -m \left(\exp\left(N \log\left(1 - \frac{m}{\upsilon}\right)\right)
+            - 1\right) - \mu_{obs}(m)
+
+        where :math:`\mu_{obs}(m)` is the observed part (i.e., first term) of
+        :math:`\mu`. We use this form for improved accuracy when
+        :math:`m / \upsilon` is very small.
+
         Returns
         -------
         float
@@ -147,18 +165,17 @@ class SenecaEntropyEstimator(HorvitzThompsonEntropyEstimator):
         p = self.data[0].probabilities
         N = self.data[0].N
 
-        def mu(m):
-            # Iteration function
-            observed_part = (1 - m) * np_sum(p * (1 - (1 - m) * p) ** N)
-            unobserved_part = m * (1 - m / self.upsilon) ** N
-            return observed_part + unobserved_part
+        def residual(m):
+            """This is equivalent to m - mu(m).
 
-        m = fixed_point(
-            mu,
-            0.5,
-            xtol=1e-06,
-        )
-        # Floating-point correction
-        if -5e-10 < m < 0:
-            m = 0.0
-        return float(m)
+            When upsilon = m = 1, we get log1p(-1) = -inf. In this case, numpy
+            emits a divide-by-zero warning, but the calculation is nonetheless
+            correct (seen = 1). Hence, we suppress the divide-by-zero warning,
+            which only occurs when upsilon = m = 1.
+            """
+            observed_part = (1 - m) * np_sum(p * (1 - (1 - m) * p) ** N)
+            with errstate(divide="ignore"):
+                seen = -expm1(N * log1p(-m / self.upsilon))
+            return m * seen - observed_part
+
+        return float(root_scalar(residual, bracket=[0, 1], method="brentq").root)

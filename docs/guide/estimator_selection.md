@@ -142,7 +142,7 @@ print(f"Bonachela Mutual Information: {mi_bonachela:.4f}")
 - **When**: You believe there are states in your data that you haven't observed yet
 - **Reference**: {cite:p}`chaoNonparametricEstimationShannons2003`
 - **Alternative**: **SENECA** - `approach="seneca"`
-  - Employs a missing mass estimate based on fixed-point iteration
+  - Employs a "self-consistent" missing mass estimate
   - Intended for small-sample, under-sampled settings
   - **Reference**: {cite:p}`mccabeSENECASmallSampleDiscrete2026`
 

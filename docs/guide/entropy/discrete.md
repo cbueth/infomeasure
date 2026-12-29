@@ -138,7 +138,7 @@ print(f"Chao-Wang-Jost: {entropy_cwj:.4f} bits")
 ```
 
 #### SENECA Estimator
-SENECA uses the same "Horvitz-Thompson-style" total entropy expression as the Chao-Shen estimator, but it replaces the coverage estimate with one based on fixed-point iteration {cite:p}`mccabeSENECASmallSampleDiscrete2026`.
+SENECA uses the same "Horvitz-Thompson-style" total entropy expression as the Chao-Shen estimator, but it replaces the coverage estimate with one based on a "self-consistent" missing mass estimate {cite:p}`mccabeSENECASmallSampleDiscrete2026`.
 
 ```{code-cell}
 entropy_seneca = im.entropy(data_small, approach="seneca", base=2)
