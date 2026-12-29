@@ -1242,6 +1242,163 @@ def test_fake_native_statistical_test_is_python_owned(fake_native, measure, data
         ("cmi", (DATA, OTHER), THIRD),
     ],
 )
+def test_fake_native_stochastic_statistical_test_reuses_cached_global(
+    fake_native, monkeypatch, measure, data, cond
+):
+    kwargs = _measure_kwargs(measure, cond)
+    estimator_cls = _estimator_cls(measure)
+    native_estimator = estimator_cls(
+        *data, k=3, base=2, noise_level=0.05, seed=8, **kwargs
+    )
+    with _backend("rust"):
+        native_value = native_estimator.global_val()
+    assert native_estimator.backend_used == "rust"
+    assert native_estimator.res_local is None
+    fake_native.reset_calls()
+    monkeypatch.setattr(
+        native_estimator,
+        "calculate",
+        lambda: (_ for _ in ()).throw(
+            AssertionError("cached statistical_test recomputed observed value")
+        ),
+    )
+    with _backend("auto"):
+        result = native_estimator.statistical_test(method="permutation_test", n_tests=5)
+    assert fake_native.ksg_mi_global_calls == 0
+    assert fake_native.ksg_mi_local_calls == 0
+    assert fake_native.ksg_cmi_global_calls == 0
+    assert fake_native.ksg_cmi_local_calls == 0
+    assert result.observed_value == native_value
+    assert native_estimator.backend_used == "rust"
+    assert native_estimator.res_global == native_value
+    assert native_estimator.res_local is None
+
+
+@pytest.mark.parametrize(
+    "measure,data,cond",
+    [
+        ("mi", (DATA, OTHER), None),
+        ("cmi", (DATA, OTHER), THIRD),
+    ],
+)
+def test_fake_native_uncached_stochastic_statistical_test_stays_python(
+    fake_native, measure, data, cond
+):
+    kwargs = _measure_kwargs(measure, cond)
+    estimator_cls = _estimator_cls(measure)
+    native_estimator = estimator_cls(
+        *data, k=3, base=2, noise_level=0.05, seed=13, **kwargs
+    )
+    reference = estimator_cls(*data, k=3, base=2, noise_level=0.05, seed=13, **kwargs)
+    fake_native.reset_calls()
+    with _backend("auto"):
+        result = native_estimator.statistical_test(method="permutation_test", n_tests=5)
+    with _backend("python"):
+        reference_result = reference.statistical_test(
+            method="permutation_test", n_tests=5
+        )
+    assert fake_native.ksg_mi_global_calls == 0
+    assert fake_native.ksg_mi_local_calls == 0
+    assert fake_native.ksg_cmi_global_calls == 0
+    assert fake_native.ksg_cmi_local_calls == 0
+    assert native_estimator.backend_used is None
+    assert native_estimator.res_global is None
+    assert native_estimator.res_local is None
+    assert result.observed_value == pytest.approx(reference_result.observed_value)
+    assert result.p_value == pytest.approx(reference_result.p_value)
+    assert_allclose(result.test_values, reference_result.test_values)
+
+
+@pytest.mark.parametrize("cached_local", [False, True], ids=["global", "global-local"])
+@pytest.mark.parametrize(
+    "measure,data,cond",
+    [
+        ("mi", (DATA, OTHER), None),
+        ("cmi", (DATA, OTHER), THIRD),
+    ],
+)
+def test_native_ksg_cached_stochastic_statistical_test_reuses_cached_global(
+    require_native, native_spy, monkeypatch, measure, data, cond, cached_local
+):
+    kwargs = _measure_kwargs(measure, cond)
+    estimator_cls = _estimator_cls(measure)
+    with _backend("rust"):
+        estimator = estimator_cls(
+            *data, k=3, base=2, noise_level=0.05, seed=11, **kwargs
+        )
+        native_global = estimator.global_val()
+        cached_locals = estimator.local_vals() if cached_local else None
+    assert estimator.backend_used == "rust"
+    assert estimator.res_global == native_global
+    assert estimator.res_local is cached_locals
+    local_snapshot = estimator._local.snapshot()
+    original_data = estimator.data
+    original_cond = estimator.cond if measure == "cmi" else None
+    native_spy.reset()
+    monkeypatch.setattr(
+        estimator,
+        "calculate",
+        lambda: (_ for _ in ()).throw(
+            AssertionError("cached statistical_test recomputed observed value")
+        ),
+    )
+    result = estimator.statistical_test(method="permutation_test", n_tests=5)
+    assert native_spy.calls == []
+    assert result.observed_value == native_global
+    assert estimator.backend_used == "rust"
+    assert estimator.res_global == native_global
+    assert estimator.res_local is cached_locals
+    assert estimator._local.snapshot() == local_snapshot
+    assert estimator.data is original_data
+    if measure == "cmi":
+        assert estimator.cond is original_cond
+
+
+@pytest.mark.parametrize(
+    "measure,data,cond",
+    [
+        ("mi", (DATA, OTHER), None),
+        ("cmi", (DATA, OTHER), THIRD),
+    ],
+)
+def test_native_ksg_uncached_stochastic_statistical_test_stays_python(
+    require_native, native_spy, measure, data, cond
+):
+    kwargs = _measure_kwargs(measure, cond)
+    estimator_cls = _estimator_cls(measure)
+    with _backend("python"):
+        reference = estimator_cls(
+            *data, k=3, base=2, noise_level=0.05, seed=13, **kwargs
+        )
+        reference_result = reference.statistical_test(
+            method="permutation_test", n_tests=5
+        )
+    estimator = estimator_cls(*data, k=3, base=2, noise_level=0.05, seed=13, **kwargs)
+    native_spy.reset()
+    with _backend("auto"):
+        result = estimator.statistical_test(method="permutation_test", n_tests=5)
+    assert native_spy.calls == []
+    assert estimator.backend_used is None
+    assert estimator.res_global is None
+    assert estimator.res_local is None
+    assert result.observed_value == pytest.approx(
+        reference_result.observed_value, rel=1e-9, abs=1e-10
+    )
+    assert result.p_value == pytest.approx(reference_result.p_value)
+    assert_allclose(result.test_values, reference_result.test_values)
+    with _backend("auto"):
+        assert np.isfinite(estimator.global_val())
+    assert estimator.backend_used == "rust"
+    assert native_spy.count_suffix("_global") == 1
+
+
+@pytest.mark.parametrize(
+    "measure,data,cond",
+    [
+        ("mi", (DATA, OTHER), None),
+        ("cmi", (DATA, OTHER), THIRD),
+    ],
+)
 def test_native_invalid_reassigned_data_falls_back_or_raises(
     fake_native, measure, data, cond
 ):

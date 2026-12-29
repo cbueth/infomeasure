@@ -150,11 +150,12 @@ class StatisticalTestingMixin(RandomGeneratorMixin):
 
         Notes
         -----
-        Statistical tests always run on the Python backend. Cached Python
-        observed values are reused without consuming additional RNG. A fresh or
-        Rust-cached estimator is evaluated on the Python path without changing
-        its cache; for fresh stochastic estimators, repeated calls therefore
-        recompute the noisy observed value from the advancing RNG stream.
+        Statistical tests always run on the Python backend. A cached observed
+        result is reused regardless of whether Python or the native backend
+        produced it, without consuming additional RNG. An uncached estimator is
+        evaluated on the Python path without changing its cache; for fresh
+        stochastic estimators, repeated calls therefore recompute the noisy
+        observed value from the advancing RNG stream.
         """
         with backend("python"):
             local_snapshot = self._local.snapshot()
@@ -174,14 +175,15 @@ class StatisticalTestingMixin(RandomGeneratorMixin):
                 self._local.restore(local_snapshot)
 
     def _python_observed_value(self):
-        """Return the observed value on Python without mutating caches.
+        """Return the observed value without mutating caches.
 
-        A cached Python result is reused so stochastic estimators do not consume
-        extra noise RNG or change their cached global/local values. Cached native
-        (Rust) results and uncached estimators are recomputed through the Python
-        calculation path, with the original cache restored afterwards.
+        A cached result is reused regardless of whether Python or the native
+        backend produced it, so stochastic estimators do not consume extra
+        noise RNG or change their cached global/local values. Uncached
+        estimators are recomputed through the Python calculation path, with the
+        original cache restored afterwards.
         """
-        if self.backend_used == "python" and self.res_global is not None:
+        if self.res_global is not None:
             return self.res_global
         cached = (self.res_global, self.res_local, self.backend_used)
         local_snapshot = self._local.snapshot()
