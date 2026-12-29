@@ -48,6 +48,9 @@ class PrepGuard:
         from infomeasure.estimators.mutual_information import (
             kernel as mi_kernel_estimator_module,
         )
+        from infomeasure.estimators.mutual_information import (
+            kraskov_stoegbauer_grassberger as mi_ksg_estimator_module,
+        )
         from infomeasure.estimators.transfer_entropy import (
             kernel as te_kernel_estimator_module,
         )
@@ -136,6 +139,10 @@ class PrepGuard:
             "kde_probability_density_function",
             fail("kde_probability_density_function"),
         )
+        monkeypatch.setattr(
+            mi_ksg_estimator_module, "column_stack", fail("column_stack")
+        )
+        monkeypatch.setattr(mi_ksg_estimator_module, "KDTree", fail("KDTree"))
         for name in (
             "te_observations",
             "cte_observations",
