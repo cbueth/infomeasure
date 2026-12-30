@@ -48,20 +48,20 @@ const CTE_HISTORY_MESSAGE: &str = "The history demanded by the source, destinati
 condition data is greater than the length of the data and results in empty arrays.";
 
 #[derive(Clone, Copy)]
-enum TransferKind {
+pub(crate) enum TransferKind {
     Te,
     Cte,
 }
 
 impl TransferKind {
-    const fn positive_message(self) -> &'static str {
+    pub(crate) const fn positive_message(self) -> &'static str {
         match self {
             Self::Te => TE_POSITIVE_MESSAGE,
             Self::Cte => CTE_POSITIVE_MESSAGE,
         }
     }
 
-    const fn history_message(self) -> &'static str {
+    pub(crate) const fn history_message(self) -> &'static str {
         match self {
             Self::Te => TE_HISTORY_MESSAGE,
             Self::Cte => CTE_HISTORY_MESSAGE,
@@ -70,11 +70,11 @@ impl TransferKind {
 }
 
 #[derive(Clone, Copy)]
-struct TransferEmbedding {
-    src_hist_len: usize,
-    dest_hist_len: usize,
-    cond_hist_len: usize,
-    step_size: usize,
+pub(crate) struct TransferEmbedding {
+    pub(crate) src_hist_len: usize,
+    pub(crate) dest_hist_len: usize,
+    pub(crate) cond_hist_len: usize,
+    pub(crate) step_size: usize,
 }
 
 /// Format a core expfam error as the Python-compatible message.
@@ -250,7 +250,7 @@ fn positive_history(value: i64, message: &'static str) -> PyResult<usize> {
     positive_history_value(value, message).map_err(PyValueError::new_err)
 }
 
-fn parse_transfer_embedding(
+pub(crate) fn parse_transfer_embedding(
     kind: TransferKind,
     src_hist_len: i64,
     dest_hist_len: i64,
