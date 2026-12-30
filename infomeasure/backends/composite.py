@@ -21,11 +21,13 @@ from itertools import chain
 from typing import Any, Iterable
 
 from ..utils.exceptions import UnsupportedBackendOperationError
+from .descriptors import DescriptorRejection
 from .dispatch import _validate_backend, resolve_backend
 from .models import BackendResult, NOT_APPLICABLE, ResultRequest
 from .protocol import (
     PreparedOperation,
     execute_prepared_operation,
+    handle_descriptor_rejection,
     prepare_native_operation,
 )
 from .registry import load_adapters, operations_for
@@ -62,17 +64,26 @@ class PreparedNativeComposite:
 
 
 def _prepare_component(
-    component: NativeComponent, selected_backend: str
-) -> PreparedOperation | None:
+    component: NativeComponent,
+    selected_backend: str,
+    *,
+    defer_rejection: bool = False,
+) -> PreparedOperation | DescriptorRejection | None:
     estimator = component.estimator
     for operation in operations_for(estimator):
         if operation is None:
             break
         outcome = prepare_native_operation(
-            operation, estimator, selected_backend, component.request
+            operation,
+            estimator,
+            selected_backend,
+            component.request,
+            defer_rejection=defer_rejection,
         )
         if outcome is NOT_APPLICABLE:
             continue
+        if defer_rejection and isinstance(outcome, DescriptorRejection):
+            return outcome
         if outcome is None:
             return None
         return outcome
@@ -84,16 +95,27 @@ def _prepare_component(
     return None
 
 
+def _resolve_deferred_rejections(selected_backend: str, rejections) -> None:
+    if not rejections:
+        return
+    hard = next((rejection for rejection in rejections if rejection.hard), None)
+    handle_descriptor_rejection(selected_backend, hard or rejections[0])
+
+
 def prepare_native_composite(
     components: Iterable[NativeComponent],
     *,
     selected_backend: str | None = None,
+    defer_descriptor_rejections: bool = False,
 ) -> PreparedNativeComposite | None:
     """Prepare all components without invoking any native calculation.
 
     Returns ``None`` when the whole composite must use the Python path under
     ``auto``/``python``; raises for explicit ``rust`` failures with the protocol
-    error precedence.
+    error precedence. When ``defer_descriptor_rejections`` is true every
+    component is inspected before policy handling so a hard descriptor
+    rejection cannot be masked by an earlier soft rejection, while soft
+    fallbacks still emit at most one Python-owned warning.
     """
     selected = (
         resolve_backend()
@@ -111,12 +133,30 @@ def prepare_native_composite(
 
     load_adapters()
     prepared = []
+    rejections = []
     for component in chain((first,), iterator):
         _validate_component(component)
-        outcome = _prepare_component(component, selected)
+        try:
+            outcome = _prepare_component(
+                component,
+                selected,
+                defer_rejection=defer_descriptor_rejections,
+            )
+        except Exception:
+            if defer_descriptor_rejections and rejections:
+                _resolve_deferred_rejections(selected, rejections)
+                return None
+            raise
+        if defer_descriptor_rejections and isinstance(outcome, DescriptorRejection):
+            rejections.append(outcome)
+            continue
         if outcome is None:
+            _resolve_deferred_rejections(selected, rejections)
             return None
         prepared.append(outcome)
+    if rejections:
+        _resolve_deferred_rejections(selected, rejections)
+        return None
     return PreparedNativeComposite(tuple(prepared))
 
 

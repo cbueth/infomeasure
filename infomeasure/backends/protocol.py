@@ -233,14 +233,18 @@ def prepare_native_operation(
     estimator,
     selected_backend: str,
     request: ResultRequest,
-) -> PreparedOperation | object | None:
+    *,
+    defer_rejection: bool = False,
+) -> PreparedOperation | DescriptorRejection | object | None:
     """Phase-1 validation, descriptor preparation and capability decision.
 
     Returns a :class:`PreparedOperation` ready for invocation, ``None`` for an
     automatic Python fallback, or ``NOT_APPLICABLE`` so the dispatcher may try
     another operation. No native calculation entry point is called here; hard
     errors and explicit-``rust`` rejections raise with the existing protocol
-    precedence.
+    precedence. When ``defer_rejection`` is true a descriptor rejection is
+    returned to the caller instead of being handled immediately, allowing
+    composite preparation to inspect every component for a hard rejection.
     """
     if operation.validate is not None:
         reason = operation.validate(estimator)
@@ -277,6 +281,8 @@ def prepare_native_operation(
 
     prepared = operation.prepare(estimator)
     if isinstance(prepared, DescriptorRejection):
+        if defer_rejection:
+            return prepared
         return _descriptor_rejection(selected_backend, prepared)
     if prepared is None or prepared is NOT_APPLICABLE:
         # Unsupported descriptor inputs are not applicable to this operation.

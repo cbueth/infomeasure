@@ -1288,3 +1288,246 @@ def test_native_scales_global_flag_is_preserved(monkeypatch):
     assert result.global_value == pytest.approx(3.5)
     assert result.local_state == "unavailable_estimator"
     assert records == [("prepare", "scaled"), ("global", "scaled")]
+
+
+@pytest.mark.parametrize(
+    "order", ("soft-hard", "hard-soft"), ids=("soft-then-hard", "hard-then-soft")
+)
+@pytest.mark.parametrize("selected_backend", ("auto", "rust"))
+def test_deferred_hard_descriptor_rejection_precedes_earlier_soft(
+    monkeypatch, caplog, order, selected_backend
+):
+    records = []
+
+    def prepare(estimator):
+        records.append(estimator.name)
+        if estimator.name == "soft":
+            return DescriptorRejection(
+                "soft deferred rejection", "soft deferred warning"
+            )
+        return DescriptorRejection("hard deferred rejection", hard=True)
+
+    capability = _register_operation(
+        "deferred_hard",
+        prepare=prepare,
+        invoke_global=lambda native, prepared, estimator: 1.0,
+    )
+    _install_native(monkeypatch, f"{capability}.global")
+    names = ("soft", "hard") if order == "soft-hard" else ("hard", "soft")
+    components = [NativeComponent(_SyntheticEstimator(name)) for name in names]
+    caplog.clear()
+
+    with (
+        caplog.at_level("WARNING"),
+        pytest.raises(
+            UnsupportedBackendOperationError, match="hard deferred rejection"
+        ),
+    ):
+        prepare_native_composite(
+            components,
+            selected_backend=selected_backend,
+            defer_descriptor_rejections=True,
+        )
+
+    assert records == list(names)
+    assert not any(
+        "soft deferred warning" in record.message for record in caplog.records
+    )
+
+
+def test_deferred_soft_descriptor_rejections_fallback_with_one_warning(
+    monkeypatch, caplog
+):
+    records = []
+
+    def prepare(estimator):
+        records.append(estimator.name)
+        return DescriptorRejection(
+            f"soft {estimator.name} rejection", f"warning {estimator.name}"
+        )
+
+    capability = _register_operation(
+        "deferred_soft",
+        prepare=prepare,
+        invoke_global=lambda native, prepared, estimator: 1.0,
+    )
+    _install_native(monkeypatch, f"{capability}.global")
+    components = [
+        NativeComponent(_SyntheticEstimator("a")),
+        NativeComponent(_SyntheticEstimator("b")),
+    ]
+    caplog.clear()
+
+    with caplog.at_level("WARNING"):
+        prepared = prepare_native_composite(
+            components,
+            selected_backend="auto",
+            defer_descriptor_rejections=True,
+        )
+
+    assert prepared is None
+    assert records == ["a", "b"]
+    assert [
+        record.message for record in caplog.records if "warning" in record.message
+    ] == ["warning a"]
+
+    records.clear()
+    caplog.clear()
+    with (
+        caplog.at_level("WARNING"),
+        pytest.raises(UnsupportedBackendOperationError, match="soft a rejection"),
+    ):
+        prepare_native_composite(
+            components,
+            selected_backend="rust",
+            defer_descriptor_rejections=True,
+        )
+
+    assert records == ["a", "b"]
+    assert not any(record.levelname == "WARNING" for record in caplog.records)
+
+
+def test_deferred_pending_rejection_precedes_later_validation_failure(
+    monkeypatch, caplog
+):
+    records = []
+
+    def prepare_soft(estimator):
+        records.append(("prepare", estimator.name))
+        return DescriptorRejection("soft deferred rejection", "soft deferred warning")
+
+    def validate_late(estimator):
+        records.append(("validate", estimator.name))
+        return "late validation rejection"
+
+    soft_capability = _register_operation(
+        "deferred_soft_late",
+        prepare=prepare_soft,
+        invoke_global=lambda native, prepared, estimator: 1.0,
+        predicate=lambda estimator: estimator.name == "soft",
+    )
+    late_capability = _register_operation(
+        "deferred_late_validation",
+        prepare=lambda estimator: estimator.name,
+        invoke_global=lambda native, prepared, estimator: 1.0,
+        predicate=lambda estimator: estimator.name == "late",
+        validate=validate_late,
+    )
+    _install_native(
+        monkeypatch,
+        f"{soft_capability}.global",
+        f"{late_capability}.global",
+    )
+    components = [
+        NativeComponent(_SyntheticEstimator("soft")),
+        NativeComponent(_SyntheticEstimator("late")),
+    ]
+    caplog.clear()
+
+    with caplog.at_level("WARNING"):
+        prepared = prepare_native_composite(
+            components,
+            selected_backend="auto",
+            defer_descriptor_rejections=True,
+        )
+
+    assert prepared is None
+    assert records == [("prepare", "soft"), ("validate", "late")]
+    assert [
+        record.message
+        for record in caplog.records
+        if "soft deferred warning" in record.message
+    ] == ["soft deferred warning"]
+
+    caplog.clear()
+    with (
+        caplog.at_level("WARNING"),
+        pytest.raises(
+            UnsupportedBackendOperationError, match="soft deferred rejection"
+        ),
+    ):
+        prepare_native_composite(
+            components,
+            selected_backend="rust",
+            defer_descriptor_rejections=True,
+        )
+    assert not any(record.levelname == "WARNING" for record in caplog.records)
+
+    late_only = [NativeComponent(_SyntheticEstimator("late"))]
+    assert (
+        prepare_native_composite(
+            late_only,
+            selected_backend="auto",
+            defer_descriptor_rejections=True,
+        )
+        is None
+    )
+    with pytest.raises(
+        UnsupportedBackendOperationError, match="late validation rejection"
+    ):
+        prepare_native_composite(
+            late_only,
+            selected_backend="rust",
+            defer_descriptor_rejections=True,
+        )
+
+
+def test_deferred_pending_rejection_preserves_fallback_on_later_prepare_error(
+    monkeypatch, caplog
+):
+    def prepare_soft(estimator):
+        return DescriptorRejection("soft deferred rejection", "soft deferred warning")
+
+    def prepare_boom(estimator):
+        raise ValueError("boom prepare failure")
+
+    soft_capability = _register_operation(
+        "deferred_soft_boom",
+        prepare=prepare_soft,
+        invoke_global=lambda native, prepared, estimator: 1.0,
+        predicate=lambda estimator: estimator.name == "soft",
+    )
+    boom_capability = _register_operation(
+        "deferred_boom_prepare",
+        prepare=prepare_boom,
+        invoke_global=lambda native, prepared, estimator: 1.0,
+        predicate=lambda estimator: estimator.name == "boom",
+    )
+    _install_native(
+        monkeypatch,
+        f"{soft_capability}.global",
+        f"{boom_capability}.global",
+    )
+    components = [
+        NativeComponent(_SyntheticEstimator("soft")),
+        NativeComponent(_SyntheticEstimator("boom")),
+    ]
+    caplog.clear()
+
+    with caplog.at_level("WARNING"):
+        prepared = prepare_native_composite(
+            components,
+            selected_backend="auto",
+            defer_descriptor_rejections=True,
+        )
+
+    assert prepared is None
+    assert [
+        record.message
+        for record in caplog.records
+        if "soft deferred warning" in record.message
+    ] == ["soft deferred warning"]
+
+    caplog.clear()
+    with (
+        caplog.at_level("WARNING"),
+        pytest.raises(
+            UnsupportedBackendOperationError, match="soft deferred rejection"
+        ),
+    ):
+        prepare_native_composite(
+            components,
+            selected_backend="rust",
+            defer_descriptor_rejections=True,
+        )
+    assert not any(record.levelname == "WARNING" for record in caplog.records)
