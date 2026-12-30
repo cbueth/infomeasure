@@ -1531,3 +1531,25 @@ def test_deferred_pending_rejection_preserves_fallback_on_later_prepare_error(
             defer_descriptor_rejections=True,
         )
     assert not any(record.levelname == "WARNING" for record in caplog.records)
+
+
+def test_ordinal_jsd_uses_single_native_operation(monkeypatch):
+    native = FakeLazyNative()
+    monkeypatch.setattr(common, "load_native", lambda: native)
+    p = array([1.0, 3.0, 2.0, 4.0, 1.0, 2.0, 3.0, 2.0], dtype=float)
+    q = array([2.0, 1.0, 4.0, 2.0, 3.0, 1.0, 2.0, 4.0], dtype=float)
+    with warnings.catch_warnings(), im.backend("python"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        expected = im.jsd(p, q, approach="ordinal", embedding_dim=3, stable=True)
+    monkeypatch.setattr(
+        composite_module,
+        "prepare_native_composite",
+        lambda *args, **kwargs: pytest.fail(
+            "ordinal JSD must use its single native operation"
+        ),
+    )
+    with warnings.catch_warnings(), im.backend("auto"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        value = im.jsd(p, q, approach="ordinal", embedding_dim=3, stable=True)
+    assert_allclose(value, expected)
+    assert native.jsd_ordinal_global_calls == 1

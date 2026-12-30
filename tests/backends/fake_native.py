@@ -476,6 +476,53 @@ def _ordinal_entropy_nats(codes):
     return -sum((count / n) * math.log(count / n) for count in counts.values())
 
 
+def _ordinal_simple_keys(values, order, step_size, stable):
+    n = len(values)
+    if order == 1:
+        return [(1, 0)] * n
+    span = (order - 1) * step_size
+    if n == span + 1:
+        permutation = tuple(sorted(range(n), key=lambda index: (values[index], index)))
+        return [(n, permutation)]
+    if order == 2 and step_size == 1:
+        return [
+            (2, (0, 1)) if values[index] < values[index + 1] else (2, (1, 0))
+            for index in range(n - 1)
+        ]
+    if order == 3 and step_size == 1:
+        mapping = {
+            (True, True, True): (0, 1, 2),
+            (True, False, True): (0, 2, 1),
+            (False, True, True): (1, 0, 2),
+            (True, False, False): (1, 2, 0),
+            (False, True, False): (2, 0, 1),
+            (False, False, False): (2, 1, 0),
+        }
+        keys = []
+        for start in range(n - 2):
+            x0, x1, x2 = values[start], values[start + 1], values[start + 2]
+            key = (x0 < x1, x1 < x2, x0 < x2)
+            permutation = mapping.get(
+                key, _ordinal_permutation(values, order, step_size, start)
+            )
+            keys.append((3, tuple(permutation)))
+        return keys
+    return [
+        (order, _ordinal_permutation(values, order, step_size, start))
+        for start in range(n - span)
+    ]
+
+
+def _ordinal_jsd_nats(series, order, step_size, stable):
+    pmfs = []
+    for values in series:
+        keys = _ordinal_simple_keys(values, order, step_size, stable)
+        counts = _counts(keys)
+        total = len(keys)
+        pmfs.append({key: count / total for key, count in counts.items()})
+    return _jsd_from_pmfs(pmfs)
+
+
 def _ordinal_local_nats(codes):
     n = len(codes)
     counts = _counts(codes)
@@ -717,6 +764,7 @@ class FakeLazyNative(_FakeNativeBase):
         "entropy.ordinal.global",
         "entropy.ordinal.local",
         "cross_entropy.ordinal.global",
+        "jsd.ordinal.global",
     )
 
     def __init__(self):
@@ -819,6 +867,8 @@ class FakeLazyNative(_FakeNativeBase):
         self.ordinal_local_calls = 0
         self.ordinal_cross_global_calls = 0
         self.ordinal_args = None
+        self.jsd_ordinal_global_calls = 0
+        self.ordinal_jsd_args = None
         self.local_scales = []
 
     # --- Descriptor entropy API ---
@@ -2571,6 +2621,12 @@ class FakeLazyNative(_FakeNativeBase):
         p_codes = _ordinal_codes(p_values, order, step_size, stable, simple=False)
         q_codes = _ordinal_codes(q_values, order, step_size, stable, simple=False)
         return _ordinal_cross(p_codes, q_codes, log_kind, log_base)
+
+    def ordinal_jsd_global(self, groups, order, step_size, stable):
+        self.jsd_ordinal_global_calls += 1
+        self.ordinal_jsd_args = (order, step_size, stable)
+        series = [self._group_rows(group) for group in groups]
+        return _ordinal_jsd_nats(series, order, step_size, stable)
 
     # --- Kernel continuous descriptor API ---
     def _kernel_matrix(self, group):

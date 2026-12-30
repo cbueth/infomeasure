@@ -100,6 +100,7 @@ class PrepGuard:
         monkeypatch.setattr(data_module, "unique", fail("numpy.unique"))
         monkeypatch.setattr(entropy_discrete, "unique", fail("numpy.unique"))
         monkeypatch.setattr(np, "unique", fail("numpy.unique"))
+        monkeypatch.setattr(np, "argsort", fail("numpy.argsort"))
         monkeypatch.setattr(np, "isnan", fail("numpy.isnan"))
         monkeypatch.setattr(np, "column_stack", fail("numpy.column_stack"))
         monkeypatch.setattr(np, "copy", fail("numpy.copy"))
