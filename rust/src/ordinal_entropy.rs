@@ -15,7 +15,6 @@
 //! scale. Local scaling and the scaled global value are written in one pass by
 //! the shared output helpers.
 
-use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use infomeasure::estimators::approaches::discrete::discrete_utils::reduce_joint_space_compact;
@@ -28,6 +27,7 @@ use pyo3::prelude::*;
 use crate::common::{buffer_error, output_error, parse_variable_group, write_scaled_locals};
 use crate::continuous::{ContinuousSeries, read_continuous_group, read_continuous_single};
 use crate::descriptor::BufferError;
+use crate::ordinal_symbols::{order2_fast_codes, order3_fast_codes, symbolize_generic};
 use crate::output::write_scaled_local_slice;
 
 pub(crate) const CAPABILITIES: &[&str] = &[
@@ -36,9 +36,11 @@ pub(crate) const CAPABILITIES: &[&str] = &[
     "cross_entropy.ordinal.global",
 ];
 
-const ORDER_LIMIT_MESSAGE: &str = "Native ordinal entropy supports embedding_dim at most 20.";
-const TOO_LARGE_MESSAGE: &str = "The embedding_dim and step_size are too large for the given data.";
-const NON_FINITE_MESSAGE: &str = "Native ordinal entropy does not support non-finite values (NaN or infinity); \
+pub(crate) const ORDER_LIMIT_MESSAGE: &str =
+    "Native ordinal entropy supports embedding_dim at most 20.";
+pub(crate) const TOO_LARGE_MESSAGE: &str =
+    "The embedding_dim and step_size are too large for the given data.";
+pub(crate) const NON_FINITE_MESSAGE: &str = "Native ordinal entropy does not support non-finite values (NaN or infinity); \
      use the Python backend instead.";
 const SIMPLE_ORDER_ONE_LOCAL_ERROR: &str = "'int' object is not iterable";
 const JOINT_LOCAL_ERROR: &str = "'numpy.int64' object is not iterable";
@@ -135,7 +137,7 @@ impl OrdinalDistribution {
     }
 }
 
-fn validate_parameters(order: i64, step_size: i64) -> PyResult<(usize, usize)> {
+pub(crate) fn validate_parameters(order: i64, step_size: i64) -> PyResult<(usize, usize)> {
     if order < 1 {
         return Err(PyValueError::new_err(
             "The embedding_dim must be a positive integer.",
@@ -155,156 +157,24 @@ fn validate_parameters(order: i64, step_size: i64) -> PyResult<(usize, usize)> {
     Ok((order, step_size))
 }
 
-fn window_span(order: usize, step_size: usize) -> PyResult<usize> {
+pub(crate) fn window_span(order: usize, step_size: usize) -> PyResult<usize> {
     (order - 1)
         .checked_mul(step_size)
         .ok_or_else(|| PyValueError::new_err(TOO_LARGE_MESSAGE))
 }
 
-fn local_length(n: usize, span: usize) -> PyResult<usize> {
+pub(crate) fn local_length(n: usize, span: usize) -> PyResult<usize> {
     if n <= span {
         return Err(PyValueError::new_err(TOO_LARGE_MESSAGE));
     }
     Ok(n - span)
 }
 
-fn ensure_finite(series: &[ContinuousSeries]) -> PyResult<()> {
+pub(crate) fn ensure_finite(series: &[ContinuousSeries]) -> PyResult<()> {
     if series.iter().any(|item| !item.is_finite()) {
         return Err(PyValueError::new_err(NON_FINITE_MESSAGE));
     }
     Ok(())
-}
-
-trait OrdinalScalar: Copy {
-    fn cmp_ordinal(self, other: Self) -> Ordering;
-    fn lt_bool(self, other: Self) -> bool;
-}
-
-impl OrdinalScalar for i128 {
-    fn cmp_ordinal(self, other: Self) -> Ordering {
-        self.cmp(&other)
-    }
-
-    fn lt_bool(self, other: Self) -> bool {
-        self < other
-    }
-}
-
-impl OrdinalScalar for f64 {
-    fn cmp_ordinal(self, other: Self) -> Ordering {
-        match self.partial_cmp(&other) {
-            Some(order) => order,
-            None => {
-                if self.is_nan() {
-                    if other.is_nan() {
-                        Ordering::Equal
-                    } else {
-                        Ordering::Greater
-                    }
-                } else {
-                    Ordering::Less
-                }
-            }
-        }
-    }
-
-    fn lt_bool(self, other: Self) -> bool {
-        self < other
-    }
-}
-
-fn factorials(order: usize) -> Vec<u128> {
-    let mut fact = vec![1u128; order];
-    for index in 1..order {
-        fact[index] = fact[index - 1] * (index as u128);
-    }
-    fact
-}
-
-fn lehmer_code(perm: &[usize], fact: &[u128]) -> u64 {
-    let order = perm.len();
-    let mut acc: u128 = 0;
-    for index in 0..order {
-        let mut greater: u128 = 0;
-        for other in (index + 1)..order {
-            if perm[index] > perm[other] {
-                greater += 1;
-            }
-        }
-        acc += greater * fact[order - 1 - index];
-    }
-    acc as u64
-}
-
-/// Deterministic generic ordinal symbolization with stable tie ordering.
-///
-/// Stable tie ordering matches Python's `stable=True` argsort and, for the
-/// common window lengths where NumPy's default argsort uses insertion sort,
-/// also matches Python's default symbolization. The `stable` flag is accepted
-/// as a compatibility test option; tie-order differences for unstable sorting
-/// of larger windows are explicitly not part of the Python contract.
-fn symbolize_generic<T: OrdinalScalar>(values: &[T], order: usize, step_size: usize) -> Vec<u64> {
-    let n = values.len();
-    if order == 1 {
-        return vec![0; n];
-    }
-    let span = (order - 1) * step_size;
-    let windows = n.saturating_sub(span);
-    let fact = factorials(order);
-    let mut indices: Vec<usize> = (0..order).collect();
-    let mut out = Vec::with_capacity(windows);
-    for start in 0..windows {
-        for (position, slot) in indices.iter_mut().enumerate() {
-            *slot = position;
-        }
-        indices.sort_by(|&left, &right| {
-            values[start + left * step_size].cmp_ordinal(values[start + right * step_size])
-        });
-        out.push(lehmer_code(&indices, &fact));
-    }
-    out
-}
-
-fn order2_fast_codes<T: OrdinalScalar>(values: &[T]) -> Vec<u64> {
-    let mut codes = Vec::with_capacity(values.len().saturating_sub(1));
-    for pair in values.windows(2) {
-        // Python fast path: gt = x0 < x1; pattern (not gt, gt) -> 0 for
-        // ascending and 1 for descending/equal (ties map to (1, 0)).
-        codes.push(u64::from(!pair[0].lt_bool(pair[1])));
-    }
-    codes
-}
-
-fn order3_fast_codes<T: OrdinalScalar>(values: &[T]) -> Vec<u64> {
-    if values.len() < 3 {
-        return Vec::new();
-    }
-    let fact = [1u128, 1, 2];
-    let mut out = Vec::with_capacity(values.len() - 2);
-    for start in 0..(values.len() - 2) {
-        let x0 = values[start];
-        let x1 = values[start + 1];
-        let x2 = values[start + 2];
-        let gt1 = x0.lt_bool(x1);
-        let gt2 = x1.lt_bool(x2);
-        let gt3 = x0.lt_bool(x2);
-        let perm: [usize; 3] = match (gt1, gt2, gt3) {
-            (true, true, true) => [0, 1, 2],
-            (true, false, true) => [0, 2, 1],
-            (false, true, true) => [1, 0, 2],
-            (true, false, false) => [1, 2, 0],
-            (false, true, false) => [2, 0, 1],
-            (false, false, false) => [2, 1, 0],
-            _ => {
-                let window = [x0, x1, x2];
-                let mut indices = [0usize, 1, 2];
-                indices.sort_by(|&left, &right| window[left].cmp_ordinal(window[right]));
-                indices
-            }
-        };
-        out.push(lehmer_code(&perm, &fact));
-    }
-    out
 }
 
 fn symbolize_raw(
@@ -690,16 +560,6 @@ mod tests {
             true,
         );
         assert_eq!(float_fast, vec![0, 1, 1]);
-    }
-
-    #[test]
-    fn float_scalar_nan_comparison_branches_are_total() {
-        assert_eq!(1.5_f64.cmp_ordinal(f64::NAN), Ordering::Less);
-        assert_eq!(f64::NAN.cmp_ordinal(1.5), Ordering::Greater);
-        assert_eq!(f64::NAN.cmp_ordinal(f64::NAN), Ordering::Equal);
-        assert_eq!(1.0_f64.cmp_ordinal(2.0), Ordering::Less);
-        assert!(1.0_f64.lt_bool(2.0));
-        assert_eq!(3_i128.cmp_ordinal(2), Ordering::Greater);
     }
 
     #[test]

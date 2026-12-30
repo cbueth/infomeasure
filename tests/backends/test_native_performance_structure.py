@@ -3110,3 +3110,75 @@ def test_structural_prep_guard_catches_reintroduced_kernel_jsd_python_path(
         )
     assert "kde_probability_density_function" in guard.calls
     guard.calls.clear()
+
+
+# --- Native ordinal JSD structure -----------------------------------------
+
+
+def _python_ordinal_jsd(data, *, base="e", **kwargs):
+    with warnings.catch_warnings(), im.backend("python"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        return im.jsd(
+            *data,
+            approach="ordinal",
+            base=base,
+            **kwargs,
+        )
+
+
+def test_native_ordinal_jsd_global_paths_avoid_prep_and_locals(
+    require_native,
+    native_spy,
+    strict_prep_guard,
+    monkeypatch,
+):
+    data = (ORDINAL_DATA, ORDINAL_CROSS_Q)
+    expected = _python_ordinal_jsd(data, embedding_dim=3, stable=True, base=2)
+    guard = strict_prep_guard()
+    native_spy.reset()
+    ordinal_estimator = entropy_module.OrdinalEntropyEstimator
+    monkeypatch.setattr(
+        estimator_base.Estimator,
+        "global_val",
+        lambda self: pytest.fail("native ordinal JSD must not call global_val"),
+    )
+    for name in (
+        "_simple_entropy",
+        "_joint_entropy",
+        "_ensure_metadata",
+        "_estimate_probabilities",
+    ):
+        monkeypatch.setattr(
+            ordinal_estimator,
+            name,
+            lambda self, *args, _name=name, **kwargs: pytest.fail(
+                f"native ordinal JSD must not call {_name}"
+            ),
+        )
+    monkeypatch.setattr(
+        ordinal_estimator,
+        "dist_dict",
+        property(
+            lambda self: pytest.fail("native ordinal JSD must not read dist_dict")
+        ),
+    )
+    monkeypatch.setattr(
+        ordinal_estimator,
+        "patterns",
+        property(lambda self: pytest.fail("native ordinal JSD must not read patterns")),
+    )
+
+    with warnings.catch_warnings(), im.backend("rust"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        value = im.jsd(
+            *data,
+            approach="ordinal",
+            embedding_dim=3,
+            stable=True,
+            base=2,
+        )
+
+    assert_allclose(value, expected)
+    assert native_spy.calls == ["ordinal_jsd_global"]
+    assert native_spy.count_suffix("_local") == 0
+    assert guard.calls == []

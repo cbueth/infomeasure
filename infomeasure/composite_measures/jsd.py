@@ -5,6 +5,7 @@ from numpy import sum as np_sum, concatenate, ndarray
 from ..backends import backend, resolve_backend
 from ..backends.discrete_jsd import prepare_discrete_jsd
 from ..backends.kernel_jsd import prepare_kernel_jsd
+from ..backends.ordinal_jsd import prepare_ordinal_jsd
 from ..estimators.entropy import (
     RenyiEntropyEstimator,
     TsallisEntropyEstimator,
@@ -33,11 +34,6 @@ def _distribution_jsd_from_estimators(estimators):
     mixture = list(dists.values())
     mixture = -np_sum(mixture * estimators[0]._log_base(mixture))
     return mixture - marginal
-
-
-def _distribution_jsd(estimator_class, data, kwargs):
-    estimators = tuple(estimator_class(var, **kwargs) for var in data)
-    return _distribution_jsd_from_estimators(estimators)
 
 
 def jensen_shannon_divergence(*data, approach: str | None = None, **kwargs):
@@ -116,11 +112,20 @@ def jensen_shannon_divergence(*data, approach: str | None = None, **kwargs):
     if not data:
         raise ValueError("Jensen-Shannon divergence requires at least one dataset.")
     if issubclass(estimator_class, OrdinalEntropyEstimator):
-        # Ordinal JSD relies on the estimator's permutation distribution dict,
-        # which the direct native result intentionally does not materialize in
-        # Python. Keep composite ordinal JSD on the Python reference branch.
-        with backend("python"):
-            return _distribution_jsd(estimator_class, data, kwargs)
+        # Construct every ordinal estimator once so an all-or-nothing Python
+        # fallback can reuse them without duplicate warnings or symbolization.
+        estimators = tuple(estimator_class(var, **kwargs) for var in data)
+        selected_backend = resolve_backend()
+        if selected_backend == "python":
+            with backend("python"):
+                return _distribution_jsd_from_estimators(estimators)
+        prepared = prepare_ordinal_jsd(estimators, selected_backend=selected_backend)
+        if prepared is None:
+            # All-or-nothing fallback reuses the constructed estimators under
+            # Python so no component can run natively beside the fallback.
+            with backend("python"):
+                return _distribution_jsd_from_estimators(estimators)
+        return prepared.execute()
     if issubclass(
         estimator_class,
         (

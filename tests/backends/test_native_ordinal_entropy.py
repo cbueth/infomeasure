@@ -1683,14 +1683,18 @@ def test_missing_native_extension_fallback_and_explicit_error(monkeypatch):
 # --- JSD ordinal compatibility --------------------------------------------
 
 
-def test_ordinal_jsd_uses_python_branch_under_native_backend(require_native):
+def test_ordinal_jsd_matches_python_under_native_backend(require_native):
     with warnings.catch_warnings(), im.backend("python"):
         warnings.simplefilter("ignore", RuntimeWarning)
         expected = im.jsd(TIES, Q_DATA, approach="ordinal", embedding_dim=3)
     with warnings.catch_warnings(), im.backend("auto"):
         warnings.simplefilter("ignore", RuntimeWarning)
         actual = im.jsd(TIES, Q_DATA, approach="ordinal", embedding_dim=3)
-    assert_allclose(actual, expected)
+    with warnings.catch_warnings(), im.backend("rust"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        rust_value = im.jsd(TIES, Q_DATA, approach="ordinal", embedding_dim=3)
+    assert_allclose(actual, expected, rtol=1e-9, atol=1e-12)
+    assert_allclose(rust_value, expected, rtol=1e-9, atol=1e-12)
 
 
 def test_adapter_helpers_cover_edge_predicates_and_policy():

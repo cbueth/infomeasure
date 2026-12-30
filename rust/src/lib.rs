@@ -27,6 +27,8 @@ mod kernel_entropy;
 mod kernel_mi_cmi;
 mod kernel_te_cte;
 mod ordinal_entropy;
+mod ordinal_jsd;
+mod ordinal_symbols;
 mod output;
 mod raw_buffer;
 mod stats;
@@ -51,6 +53,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     capabilities.extend_from_slice(kernel_mi_cmi::CAPABILITIES);
     capabilities.extend_from_slice(kernel_te_cte::CAPABILITIES);
     capabilities.extend_from_slice(ordinal_entropy::CAPABILITIES);
+    capabilities.extend_from_slice(ordinal_jsd::CAPABILITIES);
 
     module.add("BINDING_API_VERSION", BINDING_API_VERSION)?;
     module.add("CORE_VERSION", CORE_VERSION)?;
@@ -69,6 +72,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     kernel_mi_cmi::register(module)?;
     kernel_te_cte::register(module)?;
     ordinal_entropy::register(module)?;
+    ordinal_jsd::register(module)?;
     stats::register(module)?;
     Ok(())
 }
