@@ -39,6 +39,7 @@ class PrepGuard:
             kozachenko_leonenko as kl_estimator_module,
         )
         from infomeasure.estimators.entropy import kernel as kernel_estimator_module
+        from infomeasure.estimators import base as estimator_base
         from infomeasure.estimators.entropy import ordinal as ordinal_estimator_module
         from infomeasure.estimators.entropy import renyi as renyi_estimator_module
         from infomeasure.estimators.entropy import tsallis as tsallis_estimator_module
@@ -50,6 +51,9 @@ class PrepGuard:
         )
         from infomeasure.estimators.mutual_information import (
             kraskov_stoegbauer_grassberger as mi_ksg_estimator_module,
+        )
+        from infomeasure.estimators.transfer_entropy import (
+            kraskov_stoegbauer_grassberger as te_ksg_estimator_module,
         )
         from infomeasure.estimators.transfer_entropy import (
             kernel as te_kernel_estimator_module,
@@ -143,6 +147,16 @@ class PrepGuard:
             mi_ksg_estimator_module, "column_stack", fail("column_stack")
         )
         monkeypatch.setattr(mi_ksg_estimator_module, "KDTree", fail("KDTree"))
+        monkeypatch.setattr(
+            estimator_base.MutualInformationEstimator,
+            "_generic_mi_from_entropy",
+            fail("_generic_mi_from_entropy"),
+        )
+        monkeypatch.setattr(
+            estimator_base.ConditionalMutualInformationEstimator,
+            "_generic_cmi_from_entropy",
+            fail("_generic_cmi_from_entropy"),
+        )
         for name in (
             "te_observations",
             "cte_observations",
@@ -151,6 +165,12 @@ class PrepGuard:
             "isnan",
         ):
             monkeypatch.setattr(te_kernel_estimator_module, name, fail(name))
+        for name in (
+            "KDTree",
+            "te_observations",
+            "cte_observations",
+        ):
+            monkeypatch.setattr(te_ksg_estimator_module, name, fail(name))
         monkeypatch.setattr(
             kde_module,
             "kde_probability_density_function",

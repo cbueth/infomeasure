@@ -206,6 +206,22 @@ def _parse_noise_level(estimator, measure: str):
     return level, None
 
 
+def _parse_optional_noise_level(estimator, measure: str):
+    """Parse noise levels that may use ``None`` as disabled noise."""
+    if estimator.noise_level is None:
+        return 0.0, None
+    return _parse_noise_level(estimator, measure)
+
+
+def _noise_level_overflows_f64(value) -> bool:
+    """Whether converting a noise level to f64 raises ``OverflowError``."""
+    try:
+        float(value)
+    except OverflowError:
+        return True
+    return False
+
+
 def _derive_noise_seed(estimator, noise_level: float, measure: str):
     if noise_level == 0.0:
         return None, None

@@ -21,6 +21,7 @@ mod discrete_te_cte;
 mod expfam_kl;
 mod expfam_ksg;
 mod expfam_renyi_tsallis;
+mod expfam_renyi_tsallis_mi_cmi;
 mod kernel_entropy;
 mod kernel_mi_cmi;
 mod kernel_te_cte;
@@ -43,6 +44,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     capabilities.extend_from_slice(expfam_kl::CAPABILITIES);
     capabilities.extend_from_slice(expfam_ksg::CAPABILITIES);
     capabilities.extend_from_slice(expfam_renyi_tsallis::CAPABILITIES);
+    capabilities.extend_from_slice(expfam_renyi_tsallis_mi_cmi::CAPABILITIES);
     capabilities.extend_from_slice(kernel_entropy::CAPABILITIES);
     capabilities.extend_from_slice(kernel_mi_cmi::CAPABILITIES);
     capabilities.extend_from_slice(kernel_te_cte::CAPABILITIES);
@@ -59,6 +61,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     expfam_kl::register(module)?;
     expfam_ksg::register(module)?;
     expfam_renyi_tsallis::register(module)?;
+    expfam_renyi_tsallis_mi_cmi::register(module)?;
     kernel_entropy::register(module)?;
     kernel_mi_cmi::register(module)?;
     kernel_te_cte::register(module)?;

@@ -10,6 +10,7 @@ from ..base import (
 )
 
 from ..entropy.tsallis import TsallisEntropyEstimator
+from ..utils.array import native_mi_cond_input, native_mi_inputs
 from ... import Config
 from ...utils.types import LogBaseType
 
@@ -79,6 +80,16 @@ class BaseTsallisMIEstimator(ABC):
             Delay/lag/shift between the variables. Default is no shift.
             Not compatible with the ``cond`` parameter / conditional MI.
 
+        Notes
+        -----
+        Global Tsallis MI and CMI values can use the native Rust backend with
+        the default Euclidean metric. Python captures raw post-offset and
+        post-normalization inputs without mutating public arrays. Nonzero noise
+        levels derive one deterministic scalar seed from supported NumPy RNGs
+        and the native core applies noise once at measure entry. Tsallis
+        ``q != 1`` ignores the base and uses natural values. Validation,
+        warnings and statistical tests remain Python-owned.
+
         Raises
         ------
         ValueError
@@ -112,6 +123,14 @@ class BaseTsallisMIEstimator(ABC):
         self.k = k
         self.q = q
         self.noise_level = noise_level
+
+    def _native_raw_inputs(self):
+        """Raw observation arrays for zero-copy native Tsallis MI/CMI adapters."""
+        return native_mi_inputs(self)
+
+    def _native_cond_input(self):
+        """Raw conditional array for zero-copy native Tsallis CMI adapters."""
+        return native_mi_cond_input(self)
 
 
 class TsallisMIEstimator(BaseTsallisMIEstimator, MutualInformationEstimator):
