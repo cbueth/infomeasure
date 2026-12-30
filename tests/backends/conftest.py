@@ -157,6 +157,20 @@ class PrepGuard:
             "_generic_cmi_from_entropy",
             fail("_generic_cmi_from_entropy"),
         )
+        monkeypatch.setattr(
+            estimator_base.TransferEntropyEstimator,
+            "_generic_te_from_entropy",
+            fail("_generic_te_from_entropy"),
+        )
+        monkeypatch.setattr(
+            estimator_base.ConditionalTransferEntropyEstimator,
+            "_generic_cte_from_entropy",
+            fail("_generic_cte_from_entropy"),
+        )
+        monkeypatch.setattr(estimator_base, "te_observations", fail("te_observations"))
+        monkeypatch.setattr(
+            estimator_base, "cte_observations", fail("cte_observations")
+        )
         for name in (
             "te_observations",
             "cte_observations",

@@ -23,6 +23,7 @@ def load_adapters():
         expfam_ksg,
         expfam_renyi_tsallis,
         expfam_renyi_tsallis_mi_cmi,
+        expfam_renyi_tsallis_te_cte,
         kernel_entropy,
         kernel_mi_cmi,
         kernel_te_cte,
@@ -36,6 +37,7 @@ def load_adapters():
     expfam_ksg.register()
     expfam_renyi_tsallis.register()
     expfam_renyi_tsallis_mi_cmi.register()
+    expfam_renyi_tsallis_te_cte.register()
     kernel_entropy.register()
     kernel_mi_cmi.register()
     kernel_te_cte.register()

@@ -710,6 +710,10 @@ class FakeLazyNative(_FakeNativeBase):
         "cmi.renyi.global",
         "mi.tsallis.global",
         "cmi.tsallis.global",
+        "te.renyi.global",
+        "cte.renyi.global",
+        "te.tsallis.global",
+        "cte.tsallis.global",
         "entropy.ordinal.global",
         "entropy.ordinal.local",
         "cross_entropy.ordinal.global",
@@ -790,6 +794,14 @@ class FakeLazyNative(_FakeNativeBase):
         self.tsallis_args = None
         self.tsallis_mi_args = None
         self.tsallis_cmi_args = None
+        self.renyi_te_global_calls = 0
+        self.renyi_cte_global_calls = 0
+        self.renyi_te_args = None
+        self.renyi_cte_args = None
+        self.tsallis_te_global_calls = 0
+        self.tsallis_cte_global_calls = 0
+        self.tsallis_te_args = None
+        self.tsallis_cte_args = None
         self.ksg_mi_global_calls = 0
         self.ksg_mi_local_calls = 0
         self.ksg_cmi_global_calls = 0
@@ -1683,6 +1695,288 @@ class FakeLazyNative(_FakeNativeBase):
             noise_level,
             minkowski_p,
             noise_seed,
+        )
+
+    def _expfam_transfer_spaces(
+        self,
+        source,
+        dest,
+        cond,
+        src_hist_len,
+        dest_hist_len,
+        cond_hist_len,
+        step_size,
+    ):
+        import numpy as np
+
+        n = source.shape[0]
+        max_hist = max(
+            src_hist_len,
+            dest_hist_len,
+            cond_hist_len if cond is not None else 1,
+        )
+        max_delay = max_hist * step_size
+        base = np.arange(max_delay, n, step_size)
+
+        def history(matrix, hist_len):
+            offsets = np.arange(step_size, (hist_len + 1) * step_size, step_size)[::-1]
+            return matrix[base[:, None] - offsets].reshape(len(base), -1)
+
+        src_history = history(source, src_hist_len)
+        dest_history = history(dest, dest_hist_len)
+        dest_future = dest[base].reshape(len(base), -1)
+        if cond is None:
+            joint = np.concatenate((src_history, dest_history, dest_future), axis=1)
+            dest_past = dest_history
+            marginal_1 = np.concatenate((src_history, dest_history), axis=1)
+            marginal_2 = np.concatenate((dest_history, dest_future), axis=1)
+        else:
+            cond_history = history(cond, cond_hist_len)
+            joint = np.concatenate(
+                (src_history, dest_history, dest_future, cond_history), axis=1
+            )
+            dest_past = np.concatenate((dest_history, cond_history), axis=1)
+            marginal_1 = np.concatenate(
+                (src_history, dest_history, cond_history), axis=1
+            )
+            marginal_2 = np.concatenate(
+                (dest_history, dest_future, cond_history), axis=1
+            )
+        return marginal_2, marginal_1, joint, dest_past
+
+    def _expfam_transfer_value(
+        self,
+        family,
+        source_args,
+        dest_args,
+        cond_args,
+        k,
+        parameter,
+        base,
+        noise_level,
+        minkowski_p,
+        noise_seed,
+        src_hist_len,
+        dest_hist_len,
+        cond_hist_len,
+        step_size,
+    ):
+        matrices = [self._kl_matrix(source_args), self._kl_matrix(dest_args)]
+        if cond_args is not None:
+            matrices.append(self._kl_matrix(cond_args))
+        matrices = self._ksg_transfer_noise(matrices, noise_level, noise_seed)
+        if cond_args is None:
+            source, dest = matrices
+            cond = None
+        else:
+            source, dest, cond = matrices
+        spaces = self._expfam_transfer_spaces(
+            source,
+            dest,
+            cond,
+            src_hist_len,
+            dest_hist_len,
+            cond_hist_len,
+            step_size,
+        )
+        entropies = [
+            self._expfam_entropy_value(family, space, k, parameter, base, minkowski_p)
+            for space in spaces
+        ]
+        return float(entropies[0] + entropies[1] - entropies[2] - entropies[3])
+
+    def renyi_te_global(
+        self,
+        source,
+        destination,
+        k,
+        alpha,
+        base,
+        minkowski_p,
+        src_hist_len,
+        dest_hist_len,
+        step_size,
+        noise_level,
+        noise_seed=None,
+        workers=None,
+        force_cpu=False,
+    ):
+        self.renyi_te_global_calls += 1
+        self.renyi_te_args = (
+            k,
+            alpha,
+            base,
+            minkowski_p,
+            src_hist_len,
+            dest_hist_len,
+            step_size,
+            noise_level,
+            noise_seed,
+            workers,
+            force_cpu,
+        )
+        return self._expfam_transfer_value(
+            "renyi",
+            source,
+            destination,
+            None,
+            k,
+            alpha,
+            base,
+            noise_level,
+            minkowski_p,
+            noise_seed,
+            src_hist_len,
+            dest_hist_len,
+            1,
+            step_size,
+        )
+
+    def renyi_cte_global(
+        self,
+        source,
+        destination,
+        condition,
+        k,
+        alpha,
+        base,
+        minkowski_p,
+        src_hist_len,
+        dest_hist_len,
+        cond_hist_len,
+        step_size,
+        noise_level,
+        noise_seed=None,
+        workers=None,
+        force_cpu=False,
+    ):
+        self.renyi_cte_global_calls += 1
+        self.renyi_cte_args = (
+            k,
+            alpha,
+            base,
+            minkowski_p,
+            src_hist_len,
+            dest_hist_len,
+            cond_hist_len,
+            step_size,
+            noise_level,
+            noise_seed,
+            workers,
+            force_cpu,
+        )
+        return self._expfam_transfer_value(
+            "renyi",
+            source,
+            destination,
+            condition,
+            k,
+            alpha,
+            base,
+            noise_level,
+            minkowski_p,
+            noise_seed,
+            src_hist_len,
+            dest_hist_len,
+            cond_hist_len,
+            step_size,
+        )
+
+    def tsallis_te_global(
+        self,
+        source,
+        destination,
+        k,
+        q,
+        base,
+        minkowski_p,
+        src_hist_len,
+        dest_hist_len,
+        step_size,
+        noise_level,
+        noise_seed=None,
+        workers=None,
+        force_cpu=False,
+    ):
+        self.tsallis_te_global_calls += 1
+        self.tsallis_te_args = (
+            k,
+            q,
+            base,
+            minkowski_p,
+            src_hist_len,
+            dest_hist_len,
+            step_size,
+            noise_level,
+            noise_seed,
+            workers,
+            force_cpu,
+        )
+        return self._expfam_transfer_value(
+            "tsallis",
+            source,
+            destination,
+            None,
+            k,
+            q,
+            base,
+            noise_level,
+            minkowski_p,
+            noise_seed,
+            src_hist_len,
+            dest_hist_len,
+            1,
+            step_size,
+        )
+
+    def tsallis_cte_global(
+        self,
+        source,
+        destination,
+        condition,
+        k,
+        q,
+        base,
+        minkowski_p,
+        src_hist_len,
+        dest_hist_len,
+        cond_hist_len,
+        step_size,
+        noise_level,
+        noise_seed=None,
+        workers=None,
+        force_cpu=False,
+    ):
+        self.tsallis_cte_global_calls += 1
+        self.tsallis_cte_args = (
+            k,
+            q,
+            base,
+            minkowski_p,
+            src_hist_len,
+            dest_hist_len,
+            cond_hist_len,
+            step_size,
+            noise_level,
+            noise_seed,
+            workers,
+            force_cpu,
+        )
+        return self._expfam_transfer_value(
+            "tsallis",
+            source,
+            destination,
+            condition,
+            k,
+            q,
+            base,
+            noise_level,
+            minkowski_p,
+            noise_seed,
+            src_hist_len,
+            dest_hist_len,
+            cond_hist_len,
+            step_size,
         )
 
     # --- KSG continuous descriptor API ---

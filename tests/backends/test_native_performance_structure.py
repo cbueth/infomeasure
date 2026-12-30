@@ -18,11 +18,15 @@ from numpy.testing import assert_allclose
 
 import infomeasure as im
 from infomeasure.backends import common
+from infomeasure.backends.models import ResultRequest
 from infomeasure.backends import discrete_entropy as entropy_adapter
 from infomeasure.backends import discrete_mi_cmi as mi_cmi_adapter
 from infomeasure.backends import discrete_te_cte as te_cte_adapter
 from infomeasure.backends import expfam_kl as expfam_kl_adapter
 from infomeasure.backends import expfam_ksg as expfam_ksg_adapter
+from infomeasure.backends import (
+    expfam_renyi_tsallis_te_cte as expfam_renyi_tsallis_te_cte_adapter,
+)
 from infomeasure.backends import kernel_entropy as kernel_adapter
 from infomeasure.backends import kernel_mi_cmi as kernel_mi_cmi_adapter
 from infomeasure.backends import kernel_te_cte as kernel_te_cte_adapter
@@ -52,6 +56,8 @@ from infomeasure.estimators.transfer_entropy import (
 )
 from infomeasure.estimators.transfer_entropy import discrete as te_discrete_module
 from infomeasure.estimators.transfer_entropy import kernel as te_kernel_module
+from infomeasure.estimators.transfer_entropy import renyi as te_renyi_module
+from infomeasure.estimators.transfer_entropy import tsallis as te_tsallis_module
 from infomeasure.estimators.utils import ordinal as ordinal_utils
 from infomeasure.utils.exceptions import UnsupportedBackendOperationError
 
@@ -387,6 +393,27 @@ def strict_prep_guard(monkeypatch, prep_guard):
             monkeypatch.setattr(ksg_estimator_module, name, fail(name))
         for name in ("KDTree", "te_observations", "cte_observations"):
             monkeypatch.setattr(te_ksg_estimator_module, name, fail(name))
+        for module in (te_renyi_module, te_tsallis_module):
+            for name in (
+                "RenyiEntropyEstimator",
+                "TsallisEntropyEstimator",
+            ):
+                if hasattr(module, name):
+                    monkeypatch.setattr(module, name, fail(name))
+        monkeypatch.setattr(
+            estimator_base.TransferEntropyEstimator,
+            "_generic_te_from_entropy",
+            fail("_generic_te_from_entropy"),
+        )
+        monkeypatch.setattr(
+            estimator_base.ConditionalTransferEntropyEstimator,
+            "_generic_cte_from_entropy",
+            fail("_generic_cte_from_entropy"),
+        )
+        monkeypatch.setattr(estimator_base, "te_observations", fail("te_observations"))
+        monkeypatch.setattr(
+            estimator_base, "cte_observations", fail("cte_observations")
+        )
 
         monkeypatch.setattr(
             ordinal_estimator_module,
@@ -451,6 +478,10 @@ def strict_prep_guard(monkeypatch, prep_guard):
                 te_kernel_module.KernelCTEEstimator,
                 te_ksg_estimator_module.KSGTEEstimator,
                 te_ksg_estimator_module.KSGCTEEstimator,
+                te_renyi_module.RenyiTEEstimator,
+                te_renyi_module.RenyiCTEEstimator,
+                te_tsallis_module.TsallisTEEstimator,
+                te_tsallis_module.TsallisCTEEstimator,
             )
         ):
             monkeypatch.setattr(
@@ -475,6 +506,9 @@ def forbid_local_allocation(monkeypatch):
     monkeypatch.setattr(te_cte_adapter, "empty", fail)
     monkeypatch.setattr(expfam_kl_adapter, "empty", fail)
     monkeypatch.setattr(expfam_ksg_adapter, "empty", fail)
+    monkeypatch.setattr(
+        expfam_renyi_tsallis_te_cte_adapter, "empty", fail, raising=False
+    )
     monkeypatch.setattr(kernel_adapter, "empty", fail)
     monkeypatch.setattr(kernel_mi_cmi_adapter, "empty", fail)
     monkeypatch.setattr(kernel_te_cte_adapter, "empty", fail)
@@ -2788,4 +2822,218 @@ def test_structural_prep_guard_catches_reintroduced_ksg_transfer_python_path(
     ):
         te_ksg_estimator_module.te_observations(KSG_X, KSG_Y)
     assert "te_observations" in guard.calls
+    guard.calls.clear()
+
+
+# --- Rényi / Tsallis TE/CTE continuous operations --------------------------
+
+RENYI_TSALLIS_TE_CTE_CASES = (
+    (
+        "renyi",
+        "te",
+        (KSG_X, KSG_Y),
+        None,
+        {"src_hist_len": 2, "dest_hist_len": 2, "step_size": 2},
+    ),
+    ("renyi", "cte", (KSG_X, KSG_Y), KSG_Z, {}),
+    (
+        "tsallis",
+        "te",
+        (KSG_X, KSG_Y),
+        None,
+        {"src_hist_len": 2, "dest_hist_len": 2, "step_size": 2},
+    ),
+    ("tsallis", "cte", (KSG_X, KSG_Y), KSG_Z, {}),
+)
+
+
+def _renyi_tsallis_transfer_kwargs(family, history):
+    parameter_name = "alpha" if family == "renyi" else "q"
+    return {
+        "k": 2,
+        parameter_name: 1.5,
+        **history,
+    }
+
+
+def _renyi_tsallis_transfer_estimator(
+    family, kind, data, cond, history, *, base="e", noise_level=0
+):
+    extra = {"cond": cond} if kind == "cte" else {}
+    return im.estimator(
+        *data,
+        measure=kind,
+        approach=family,
+        base=base,
+        noise_level=noise_level,
+        **extra,
+        **_renyi_tsallis_transfer_kwargs(family, history),
+    )
+
+
+def _python_renyi_tsallis_transfer(family, kind, data, cond, history):
+    with warnings.catch_warnings(), im.backend("python"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        estimator = _renyi_tsallis_transfer_estimator(family, kind, data, cond, history)
+        return estimator.global_val()
+
+
+def _renyi_tsallis_transfer_class(family, kind):
+    if family == "renyi":
+        return (
+            te_renyi_module.RenyiTEEstimator
+            if kind == "te"
+            else te_renyi_module.RenyiCTEEstimator
+        )
+    return (
+        te_tsallis_module.TsallisTEEstimator
+        if kind == "te"
+        else te_tsallis_module.TsallisCTEEstimator
+    )
+
+
+@pytest.mark.parametrize("family,kind,data,cond,history", RENYI_TSALLIS_TE_CTE_CASES)
+def test_native_renyi_tsallis_te_cte_global_paths_avoid_prep_and_locals(
+    require_native,
+    native_spy,
+    strict_prep_guard,
+    forbid_local_allocation,
+    family,
+    kind,
+    data,
+    cond,
+    history,
+):
+    expected = _python_renyi_tsallis_transfer(family, kind, data, cond, history)
+    guard = strict_prep_guard()
+    native_spy.reset()
+    with warnings.catch_warnings(), im.backend("rust"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        estimator = _renyi_tsallis_transfer_estimator(family, kind, data, cond, history)
+        value = estimator.global_val()
+    assert estimator.backend_used == "rust"
+    assert_allclose(value, expected, rtol=1e-9, atol=1e-10)
+    assert estimator.res_local is None
+    assert native_spy.count(f"{family}_{kind}_global") == 1
+    assert native_spy.count_suffix("_local") == 0
+    assert guard.calls == []
+    assert estimator.global_val() == pytest.approx(value)
+    assert native_spy.count(f"{family}_{kind}_global") == 1
+    assert guard.calls == []
+
+
+@pytest.mark.parametrize("family,kind,data,cond,history", RENYI_TSALLIS_TE_CTE_CASES)
+def test_native_renyi_tsallis_te_cte_global_avoids_python_calculation(
+    require_native,
+    native_spy,
+    strict_prep_guard,
+    monkeypatch,
+    family,
+    kind,
+    data,
+    cond,
+    history,
+):
+    expected = _python_renyi_tsallis_transfer(family, kind, data, cond, history)
+    guard = strict_prep_guard()
+
+    def fail(*args, **kwargs):
+        raise AssertionError("unexpected Python transfer calculation")
+
+    monkeypatch.setattr(_renyi_tsallis_transfer_class(family, kind), "_calculate", fail)
+    native_spy.reset()
+    with warnings.catch_warnings(), im.backend("rust"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        estimator = _renyi_tsallis_transfer_estimator(family, kind, data, cond, history)
+        value = estimator.global_val()
+    assert estimator.backend_used == "rust"
+    assert_allclose(value, expected, rtol=1e-9, atol=1e-10)
+    assert native_spy.count(f"{family}_{kind}_global") == 1
+    assert native_spy.count_suffix("_local") == 0
+    assert guard.calls == []
+
+
+@pytest.mark.parametrize("family,kind,data,cond,history", RENYI_TSALLIS_TE_CTE_CASES)
+def test_native_renyi_tsallis_te_cte_local_request_global_then_unavailable(
+    require_native,
+    native_spy,
+    strict_prep_guard,
+    family,
+    kind,
+    data,
+    cond,
+    history,
+):
+    expected = _python_renyi_tsallis_transfer(family, kind, data, cond, history)
+    guard = strict_prep_guard()
+    native_spy.reset()
+    with warnings.catch_warnings(), im.backend("rust"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        estimator = _renyi_tsallis_transfer_estimator(family, kind, data, cond, history)
+        estimator._calculate_requested(ResultRequest.LOCAL)
+        assert estimator.backend_used == "rust"
+        assert estimator.res_local is None
+        assert estimator.res_global == pytest.approx(expected, rel=1e-9, abs=1e-10)
+        assert estimator._local.state == "unavailable_estimator"
+        assert native_spy.count(f"{family}_{kind}_global") == 1
+        with pytest.raises(UnsupportedOperation):
+            estimator.local_vals()
+    assert native_spy.count(f"{family}_{kind}_global") == 1
+    assert native_spy.count_suffix("_local") == 0
+    assert guard.calls == []
+
+
+def test_structural_prep_guard_catches_reintroduced_renyi_tsallis_transfer_python_path(
+    strict_prep_guard,
+):
+    guard = strict_prep_guard()
+    with warnings.catch_warnings(), im.backend("python"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        te_estimator = te_renyi_module.RenyiTEEstimator(
+            KSG_X, KSG_Y, k=2, alpha=1.5, noise_level=0
+        )
+        cte_estimator = te_renyi_module.RenyiCTEEstimator(
+            KSG_X, KSG_Y, cond=KSG_Z, k=2, alpha=1.5, noise_level=0
+        )
+    with pytest.raises(
+        AssertionError,
+        match="unexpected Python preparation call: _generic_te_from_entropy",
+    ):
+        te_estimator._calculate()
+    assert "_generic_te_from_entropy" in guard.calls
+    guard.calls.clear()
+    with pytest.raises(
+        AssertionError,
+        match="unexpected Python preparation call: _generic_cte_from_entropy",
+    ):
+        cte_estimator._calculate()
+    assert "_generic_cte_from_entropy" in guard.calls
+    guard.calls.clear()
+    with pytest.raises(
+        AssertionError,
+        match="unexpected Python preparation call: RenyiEntropyEstimator",
+    ):
+        te_renyi_module.RenyiEntropyEstimator(None, alpha=1.5)
+    assert "RenyiEntropyEstimator" in guard.calls
+    guard.calls.clear()
+    with pytest.raises(
+        AssertionError,
+        match="unexpected Python preparation call: TsallisEntropyEstimator",
+    ):
+        te_tsallis_module.TsallisEntropyEstimator(None, q=1.5)
+    assert "TsallisEntropyEstimator" in guard.calls
+    guard.calls.clear()
+    with pytest.raises(
+        AssertionError,
+        match="unexpected Python preparation call: te_observations",
+    ):
+        estimator_base.te_observations(KSG_X, KSG_Y)
+    assert "te_observations" in guard.calls
+    guard.calls.clear()
+    with pytest.raises(
+        AssertionError,
+        match="unexpected Python preparation call: cte_observations",
+    ):
+        estimator_base.cte_observations(KSG_X, KSG_Y, KSG_Z)
+    assert "cte_observations" in guard.calls
     guard.calls.clear()
