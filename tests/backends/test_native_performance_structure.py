@@ -3037,3 +3037,76 @@ def test_structural_prep_guard_catches_reintroduced_renyi_tsallis_transfer_pytho
         estimator_base.cte_observations(KSG_X, KSG_Y, KSG_Z)
     assert "cte_observations" in guard.calls
     guard.calls.clear()
+
+
+# --- Native kernel JSD structure ------------------------------------------
+
+
+KERNEL_JSD_CASES = (
+    (KERNEL_DATA, KERNEL_OTHER),
+    (KERNEL_MATRIX_1, KERNEL_MATRIX_2),
+)
+
+
+def _python_kernel_jsd(data, *, kernel, base="e"):
+    with warnings.catch_warnings(), im.backend("python"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        return im.jsd(
+            *data,
+            approach="kernel",
+            bandwidth=0.6,
+            kernel=kernel,
+            base=base,
+        )
+
+
+@pytest.mark.parametrize("kernel", ["box", "gaussian"])
+@pytest.mark.parametrize("data", KERNEL_JSD_CASES, ids=["1d", "2d"])
+def test_native_kernel_jsd_global_paths_avoid_prep_and_locals(
+    require_native,
+    native_spy,
+    strict_prep_guard,
+    forbid_local_allocation,
+    monkeypatch,
+    kernel,
+    data,
+):
+    expected = _python_kernel_jsd(data, kernel=kernel, base=2)
+    guard = strict_prep_guard()
+    native_spy.reset()
+    monkeypatch.setattr(
+        estimator_base.Estimator,
+        "global_val",
+        lambda self: pytest.fail("native JSD must not call global_val"),
+    )
+    monkeypatch.setattr(
+        entropy_module.KernelEntropyEstimator,
+        "_simple_entropy",
+        lambda self: pytest.fail("native JSD must not calculate in Python"),
+    )
+
+    with warnings.catch_warnings(), im.backend("rust"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        value = im.jsd(*data, approach="kernel", bandwidth=0.6, kernel=kernel, base=2)
+
+    assert_allclose(value, expected)
+    assert native_spy.count_suffix("_global") == len(data) + 1
+    assert native_spy.count_suffix("_local") == 0
+    assert guard.calls == []
+
+
+def test_structural_prep_guard_catches_reintroduced_kernel_jsd_python_path(
+    strict_prep_guard,
+):
+    guard = strict_prep_guard()
+    with pytest.raises(
+        AssertionError,
+        match="unexpected Python preparation call: kde_probability_density_function",
+    ):
+        from infomeasure.estimators.utils import kde as kde_module
+
+        kde_module.kde_probability_density_function(
+            KERNEL_DATA[:, None], 0.6, kernel="box"
+        )
+    assert "kde_probability_density_function" in guard.calls
+    guard.calls.clear()
