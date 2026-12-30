@@ -118,6 +118,59 @@ def test_kernel_mi_parallelization(rng_int, workers, kernel):
     assert allclose(est_parallel.local_vals(), est_serial.local_vals())
 
 
+@pytest.mark.parametrize("kernel", ["box", "gaussian"])
+def test_kernel_entropy_empty_data_error(kernel):
+    est = KernelEntropyEstimator([], bandwidth=1.0, kernel=kernel)
+    with pytest.raises(ValueError, match="kernel estimator requires non-empty data"):
+        est.result()
+
+
+def test_kernel_box_single_sample_supported():
+    est = KernelEntropyEstimator([1.0], bandwidth=1.0, kernel="box")
+    assert est.result() == pytest.approx(0.0)
+    assert est.local_vals().shape == (1,)
+    assert est.local_vals()[0] == pytest.approx(0.0)
+
+
+def test_kernel_gaussian_single_sample_error():
+    est = KernelEntropyEstimator([1.0], bandwidth=1.0, kernel="gaussian")
+    with pytest.raises(
+        ValueError, match=r"Gaussian kernel requires at least 2 samples, got 1"
+    ):
+        est.result()
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        [1.0, 1.0, 1.0],
+        [[1.0, 2.0], [1.0, 2.0], [1.0, 2.0]],
+    ],
+)
+def test_kernel_gaussian_constant_data_error(data):
+    est = KernelEntropyEstimator(data, bandwidth=1.0, kernel="gaussian")
+    with pytest.raises(ValueError, match="effective rank zero"):
+        est.result()
+
+
+@pytest.mark.parametrize("kernel", ["box", "gaussian"])
+def test_kernel_cross_entropy_single_query_point(kernel):
+    est = KernelEntropyEstimator(
+        [0.0], [0.0, 1.0], bandwidth=1.0, kernel=kernel, base=2
+    )
+    assert est.result() > 0
+
+
+@pytest.mark.parametrize("kernel", ["box", "gaussian"])
+def test_kernel_cross_entropy_empty_data_errors(kernel):
+    est = KernelEntropyEstimator([], [0.0, 1.0], bandwidth=1.0, kernel=kernel)
+    with pytest.raises(ValueError, match="query points must not be empty"):
+        est.result()
+    est = KernelEntropyEstimator([0.0], [], bandwidth=1.0, kernel=kernel)
+    with pytest.raises(ValueError, match="kernel estimator requires non-empty data"):
+        est.result()
+
+
 @pytest.mark.parametrize(
     "data_p, data_q",
     [

@@ -70,6 +70,11 @@ class Config:
             "types": int,
             "explicitly_allowed": None,
         },
+        "backend": {
+            "value": "python",
+            "types": None,
+            "explicitly_allowed": ["python", "rust", "auto"],
+        },
     }
     _settings = {key: value["value"] for key, value in __default_settings.items()}
 

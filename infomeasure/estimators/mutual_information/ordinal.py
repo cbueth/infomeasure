@@ -116,30 +116,80 @@ class BaseOrdinalMIEstimator(ABC):
         self.step_size = step_size
         self.stable = stable
 
-        self.symbols = [
-            reduce_joint_space(
-                symbolize_series(
-                    var,
-                    self.embedding_dim,
-                    self.step_size,
-                    stable=self.stable,
-                    to_int=False,
-                )
-            )
-            for var in self.data
-        ]  # Convert permutation tuples to integers for efficiency (reduce_joint_space),
-        # so mutual_information_global can use crosstab method internally
+        self.symbols = [self._symbolize_variable(var) for var in self.data]
 
         if cond is not None:
-            self.symbols_cond = reduce_joint_space(
-                symbolize_series(
-                    self.cond,
-                    self.embedding_dim,
-                    self.step_size,
-                    stable=self.stable,
-                    to_int=False,
-                )
+            self.symbols_cond = self._symbolize_variable(self.cond)
+
+        self._symbol_cache = (
+            tuple(self.data),
+            getattr(self, "cond", None),
+            self.symbols,
+            getattr(self, "symbols_cond", None),
+        )
+        self._original_symbol_cache = self._symbol_cache
+
+    def _symbolize_variable(self, var):
+        """Symbolize and reduce one variable to joint permutation codes."""
+        return reduce_joint_space(
+            symbolize_series(
+                var,
+                self.embedding_dim,
+                self.step_size,
+                stable=self.stable,
+                to_int=False,
             )
+        )
+
+    @staticmethod
+    def _same_source_refs(cached_refs, current_refs):
+        return len(cached_refs) == len(current_refs) and all(
+            cached is current for cached, current in zip(cached_refs, current_refs)
+        )
+
+    def _symbol_cache_matches(self, cache, include_cond):
+        data_refs, cond_ref = cache[0], cache[1]
+        if not self._same_source_refs(data_refs, self.data):
+            return False
+        if include_cond:
+            return cond_ref is self.cond
+        return True
+
+    def _current_symbols(self, include_cond=False):
+        """Return symbols for the current data/cond, symbolizing only on change.
+
+        The constructor fills the symbol cache once. Normal calculations and
+        local extraction reuse it while the current data and condition array
+        objects are unchanged. Statistical tests replace ``self.data`` with
+        resampled arrays, which invalidates the cache and updates the public
+        ``symbols``/``symbols_cond`` values. Restoring the original sources
+        restores the original cached symbols without re-symbolizing.
+        """
+        if not self._symbol_cache_matches(self._symbol_cache, include_cond):
+            if self._symbol_cache_matches(self._original_symbol_cache, include_cond):
+                self._symbol_cache = self._original_symbol_cache
+                self.symbols = self._symbol_cache[2]
+                if include_cond:
+                    self.symbols_cond = self._symbol_cache[3]
+            else:
+                self.symbols = [self._symbolize_variable(var) for var in self.data]
+                if include_cond:
+                    self.symbols_cond = self._symbolize_variable(self.cond)
+                self._symbol_cache = (
+                    tuple(self.data),
+                    getattr(self, "cond", None),
+                    self.symbols,
+                    getattr(self, "symbols_cond", None),
+                )
+        if include_cond:
+            return self.symbols, self.symbols_cond
+        return self.symbols
+
+    def _test_mi(self, n_tests, method, block_len=None):
+        try:
+            return super()._test_mi(n_tests, method, block_len)
+        finally:
+            self._current_symbols(include_cond=hasattr(self, "symbols_cond"))
 
 
 class OrdinalMIEstimator(BaseOrdinalMIEstimator, MutualInformationEstimator):
@@ -180,7 +230,8 @@ class OrdinalMIEstimator(BaseOrdinalMIEstimator, MutualInformationEstimator):
         if self.embedding_dim == 1:
             return 0.0
 
-        return mutual_information_global(*self.symbols, log_func=self._log_base)
+        symbols = self._current_symbols()
+        return mutual_information_global(*symbols, log_func=self._log_base)
 
     def _extract_local_values(self) -> ndarray[float]:
         """Separately calculate the local values.
@@ -190,7 +241,8 @@ class OrdinalMIEstimator(BaseOrdinalMIEstimator, MutualInformationEstimator):
         ndarray[float]
             The calculated local values of mi.
         """
-        return mutual_information_local(*self.symbols, log_func=self._log_base)
+        symbols = self._current_symbols()
+        return mutual_information_local(*symbols, log_func=self._log_base)
 
 
 class OrdinalCMIEstimator(
@@ -233,9 +285,10 @@ class OrdinalCMIEstimator(
         if self.embedding_dim == 1:
             return 0.0
 
+        symbols, symbols_cond = self._current_symbols(include_cond=True)
         return conditional_mutual_information_global(
-            *self.symbols,
-            cond=self.symbols_cond,
+            *symbols,
+            cond=symbols_cond,
             log_func=self._log_base,
         )
 
@@ -247,6 +300,7 @@ class OrdinalCMIEstimator(
         ndarray[float]
             The calculated local values of cmi.
         """
+        symbols, symbols_cond = self._current_symbols(include_cond=True)
         return conditional_mutual_information_local(
-            *self.symbols, cond=self.symbols_cond, log_func=self._log_base
+            *symbols, cond=symbols_cond, log_func=self._log_base
         )

@@ -10,7 +10,7 @@ on:
       - "pyproject.toml"
       - ".github/workflows/codspeed.yml"
   pull_request:
-    branches: [main]
+    branches: [main, feat/rust-backend]
     paths:
       - "infomeasure/**"
       - "requirements/**"

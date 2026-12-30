@@ -1,6 +1,6 @@
 """Module for the discrete entropy estimator."""
 
-from numpy import sum as np_sum, ndarray
+from numpy import sum as np_sum, ndarray, unique
 
 from ..base import DiscreteHEstimator
 from ...utils.config import logger
@@ -88,8 +88,8 @@ class DiscreteEntropyEstimator(DiscreteHEstimator):
         ndarray[float]
             The calculated local values of entropy.
         """
-        distribution_dict = dict(zip(self.data[0].uniq, self.data[0].probabilities))
-        p_local = [distribution_dict[val] for val in self.data[0].data]
+        _, inverse = unique(self.data[0].data, return_inverse=True)
+        p_local = self.data[0].probabilities[inverse]
         return -self._log_base(p_local)
 
     def _cross_entropy(self) -> float:

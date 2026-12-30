@@ -67,7 +67,7 @@ im.Config.set("statistical_test_method", "permutation_test")  # or "bootstrap", 
 im.Config.get("statistical_test_method")
 ```
 
-For the block bootstrap, `block_len` is a required per-call argument to `statistical_test` (or `effective_val`) and is not stored in `Config`; setting the default method to `"block_bootstrap"` still requires passing `block_len` on every call. For transfer and conditional transfer entropy, blocks are counted in rows of the embedded source history (not raw samples when `step_size > 1`). A `block_len` greater than or equal to the number of rows yields the identity resampling, so the null distribution is degenerate, the test is not meaningful, and `p_value=0.0` with `t_score=nan`.
+For the block bootstrap, `block_len` is a required per-call argument to `statistical_test` (or `effective_val`) and is not stored in `Config`. Setting the default method to `"block_bootstrap"` still requires passing `block_len` on every call. For transfer and conditional transfer entropy, blocks are counted in rows of the embedded source history (not raw samples when `step_size > 1`). A `block_len` greater than or equal to the number of rows yields the identity resampling, so the null distribution is degenerate, the test is not meaningful, and `p_value=0.0` with `t_score=nan`.
 
 ### Default Number of Tests
 

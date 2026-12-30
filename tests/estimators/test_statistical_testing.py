@@ -501,6 +501,9 @@ def test_mi_statistical_test_block_bootstrap(mi_estimator, block_len):
     data_y = data_x + rng.normal(0, 0.5, 60)
     estimator, kwargs = mi_estimator
     estimator = estimator(data_x, data_y, **kwargs)
+    # Cache the observed value first: stochastic estimators recompute a fresh
+    # Python observed value on statistical_test when uncached.
+    estimator.global_val()
     result = estimator.statistical_test(
         5, method="block_bootstrap", block_len=block_len
     )
@@ -531,6 +534,9 @@ def test_te_statistical_test_block_bootstrap(te_estimator, block_len):
     dest = np.roll(source, 1)
     estimator, kwargs = te_estimator
     estimator = estimator(source, dest, **kwargs)
+    # Cache the observed value first: stochastic estimators recompute a fresh
+    # Python observed value on statistical_test when uncached.
+    estimator.global_val()
     result = estimator.statistical_test(
         5, method="block_bootstrap", block_len=block_len
     )
@@ -679,6 +685,38 @@ def test_cte_block_bootstrap_resamples(cte_estimator):
     np.testing.assert_allclose(
         identity.test_values, observed, atol=1e-12, equal_nan=True
     )
+
+
+@pytest.mark.parametrize(
+    "method,block_len",
+    [
+        ("permutation_test", None),
+        ("bootstrap", None),
+        ("block_bootstrap", 4),
+    ],
+)
+def test_cmi_statistical_test_methods(cmi_estimator, method, block_len):
+    """Two-variable CMI statistical tests share the MI resampling path."""
+    rng = np.random.default_rng(42)
+    source = rng.integers(0, 3, 60)
+    dest = np.roll(source, 1)
+    cond = rng.integers(0, 2, 60)
+    estimator, kwargs = cmi_estimator
+    est = estimator(source, dest, cond=cond, **kwargs)
+    observed = est.global_val()
+    original_data = est.data
+    result = est.statistical_test(3, method=method, block_len=block_len)
+    assert est.data is original_data
+    assert result.method == method
+    assert result.n_tests == 3
+    assert result.test_values.shape == (3,)
+    np.testing.assert_allclose(
+        result.observed_value, observed, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        result.null_mean, np.mean(result.test_values), atol=1e-12, equal_nan=True
+    )
+    assert 0 <= result.p_value <= 1
 
 
 @pytest.mark.parametrize("measure", ["mi", "te", "cte"])

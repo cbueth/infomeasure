@@ -60,7 +60,7 @@ def test_validate_block_len_invalid(block_len):
 
 @pytest.mark.parametrize("block_len", [7, 8, 9])
 def test_block_bootstrap_indices_boundary_around_n(block_len):
-    """Block lengths n - 1, n and n + 1 stay valid; n and above are the identity."""
+    """Block lengths n - 1, n and n + 1 stay valid. Lengths n and above are the identity."""
     n = 8
     idx = block_bootstrap_indices(n, block_len, np.random.default_rng(0))
     assert len(idx) == n

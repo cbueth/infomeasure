@@ -39,6 +39,9 @@ T_{X \rightarrow Y \mid Z}(k, l) = \langle t_{X \rightarrow Y}(n + 1, k, l) \ran
 $$
 
 This package also allows the user to calculate the {ref}`Local Values`.
+Conditional transfer entropy also supports {ref}`hypothesis testing` and the
+{ref}`effective_te` (effective CTE) via `effective_val`. The source history is
+resampled while the destination and condition remain fixed.
 
 ## Multidimensional Conditioning
 Only one conditional RV is allowed, a workaround is using joint variables as conditions.

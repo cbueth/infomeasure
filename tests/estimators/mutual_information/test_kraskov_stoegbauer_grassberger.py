@@ -652,3 +652,126 @@ def test_ksg_invalid_id():
     # CMI
     with pytest.raises(ValueError, match="ksg_id must be 1 or 2"):
         KSGCMIEstimator(x, y, cond=x, ksg_id=0)
+
+
+@pytest.mark.parametrize("n_samples", [5, 20])
+def test_ksg_cmi_noise_draws_once_per_array(n_samples):
+    """Test that CMI noise uses one draw per data array and one draw for cond."""
+    data_x = np.arange(n_samples, dtype=float)
+    data_y = data_x[::-1] + 0.5
+    cond = np.linspace(-1.0, 1.0, n_samples)
+
+    est = KSGCMIEstimator(
+        data_x,
+        data_y,
+        cond=cond,
+        k=1,
+        noise_level=1e-3,
+        seed=123,
+    )
+    calls = []
+    base_rng = np.random.default_rng(123)
+
+    class RecordingRng:
+        def normal(self, loc=0.0, scale=1.0, size=None):
+            calls.append(size)
+            return base_rng.normal(loc, scale, size)
+
+    est.rng = RecordingRng()
+    est.result()
+
+    expected_shape = (n_samples, 1)
+    assert calls == [expected_shape, expected_shape, expected_shape]
+
+
+@pytest.mark.parametrize("ksg_id", [1, 2])
+def test_ksg_cmi_seeded_noise_matches_manual_application(ksg_id):
+    """Test that seeded CMI noise matches one manual draw per array in order."""
+    n_samples = 64
+    data_x = np.sin(np.linspace(0, 3, n_samples))
+    data_y = np.cos(np.linspace(0, 4, n_samples))
+    cond = np.linspace(-2, 2, n_samples)
+    seed = 42
+    noise_level = 1e-3
+
+    rng = np.random.default_rng(seed)
+    noisy_x = data_x.reshape(-1, 1) + rng.normal(0, noise_level, (n_samples, 1))
+    noisy_y = data_y.reshape(-1, 1) + rng.normal(0, noise_level, (n_samples, 1))
+    noisy_cond = cond.reshape(-1, 1) + rng.normal(0, noise_level, (n_samples, 1))
+
+    kwargs = {"k": 4, "ksg_id": ksg_id, "minkowski_p": 2, "base": 2}
+    expected_est = KSGCMIEstimator(
+        noisy_x,
+        noisy_y,
+        cond=noisy_cond,
+        noise_level=0,
+        **kwargs,
+    )
+    actual_est = KSGCMIEstimator(
+        data_x,
+        data_y,
+        cond=cond,
+        noise_level=noise_level,
+        seed=seed,
+        **kwargs,
+    )
+
+    np.testing.assert_allclose(
+        actual_est.local_vals(), expected_est.local_vals(), rtol=0, atol=0
+    )
+    assert actual_est.result() == expected_est.result()
+
+
+def test_ksg_cmi_noise_level_zero_unchanged():
+    """Test that noise_level=0 leaves results, seeding, and inputs unchanged."""
+    data_x = np.array([1.0, 1.2, 0.9, 1.1, 1.3])
+    data_y = np.array([1.3, 1.1, 0.9, 1.2, 1.0])
+    cond = np.array([1.0, 0.9, 1.2, 1.3, 1.1])
+    data_x_orig = data_x.copy()
+    data_y_orig = data_y.copy()
+    cond_orig = cond.copy()
+
+    results = [
+        KSGCMIEstimator(
+            data_x,
+            data_y,
+            cond=cond,
+            k=4,
+            ksg_id=1,
+            minkowski_p=1,
+            base="e",
+            noise_level=0,
+            seed=seed,
+        ).result()
+        for seed in (None, 7, 123)
+    ]
+
+    for result in results:
+        assert result == pytest.approx(-0.25)
+    assert results[1] == results[2]
+    np.testing.assert_array_equal(data_x, data_x_orig)
+    np.testing.assert_array_equal(data_y, data_y_orig)
+    np.testing.assert_array_equal(cond, cond_orig)
+
+
+@pytest.mark.parametrize("ksg_id", [1, 2])
+@pytest.mark.parametrize("noise_level", [0, 1e-4])
+def test_ksg_cmi_global_local_consistency(ksg_id, noise_level):
+    """Test CMI global/local parity for both KSG variants with and without noise."""
+    data_x, data_y, cond = generate_autoregressive_series_condition(
+        1, alpha=(0.5, 0.1), beta=0.6, gamma=(0.4, 0.2), length=200
+    )
+    est = KSGCMIEstimator(
+        data_x,
+        data_y,
+        cond=cond,
+        k=4,
+        ksg_id=ksg_id,
+        minkowski_p=inf,
+        base=2,
+        noise_level=noise_level,
+        seed=8,
+    )
+    local_vals = est.local_vals()
+    assert est.result() == pytest.approx(np.mean(local_vals))
+    assert est.global_val() == pytest.approx(np.mean(local_vals))

@@ -8,8 +8,36 @@ saving time and memory by only importing the necessary classes.
 
 from functools import wraps
 
+from numpy import integer as np_integer
+
 from .base import EstimatorType
 from ..utils.config import logger
+
+_ORDINAL_APPROACHES = frozenset({"ordinal", "symbolic", "permutation"})
+
+
+def _is_default_step_size(value) -> bool:
+    """Whether ``step_size`` is an integer-typed default value of 1."""
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return value == 1
+    return isinstance(value, np_integer) and int(value) == 1
+
+
+def _step_size_kwargs(approach, step_size) -> dict:
+    """Forward ``step_size`` only to estimators that accept it (ordinal family).
+
+    Non-ordinal entropy/MI/CMI estimators historically ignore the extra
+    ``step_size`` keyword in :func:`estimator`; preserve that behavior and avoid
+    forwarding default-like values.
+    """
+    if not isinstance(approach, str) or approach.lower() not in _ORDINAL_APPROACHES:
+        return {}
+    if _is_default_step_size(step_size):
+        return {}
+    return {"step_size": step_size}
+
 
 entropy_estimators = {
     "ansb": "infomeasure.estimators.entropy.ansb.AnsbEntropyEstimator",
@@ -717,7 +745,11 @@ def estimator(
                 "For cross-entropy, pass two separate RVs, e.g., estimator(p, q)."
             )
         EstimatorClass = _get_estimator(entropy_estimators, approach)
-        return EstimatorClass(*data, **kwargs)
+        return EstimatorClass(
+            *data,
+            **_step_size_kwargs(approach, step_size),
+            **kwargs,
+        )
     elif measure_comp in [
         "mutual_information",
         "mi",
@@ -739,13 +771,26 @@ def estimator(
             EstimatorClass = _get_estimator(
                 entropy_estimators, mi_entropy_map[approach]
             )
-            return EstimatorClass(data[0], **kwargs)
+            return EstimatorClass(
+                data[0],
+                **_step_size_kwargs(approach, step_size),
+                **kwargs,
+            )
         if cond is not None:
             EstimatorClass = _get_estimator(cmi_estimators, approach)
-            return EstimatorClass(*data, cond=cond, **kwargs)
+            return EstimatorClass(
+                *data,
+                cond=cond,
+                **_step_size_kwargs(approach, step_size),
+                **kwargs,
+            )
         else:
             EstimatorClass = _get_estimator(mi_estimators, approach)
-            return EstimatorClass(*data, **kwargs)
+            return EstimatorClass(
+                *data,
+                **_step_size_kwargs(approach, step_size),
+                **kwargs,
+            )
     elif measure_comp in [
         "transfer_entropy",
         "te",

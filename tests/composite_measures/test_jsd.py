@@ -1,13 +1,47 @@
 """Tests for the Jensen-Shannon Divergence (JSD) module."""
 
+import warnings
+
+import numpy as np
 import pytest
+from numpy.testing import assert_allclose
 
 import infomeasure as im
+from infomeasure.backends import common
+from infomeasure.utils.exceptions import UnsupportedBackendOperationError
 from tests.conftest import (
     generate_autoregressive_series,
     generate_autoregressive_series_condition,
     discrete_random_variables,
     discrete_random_variables_condition,
+)
+
+DISCRETE_P = np.array([0, 0, 0, 1, 1, 2, 2, 2, 2], dtype=np.int64)
+DISCRETE_Q = np.array([0, 1, 1, 1, 2, 2, 3], dtype=np.int64)
+DISCRETE_R = np.array([2, 2, 3, 3, 3, 4], dtype=np.int64)
+DISCRETE_S = np.array([0, 1, 1, 4, 4, 4, 5], dtype=np.int64)
+SUPPORTED_DISCRETE_CASES = (
+    ("discrete", {}),
+    ("bayes", {"alpha": "jeffrey"}),
+    ("shrink", {}),
+    ("js", {}),
+)
+UNSUPPORTED_APPROACHES = (
+    "renyi",
+    "tsallis",
+    "kl",
+    "metric",
+    "miller_madow",
+    "mm",
+    "grassberger",
+    "zhang",
+    "bonachela",
+    "chao_shen",
+    "cs",
+    "chao_wang_jost",
+    "cwj",
+    "ansb",
+    "nsb",
 )
 
 
@@ -162,3 +196,204 @@ def test_jsd_unsupported_approach(approach):
     """Test the Jensen-Shannon Divergence (JSD) estimator with unsupported approach."""
     with pytest.raises(ValueError):
         im.jsd([1, 2, 3], [4, 5, 6], approach=approach)
+
+
+@pytest.mark.parametrize(
+    "approach,kwargs",
+    [
+        ("discrete", {}),
+        ("bayes", {"alpha": "jeffrey"}),
+        ("shrink", {}),
+        ("js", {}),
+        ("kernel", {"bandwidth": 0.5, "kernel": "gaussian"}),
+        ("ordinal", {"embedding_dim": 2}),
+        ("symbolic", {"embedding_dim": 2}),
+        ("permutation", {"embedding_dim": 2}),
+    ],
+)
+def test_jsd_zero_inputs_raises_value_error(approach, kwargs):
+    """A supported approach requires at least one dataset."""
+    with pytest.raises(
+        ValueError, match="Jensen-Shannon divergence requires at least one dataset"
+    ):
+        im.jsd(approach=approach, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "approach,kwargs,match",
+    [
+        (None, {}, "The approach must be specified"),
+        ("unknown", {}, "Unknown estimator"),
+        ("renyi", {}, "not supported for the RenyiEntropyEstimator"),
+        ("tsallis", {}, "not supported for the TsallisEntropyEstimator"),
+        ("kl", {}, "not supported for the KozachenkoLeonenkoEntropyEstimator"),
+        ("miller_madow", {}, "The approach miller_madow is not supported"),
+        ("zhang", {}, "The approach zhang is not supported"),
+    ],
+)
+def test_jsd_zero_inputs_preserves_approach_error_precedence(approach, kwargs, match):
+    """Approach validation precedes the missing-dataset error."""
+    with pytest.raises(ValueError, match=match):
+        im.jsd(approach=approach, **kwargs)
+
+
+@pytest.mark.parametrize("approach,kwargs", SUPPORTED_DISCRETE_CASES)
+@pytest.mark.parametrize("base", ["e", 2, 2.5, 10])
+def test_jsd_one_input_is_zero_after_validation(approach, kwargs, base):
+    """A single valid discrete dataset still validates and returns zero."""
+    assert im.jsd(DISCRETE_P, approach=approach, base=base, **kwargs) == 0.0
+
+
+@pytest.mark.parametrize("approach,kwargs", SUPPORTED_DISCRETE_CASES)
+def test_jsd_one_input_still_validates_parameters_and_data(approach, kwargs):
+    """One input does not bypass estimator or parameter validation."""
+    with pytest.raises(ValueError, match="Logarithm base must be positive"):
+        im.jsd(DISCRETE_P, approach=approach, base=-2, **kwargs)
+    with pytest.raises(ValueError, match="must not be empty"):
+        im.jsd(np.array([], dtype=np.int64), approach=approach, **kwargs)
+    with pytest.raises(ValueError, match="1D or 2D"):
+        im.jsd(np.zeros((2, 2, 2), dtype=np.int64), approach=approach, **kwargs)
+
+
+def test_jsd_one_input_bayes_validates_alpha():
+    """Bayes one-input JSD validates alpha before returning zero."""
+    with pytest.raises(ValueError, match="Concentration parameter"):
+        im.jsd(DISCRETE_P, approach="bayes", alpha="bogus")
+    with pytest.raises(ValueError, match="Concentration parameter"):
+        im.jsd(DISCRETE_P, approach="bayes", alpha="MIN-MAX")
+
+
+@pytest.mark.parametrize("approach", UNSUPPORTED_APPROACHES)
+@pytest.mark.parametrize("selected_backend", ["python", "auto", "rust"])
+def test_jsd_unsupported_approach_keeps_value_error(approach, selected_backend):
+    """Unsupported entropy approaches remain Python ValueError rejections."""
+    with im.backend(selected_backend), pytest.raises(ValueError):
+        im.jsd(DISCRETE_P, DISCRETE_Q, approach=approach)
+    with im.backend(selected_backend), pytest.raises(ValueError):
+        im.jsd(approach=approach)
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        (DISCRETE_P, DISCRETE_Q),
+        (DISCRETE_P, DISCRETE_P),
+        (np.array([5, 5, 5, 5], dtype=np.int64), np.array([7, 7, 7], dtype=np.int64)),
+        (np.array([3], dtype=np.int64), np.array([4], dtype=np.int64)),
+        (DISCRETE_P, DISCRETE_Q, DISCRETE_R),
+        (DISCRETE_P, DISCRETE_Q, DISCRETE_R, DISCRETE_S),
+        (
+            np.array([[1, 2], [2, 3], [1, 2], [3, 4]], dtype=np.int64),
+            np.array([[1, 2], [3, 4], [3, 4]], dtype=np.int64),
+        ),
+        (
+            np.array([[1, 2], [2, 3], [1, 2]], dtype=np.int64),
+            np.array([0, 1, 0], dtype=np.int64),
+        ),
+    ],
+    ids=[
+        "pair",
+        "identical",
+        "single-label",
+        "one-sample",
+        "triple",
+        "quadruple",
+        "joint-2d",
+        "mixed-1d-2d",
+    ],
+)
+@pytest.mark.parametrize("approach,kwargs", SUPPORTED_DISCRETE_CASES)
+def test_jsd_discrete_edge_cases_match_python(data, approach, kwargs):
+    """Composite edge cases preserve Python reference values."""
+    with warnings.catch_warnings(), im.backend("python"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        expected = im.jsd(*data, approach=approach, **kwargs)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        actual = im.jsd(*data, approach=approach, **kwargs)
+    assert_allclose(actual, expected, equal_nan=True, atol=1e-12)
+
+
+@pytest.mark.parametrize("approach,kwargs", SUPPORTED_DISCRETE_CASES)
+@pytest.mark.parametrize("base", [0, 1, 2, 2.5, 10, float("nan"), float("inf")])
+def test_jsd_discrete_base_behavior_matches_python(approach, kwargs, base):
+    """Native-supported and fallback bases preserve Python behavior."""
+    with warnings.catch_warnings(), im.backend("python"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        expected = im.jsd(
+            DISCRETE_P, DISCRETE_Q, approach=approach, base=base, **kwargs
+        )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        actual = im.jsd(DISCRETE_P, DISCRETE_Q, approach=approach, base=base, **kwargs)
+    assert_allclose(actual, expected, equal_nan=True)
+
+
+@pytest.mark.parametrize("approach,kwargs", SUPPORTED_DISCRETE_CASES)
+def test_jsd_discrete_negative_base_raises(approach, kwargs):
+    """Negative bases preserve the Python ValueError message."""
+    with (
+        warnings.catch_warnings(),
+        pytest.raises(ValueError, match="Logarithm base must be positive"),
+    ):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        im.jsd(DISCRETE_P, DISCRETE_Q, approach=approach, base=-2, **kwargs)
+
+
+@pytest.mark.parametrize("approach,kwargs", SUPPORTED_DISCRETE_CASES)
+@pytest.mark.parametrize("base", [2, 10, 2.5])
+def test_jsd_discrete_base_scales_from_nats(approach, kwargs, base):
+    """Base scaling matches the natural-log reference."""
+    with warnings.catch_warnings(), im.backend("python"):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        expected = im.jsd(
+            DISCRETE_P, DISCRETE_Q, approach=approach, base=base, **kwargs
+        )
+    actual = im.jsd(DISCRETE_P, DISCRETE_Q, approach=approach, base=base, **kwargs)
+    assert_allclose(actual, expected)
+
+
+@pytest.mark.parametrize("approach,kwargs", SUPPORTED_DISCRETE_CASES)
+@pytest.mark.parametrize("extra_kwargs", [{"weights": [1, 1]}, {"normalize": True}])
+def test_jsd_discrete_rejects_weights_and_normalize(approach, kwargs, extra_kwargs):
+    """No public weights or normalize keyword API is added."""
+    with pytest.raises(TypeError):
+        im.jsd(DISCRETE_P, DISCRETE_Q, approach=approach, **kwargs, **extra_kwargs)
+
+
+def test_jsd_ordinal_one_input_is_zero_with_validation():
+    """Ordinal one-input JSD preserves zero result and constructor validation."""
+    data = np.array([1.0, 2.0, 3.0, 2.0, 1.0], dtype=np.float64)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        assert im.jsd(data, approach="ordinal", embedding_dim=2) == 0.0
+    with pytest.raises(ValueError, match="embedding_dim"):
+        im.jsd(data, approach="ordinal", embedding_dim=0)
+
+
+@pytest.mark.parametrize("base", [0, 1, float("nan")])
+def test_jsd_discrete_unsupported_base_auto_falls_back(base):
+    """Bases unsupported natively still match the Python path under auto."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        with im.backend("python"):
+            expected = im.jsd(DISCRETE_P, DISCRETE_Q, approach="discrete", base=base)
+        actual = im.jsd(DISCRETE_P, DISCRETE_Q, approach="discrete", base=base)
+    assert_allclose(actual, expected, equal_nan=True)
+
+
+@pytest.mark.parametrize("base", [0, 1, -2, float("nan"), float("inf")])
+def test_jsd_discrete_unsupported_base_rust_raises_before_native(monkeypatch, base):
+    """Explicit Rust rejects unsupported bases without loading native code."""
+    monkeypatch.setattr(
+        common,
+        "load_native",
+        lambda: pytest.fail("unsupported base must not load native"),
+    )
+    with (
+        warnings.catch_warnings(),
+        im.backend("rust"),
+        pytest.raises(UnsupportedBackendOperationError, match="positive base"),
+    ):
+        warnings.simplefilter("ignore", RuntimeWarning)
+        im.jsd(DISCRETE_P, DISCRETE_Q, approach="discrete", base=base)

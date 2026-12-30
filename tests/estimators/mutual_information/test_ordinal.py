@@ -2,10 +2,12 @@
 
 from datetime import datetime
 
+import numpy as np
 import pytest
 from numpy import ndarray, asarray
 
 from infomeasure.estimators.entropy import OrdinalEntropyEstimator
+from infomeasure.estimators.mutual_information import ordinal as ordinal_mi_module
 from tests.conftest import (
     generate_autoregressive_series,
     generate_autoregressive_series_condition,
@@ -327,3 +329,159 @@ def test_ordinal_cmi_type_incomparable(data, cond, embedding_dim):
     ):
         est = OrdinalCMIEstimator(*data, cond=cond, embedding_dim=embedding_dim)
         est.result()
+
+
+@pytest.mark.parametrize("method", ["permutation_test", "bootstrap"])
+@pytest.mark.parametrize("kind", ["mi", "cmi"])
+def test_ordinal_mi_cmi_statistical_test_non_degenerate(kind, method):
+    """Ordinal statistical tests re-symbolize resampled data into varying surrogates."""
+    data_x, data_y, cond = generate_autoregressive_series_condition(
+        1, alpha=(0.5, 0.1), beta=0.6, gamma=(0.4, 0.2), length=200
+    )
+    if kind == "mi":
+        est = OrdinalMIEstimator(data_x, data_y, embedding_dim=3, base=2, seed=8)
+    else:
+        est = OrdinalCMIEstimator(
+            data_x, data_y, cond=cond, embedding_dim=3, base=2, seed=8
+        )
+    original_data = est.data
+    original_symbols = est.symbols
+    result = est.statistical_test(n_tests=10, method=method)
+    assert est.data is original_data
+    assert est.symbols is original_symbols
+    assert result.test_values.shape == (10,)
+    assert np.ptp(result.test_values) > 0
+    assert not np.allclose(result.test_values, result.observed_value)
+    assert 0 <= result.p_value <= 1
+
+
+def test_ordinal_mi_reuses_cached_symbols(monkeypatch):
+    """Constructor symbolization is reused by result, local and repeated calls."""
+    data_x, data_y, _ = generate_autoregressive_series_condition(
+        1, alpha=(0.5, 0.1), beta=0.6, gamma=(0.4, 0.2), length=200
+    )
+    original_symbolize = ordinal_mi_module.symbolize_series
+    calls = []
+
+    def counting_symbolize(*args, **kwargs):
+        calls.append(1)
+        return original_symbolize(*args, **kwargs)
+
+    monkeypatch.setattr(ordinal_mi_module, "symbolize_series", counting_symbolize)
+    estimator = OrdinalMIEstimator(data_x, data_y, embedding_dim=3, base=2, stable=True)
+    assert len(calls) == 2
+    value = estimator.result()
+    local = estimator.local_vals()
+    assert local.shape == (len(data_x) - 2,)
+    assert estimator.result() == pytest.approx(value)
+    assert len(calls) == 2
+
+
+def test_ordinal_cmi_reuses_cached_symbols(monkeypatch):
+    """CMI constructor symbolization is reused by result, local and repeated calls."""
+    data_x, data_y, cond = generate_autoregressive_series_condition(
+        1, alpha=(0.5, 0.1), beta=0.6, gamma=(0.4, 0.2), length=200
+    )
+    original_symbolize = ordinal_mi_module.symbolize_series
+    calls = []
+
+    def counting_symbolize(*args, **kwargs):
+        calls.append(1)
+        return original_symbolize(*args, **kwargs)
+
+    monkeypatch.setattr(ordinal_mi_module, "symbolize_series", counting_symbolize)
+    estimator = OrdinalCMIEstimator(
+        data_x, data_y, cond=cond, embedding_dim=3, base=2, stable=True
+    )
+    assert len(calls) == 3
+    value = estimator.result()
+    local = estimator.local_vals()
+    assert local.shape == (len(data_x) - 2,)
+    assert estimator.result() == pytest.approx(value)
+    assert len(calls) == 3
+
+
+def test_ordinal_mi_resampled_data_recomputes_and_restores_cache(monkeypatch):
+    """Replacing data recomputes symbols and restoring reuses original symbols."""
+    data_x, data_y, _ = generate_autoregressive_series_condition(
+        1, alpha=(0.5, 0.1), beta=0.6, gamma=(0.4, 0.2), length=200
+    )
+    original_symbolize = ordinal_mi_module.symbolize_series
+    calls = []
+
+    def counting_symbolize(*args, **kwargs):
+        calls.append(1)
+        return original_symbolize(*args, **kwargs)
+
+    monkeypatch.setattr(ordinal_mi_module, "symbolize_series", counting_symbolize)
+    estimator = OrdinalMIEstimator(data_x, data_y, embedding_dim=3, base=2, stable=True)
+    original_data = estimator.data
+    original_symbols = estimator.symbols
+    original_value = estimator.result()
+    assert len(calls) == 2
+
+    rng = np.random.default_rng(7)
+    estimator.data = (rng.permutation(data_x), original_data[1])
+    surrogate_value = estimator._calculate()
+    assert surrogate_value != pytest.approx(original_value)
+    assert estimator.symbols is not original_symbols
+    assert not np.array_equal(estimator.symbols[0], original_symbols[0], equal_nan=True)
+    assert len(calls) == 4
+
+    estimator.data = original_data
+    restored_value = estimator._calculate()
+    assert restored_value == pytest.approx(original_value)
+    assert estimator.symbols is original_symbols
+    assert len(calls) == 4
+
+
+def test_ordinal_cmi_resampled_sources_recompute_and_restore_cache(monkeypatch):
+    """CMI data and condition replacements recompute and restore cached symbols."""
+    data_x, data_y, cond = generate_autoregressive_series_condition(
+        1, alpha=(0.5, 0.1), beta=0.6, gamma=(0.4, 0.2), length=200
+    )
+    original_symbolize = ordinal_mi_module.symbolize_series
+    calls = []
+
+    def counting_symbolize(*args, **kwargs):
+        calls.append(1)
+        return original_symbolize(*args, **kwargs)
+
+    monkeypatch.setattr(ordinal_mi_module, "symbolize_series", counting_symbolize)
+    estimator = OrdinalCMIEstimator(
+        data_x, data_y, cond=cond, embedding_dim=3, base=2, stable=True
+    )
+    original_data = estimator.data
+    original_cond = estimator.cond
+    original_symbols = estimator.symbols
+    original_symbols_cond = estimator.symbols_cond
+    original_value = estimator.result()
+    assert len(calls) == 3
+
+    rng = np.random.default_rng(11)
+    estimator.data = (rng.permutation(data_x), original_data[1])
+    surrogate_value = estimator._calculate()
+    assert surrogate_value != pytest.approx(original_value)
+    assert estimator.symbols is not original_symbols
+    assert estimator.symbols_cond is not original_symbols_cond
+    assert len(calls) == 6
+
+    estimator.data = original_data
+    restored_value = estimator._calculate()
+    assert restored_value == pytest.approx(original_value)
+    assert estimator.symbols is original_symbols
+    assert estimator.symbols_cond is original_symbols_cond
+    assert len(calls) == 6
+
+    estimator.cond = rng.permutation(cond)
+    assert estimator._calculate() != pytest.approx(original_value)
+    assert estimator.symbols_cond is not original_symbols_cond
+    assert not np.array_equal(estimator.symbols_cond, original_symbols_cond)
+    assert len(calls) == 9
+
+    estimator.cond = original_cond
+    restored_cond_value = estimator._calculate()
+    assert restored_cond_value == pytest.approx(original_value)
+    assert estimator.symbols is original_symbols
+    assert estimator.symbols_cond is original_symbols_cond
+    assert len(calls) == 9

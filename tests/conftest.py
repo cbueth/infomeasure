@@ -387,6 +387,17 @@ HAVE_LOCAL_VALS = [
 FILTER_WARNINGS = ["ansb", "chao_wang_jost", "shrink"]
 
 
+def pytest_addoption(parser):
+    """Add test-only selection of the estimator backend."""
+    parser.addoption(
+        "--backend",
+        action="store",
+        default=None,
+        choices=("python", "auto", "rust"),
+        help="Set infomeasure's backend policy before each test.",
+    )
+
+
 @pytest.fixture(
     scope="function",
 )
@@ -399,6 +410,21 @@ def default_rng():
 def activate_debug_logging():
     """Activate debug logging for all tests."""
     Config.set_log_level("DEBUG")
+
+
+@pytest.fixture(autouse=True)
+def select_test_backend(request):
+    """Apply the optional test-only backend policy before each test."""
+    backend = request.config.getoption("--backend")
+    if backend is None:
+        yield
+        return
+    previous = Config.get("backend")
+    Config.set("backend", backend)
+    try:
+        yield
+    finally:
+        Config.set("backend", previous)
 
 
 @pytest.fixture(

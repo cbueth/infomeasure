@@ -1,7 +1,7 @@
 """Module for the Kozachenko-Leonenko entropy estimator."""
 
 from numpy import column_stack, sum as np_sum, nan, isnan
-from numpy import inf, log, issubdtype, integer
+from numpy import inf, log, issubdtype, integer, ndarray
 from scipy.spatial import KDTree
 from scipy.special import digamma
 
@@ -12,6 +12,40 @@ from ..utils.unit_ball_volume import unit_ball_volume
 from ... import Config
 from ...utils.types import LogBaseType
 
+_MISSING_DATA = object()
+
+
+def _ndarray_metadata_key(value):
+    return (
+        int(value.ctypes.data),
+        value.shape,
+        value.strides,
+        value.dtype,
+    )
+
+
+def _snapshot_raw_lookup(snapshot, raw):
+    """Map every snapshot ndarray view metadata key to its raw descriptor."""
+    lookup = {}
+
+    def visit(snapshot_item, raw_item):
+        if isinstance(snapshot_item, ndarray):
+            if isinstance(raw_item, ndarray):
+                lookup[_ndarray_metadata_key(snapshot_item)] = raw_item
+            return
+        if isinstance(snapshot_item, (tuple, list)):
+            raw_items = raw_item if isinstance(raw_item, (tuple, list)) else ()
+            for index, item in enumerate(snapshot_item):
+                if index < len(raw_items):
+                    visit(item, raw_items[index])
+
+    if isinstance(snapshot, (tuple, list)):
+        raw_items = raw if isinstance(raw, (tuple, list)) else ()
+        for index, item in enumerate(snapshot):
+            if index < len(raw_items):
+                visit(item, raw_items[index])
+    return lookup
+
 
 class KozachenkoLeonenkoEntropyEstimator(RandomGeneratorMixin, EntropyEstimator):
     r"""Kozachenko-Leonenko entropy estimator for continuous data.
@@ -20,6 +54,8 @@ class KozachenkoLeonenkoEntropyEstimator(RandomGeneratorMixin, EntropyEstimator)
     data using nearest neighbor distances. The estimator is based on the method
     from :cite:p:`kozachenko1987sample` and follows the implementation approach
     described in :cite:p:`miKSG2004`.
+
+    For a sample of size :math:`N` in :math:`d` dimensions, the entropy is
 
     .. math::
 
@@ -30,6 +66,28 @@ class KozachenkoLeonenkoEntropyEstimator(RandomGeneratorMixin, EntropyEstimator)
     :math:`c_d` is the volume of the :math:`d`-dimensional unit ball for the chosen
     Minkowski norm, and :math:`\rho_{k,i}` is the distance to the :math:`k`-th nearest
     neighbor of point :math:`i`.
+
+    For cross-entropy between query samples :math:`P` of size :math:`N` and
+    reference samples :math:`Q` of size :math:`M`, the estimate is
+
+    .. math::
+
+        \hat{H}_Q(P) = -\psi(k) + \psi(M) + \log(c_d) + \frac{d}{N} \sum_{i=1}^{N} \log(2\check{\rho}_{k,i})
+
+    where :math:`\check{\rho}_{k,i}` is the distance from the :math:`i`-th query
+    sample to its :math:`k`-th nearest neighbor in the reference sample. The
+    distance term is averaged over the :math:`N` query samples while the reference
+    sample size :math:`M` enters only the digamma finite-sample bias correction
+    :math:`\psi(M)`, and the dimensionality :math:`d` determines the unit-ball
+    term :math:`\log(c_d)`. Only strictly positive distances enter the sum.
+    This normalization follows the nearest-neighbor estimator of Leonenko,
+    Pronzato and Savani (2006, 2008)
+    :cite:p:`leonenkoEstimationEntropiesDivergences2006,leonenkoClassRenyiInformation2008`,
+    the multidimensional cross-entropy implementation of Álvarez Chaves et al.
+    (2024) :cite:p:`alvarezChavesAccurateEstimationInformation2024`, and the
+    digamma finite-sample bias convention of Çadırcı and Singull (2026)
+    :cite:p:`cadirciNewEstimatorKullback2026`. If either sample is empty, the
+    cross-entropy estimate is ``nan``.
 
     This estimator is particularly suitable for continuous multivariate data and
     provides asymptotically unbiased estimates of differential entropy. The method
@@ -161,13 +219,90 @@ class KozachenkoLeonenkoEntropyEstimator(RandomGeneratorMixin, EntropyEstimator)
                 f"but got {minkowski_p}."
             )
         super().__init__(*data, base=base)
-        self.data = tuple(assure_2d_data(var) for var in self.data)
+        raw_data = self.data
+        # Capture raw inputs before eager 2D view conversion so native adapters
+        # can describe strided 1D views without copying values.
+        self._native_raw_data = raw_data
+        self.data = tuple(assure_2d_data(var) for var in raw_data)
+        self._native_data_snapshot = self.data
         self.k = k
         if ksg_id not in {1, 2}:
             raise ValueError(f"ksg_id must be 1 or 2, but got {ksg_id}.")
         self.ksg_id = ksg_id
         self.noise_level = noise_level
         self.minkowski_p = minkowski_p
+
+    def _native_raw_inputs(self):
+        """Raw observation arrays for zero-copy native KL adapters.
+
+        Public ``self.data`` keeps normal attribute semantics. Construction
+        snapshots raw inputs before eager 2D view conversion. A metadata
+        lookup over all snapshot elements and joint components maps any
+        current ndarray matching a snapshot view (including slice/``view()``
+        wrappers, reordered, duplicated, or arity-changed snapshot views) to
+        its original raw descriptor regardless of position. Other ndarrays are
+        accepted only as new 2D-assured assignments for the current context.
+
+        Simple/joint data requires one 2D ndarray or a non-empty tuple of 2D
+        ndarrays. Cross-entropy requires two top-level 2D ndarrays. Bare
+        arrays, tuple/list cross variables, list-valued joint variables,
+        unassured 1D variables, invalid lengths and missing attributes return
+        ``None`` so the shared protocol falls back to Python under ``auto``
+        and raises an unsupported error under explicit Rust. Snapshot-mapped
+        original elements keep their raw descriptors even for shapes that the
+        descriptors reject deterministically.
+        """
+        current = getattr(self, "data", _MISSING_DATA)
+        if current is _MISSING_DATA or current is None:
+            return None
+        if not isinstance(current, (tuple, list)):
+            return None
+        length = len(current)
+        if length not in (1, 2):
+            return None
+        snapshot = getattr(self, "_native_data_snapshot", None)
+        raw = getattr(self, "_native_raw_data", None)
+        lookup = _snapshot_raw_lookup(snapshot, raw)
+        if length == 1:
+            value = current[0]
+            if isinstance(value, ndarray):
+                raw_value = lookup.get(_ndarray_metadata_key(value), _MISSING_DATA)
+                if raw_value is not _MISSING_DATA:
+                    return (raw_value,)
+                if value.ndim == 2:
+                    return (value,)
+                return None
+            if isinstance(value, tuple):
+                if not value:
+                    return (value,)
+                mapped_components = []
+                for component in value:
+                    if isinstance(component, ndarray):
+                        raw_component = lookup.get(
+                            _ndarray_metadata_key(component), _MISSING_DATA
+                        )
+                        if raw_component is not _MISSING_DATA:
+                            mapped_components.append(raw_component)
+                            continue
+                        if component.ndim == 2:
+                            mapped_components.append(component)
+                            continue
+                    return None
+                return (tuple(mapped_components),)
+            return None
+        mapped = []
+        for value in current:
+            if not isinstance(value, ndarray):
+                return None
+            raw_value = lookup.get(_ndarray_metadata_key(value), _MISSING_DATA)
+            if raw_value is not _MISSING_DATA:
+                mapped.append(raw_value)
+                continue
+            if value.ndim == 2:
+                mapped.append(value)
+                continue
+            return None
+        return tuple(mapped)
 
     def _simple_entropy(self):
         """Calculate the entropy of the data.
@@ -231,6 +366,12 @@ class KozachenkoLeonenkoEntropyEstimator(RandomGeneratorMixin, EntropyEstimator)
             The calculated cross-entropy.
         """
 
+        # Sizes of the query sample P and reference sample Q
+        N = self.data[0].shape[0]
+        M = self.data[1].shape[0]
+        if N == 0 or M == 0:
+            return nan
+
         # Copy the data to avoid modifying the original
         data_noisy_p = self.data[0].astype(float).copy()
         data_noisy_q = self.data[1].astype(float).copy()
@@ -249,7 +390,6 @@ class KozachenkoLeonenkoEntropyEstimator(RandomGeneratorMixin, EntropyEstimator)
             distances = distances[:, -1]
 
         # Constants for the entropy formula
-        M = self.data[1].shape[0]
         d = self.data[1].shape[1]
         # Volume of the d-dimensional unit ball for maximum norm
         c_d = unit_ball_volume(d, r=1 / 2, p=self.minkowski_p)
@@ -263,7 +403,7 @@ class KozachenkoLeonenkoEntropyEstimator(RandomGeneratorMixin, EntropyEstimator)
             -psi_k
             + digamma(M)
             + log(c_d)
-            + d * np_sum(log(2 * distances[distances > 0])) / M
+            + d * np_sum(log(2 * distances[distances > 0])) / N
         )
         # return in desired base
         return hx / log(self.base) if self.base != "e" else hx

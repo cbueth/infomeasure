@@ -1,0 +1,3 @@
+include setup.py
+recursive-include rust *.toml *.lock *.rs
+prune rust/target

@@ -8,6 +8,7 @@ from ..base import (
     TransferEntropyEstimator,
     ConditionalTransferEntropyEstimator,
 )
+from ..utils.array import capture_transfer_inputs, current_native_input
 
 from ..entropy.tsallis import TsallisEntropyEstimator
 from ... import Config
@@ -141,6 +142,34 @@ class BaseTsallisTEEstimator(ABC):
         self.k = k
         self.q = q
         self.noise_level = noise_level
+        capture_transfer_inputs(self, include_cond=cond is not None)
+
+    def _native_source_input(self):
+        """Raw source array for zero-copy native transfer entropy adapters."""
+        return current_native_input(
+            self,
+            "source",
+            "_native_source_snapshot",
+            "_native_raw_source",
+        )
+
+    def _native_dest_input(self):
+        """Raw destination array for zero-copy native transfer entropy adapters."""
+        return current_native_input(
+            self,
+            "dest",
+            "_native_dest_snapshot",
+            "_native_raw_dest",
+        )
+
+    def _native_cond_input(self):
+        """Raw conditional array for zero-copy native CTE adapters."""
+        return current_native_input(
+            self,
+            "cond",
+            "_native_cond_snapshot",
+            "_native_raw_cond",
+        )
 
 
 class TsallisTEEstimator(BaseTsallisTEEstimator, TransferEntropyEstimator):

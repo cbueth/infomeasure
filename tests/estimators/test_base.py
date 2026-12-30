@@ -184,6 +184,16 @@ def test_cmi_faulty_offset():
         FaultyCMI([1, 2], [3, 4], cond=[5, 6], offset=1)
 
 
+@pytest.mark.parametrize("data", [(), (array([1, 2]),)])
+def test_cmi_faulty_too_few_data(data):
+    """Test conditional mutual information requires at least two data arrays."""
+    with pytest.raises(
+        ValueError,
+        match="At least two data arrays are required for CMI estimation.",
+    ):
+        FaultyCMI(*data, cond=array([5, 6]))
+
+
 @pytest.mark.parametrize(
     "data, cond",
     [

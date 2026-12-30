@@ -58,6 +58,29 @@ This package supports two types of kernel functions:
 Kernel estimation is model-free but depends on the Kernel-width parameter $(r)$. A small $(r)$ can lead to under-sampling, while a large $(r)$ may over-smooth the data, obscuring details.
 ```
 
+### Degenerate inputs and errors
+
+The Python reference implements the following kernel validation policy:
+
+- Data arrays must be non-empty. Empty data raises a `ValueError` with
+  "kernel estimator requires non-empty data".
+- Query points must be non-empty. Evaluating at zero points (for example an
+  empty cross-entropy source array) raises a `ValueError` with
+  "query points must not be empty". A single query point remains a 1D density
+  array of length one and is supported.
+- The box kernel supports a single data sample and evaluates its density as
+  $1 / r^d$. For a 1D sample with bandwidth $1$, the estimated entropy is $0$.
+- The Gaussian kernel requires at least two samples. Fewer raises a `ValueError`
+  with "Gaussian kernel requires at least 2 samples, got N".
+- The Gaussian covariance must have effective rank at least one: univariate
+  variance and multivariate eigenvalues must exceed the `eigen_threshold`
+  (default `1e-10`). Constant or near-constant data raises a `ValueError` with
+  "Gaussian covariance has effective rank zero (all eigenvalues <= 1e-10),
+  data are constant or degenerate" (the threshold in the message reflects a
+  custom `eigen_threshold`). Rank-deficient but non-constant data is projected
+  onto its retained principal components as before. Native kernel adapters
+  should follow the same policy when introduced.
+
 For demonstration, we generate a dataset of normally distributed values with mean $0$ and standard deviation $1$.
 We then calculate the entropy using the box kernel with a bandwidth of $0.5$.
 The analytical expected values can be calculated with
