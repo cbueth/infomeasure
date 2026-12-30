@@ -763,6 +763,7 @@ class FakeLazyNative(_FakeNativeBase):
         self.kernel_global_calls = 0
         self.kernel_local_calls = 0
         self.kernel_cross_global_calls = 0
+        self.kernel_call_rows = []
         self.kernel_args = None
         self.kernel_mi_global_calls = 0
         self.kernel_mi_local_calls = 0
@@ -2602,6 +2603,8 @@ class FakeLazyNative(_FakeNativeBase):
     ):
         self.kernel_global_calls += 1
         self.kernel_args = (bandwidth, kernel, workers, force_cpu)
+        rows = self._group_rows(data)
+        self.kernel_call_rows.append(len(rows))
         local = self._kernel_local_nats(self._kernel_matrix(data), bandwidth, kernel)
         return float(sum(local) / len(local))
 

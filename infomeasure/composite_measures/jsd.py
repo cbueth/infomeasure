@@ -4,6 +4,7 @@ from numpy import sum as np_sum, concatenate, ndarray
 
 from ..backends import backend, resolve_backend
 from ..backends.discrete_jsd import prepare_discrete_jsd
+from ..backends.kernel_jsd import prepare_kernel_jsd
 from ..estimators.entropy import (
     RenyiEntropyEstimator,
     TsallisEntropyEstimator,
@@ -81,8 +82,8 @@ def jensen_shannon_divergence(*data, approach: str | None = None, **kwargs):
     ValueError
         If no dataset is provided.
     UnsupportedBackendOperationError
-        If explicit Rust selection does not support the discrete approach,
-        base, parameters or descriptor input.
+        If explicit Rust selection does not support the approach, base,
+        parameters or descriptor input.
     """
     if approach is None:
         raise ValueError("The approach must be specified.")
@@ -142,11 +143,28 @@ def jensen_shannon_divergence(*data, approach: str | None = None, **kwargs):
         return prepared.execute()
     if issubclass(estimator_class, KernelEntropyEstimator):
         # The mixture distribution is the union of the data, as the kernel density
-        # estimation is applied afterward.
-        mix_est = estimator_class(concatenate(data, axis=0), **kwargs)
-        return mix_est.global_val() - sum(
-            estimator_class(var, **kwargs).global_val() for var in data
-        ) / len(data)
+        # estimation is applied afterward. Construct every estimator once so an
+        # all-or-nothing Python fallback can reuse them without duplicate work.
+        pooled_estimator = estimator_class(concatenate(data, axis=0), **kwargs)
+        marginal_estimators = tuple(estimator_class(var, **kwargs) for var in data)
+        selected_backend = resolve_backend()
+        if selected_backend == "python":
+            with backend("python"):
+                return pooled_estimator.global_val() - sum(
+                    estimator.global_val() for estimator in marginal_estimators
+                ) / len(marginal_estimators)
+        prepared = prepare_kernel_jsd(
+            (pooled_estimator, *marginal_estimators),
+            selected_backend=selected_backend,
+        )
+        if prepared is None:
+            # All-or-nothing fallback reuses the constructed estimators under
+            # Python so no component can run natively beside the fallback.
+            with backend("python"):
+                return pooled_estimator.global_val() - sum(
+                    estimator.global_val() for estimator in marginal_estimators
+                ) / len(marginal_estimators)
+        return prepared.execute()
     else:
         raise ValueError(  # pragma: no cover
             f"The approach {approach} is not supported."
