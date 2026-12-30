@@ -367,7 +367,7 @@ dependencies = [
 [[package]]
 name = "infomeasure"
 version = "0.7.0"
-source = "git+https://codeberg.org/cbueth/infomeasure-rs.git?rev=5d8ab929143c89675964627f76d25cdd484ac7d8#5d8ab929143c89675964627f76d25cdd484ac7d8"
+source = "git+https://codeberg.org/cbueth/infomeasure-rs.git?rev=c021ce13841bb23d839dd910c5c574f8a00b93a9#c021ce13841bb23d839dd910c5c574f8a00b93a9"
 dependencies = [
  "kiddo",
  "ndarray",
@@ -390,6 +390,7 @@ dependencies = [
  "pyo3-build-config",
  "rand",
  "rand_distr",
+ "rustc-hash",
 ]
 
 [[package]]
