@@ -101,7 +101,7 @@ def test_entropy_class_addressing(entropy_approach):
         assert isinstance(est.global_val(), float)
     with pytest.raises(AttributeError):
         est.effective_val()
-    if approach_str in ["renyi", "tsallis", "chao_shen", "cs", "bayes"]:
+    if approach_str in ["renyi", "tsallis", "chao_shen", "cs", "seneca", "bayes"]:
         with pytest.raises(UnsupportedOperation):
             est.local_vals()
     elif approach_str in ["chao_wang_jost", "cwj", "ansb", "nsb", "bonachela"]:
@@ -123,6 +123,7 @@ def test_cross_entropy_functional_addressing(entropy_approach, default_rng):
         "js",
         "chao_shen",
         "cs",
+        "seneca",
         "chao_wang_jost",
         "cwj",
         "ansb",
@@ -164,6 +165,7 @@ def test_cross_entropy_class_addressing(entropy_approach, default_rng):
         "js",
         "chao_shen",
         "cs",
+        "seneca",
         "chao_wang_jost",
         "cwj",
         "ansb",
@@ -276,6 +278,7 @@ def test_cross_entropy_functional_random_symmetry(entropy_approach, default_rng)
         "js",
         "chao_shen",
         "cs",
+        "seneca",
         "chao_wang_jost",
         "cwj",
         "ansb",

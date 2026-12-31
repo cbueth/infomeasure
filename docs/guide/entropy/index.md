@@ -157,7 +157,7 @@ The package includes the following discrete entropy estimators:
 
 - **Basic Estimators**: Discrete (MLE), Miller-Madow
 - **Bias-Corrected**: Grassberger, Shrinkage (James-Stein)
-- **Coverage-Based**: Chao-Shen, Chao-Wang-Jost
+- **Coverage-Based**: Chao-Shen, Chao-Wang-Jost, SENECA
 - **Bayesian**: Bayesian (with multiple priors), NSB, ANSB
 - **Specialized**: Zhang, Bonachela
 

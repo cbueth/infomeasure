@@ -68,6 +68,10 @@ ENTROPY_APPROACHES = {
         "functional_str": ["renyi"],
         "needed_kwargs": {"alpha": 1.5},
     },
+    "SenecaEntropyEstimator": {
+        "functional_str": ["seneca"],
+        "needed_kwargs": {},
+    },
     "ShrinkEntropyEstimator": {
         "functional_str": ["shrink", "js"],
         "needed_kwargs": {},
@@ -366,6 +370,7 @@ NOT_NORMALIZABLE = [
     "chao_wang_jost",
     "grassberger",
     "nsb",
+    "seneca",
     "shrink",
     "zhang",
 ]

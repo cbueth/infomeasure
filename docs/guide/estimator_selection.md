@@ -42,7 +42,7 @@ Instead of navigating complex diagrams, this guide uses a question-and-answer ap
 The discrete estimator recommendations in this guide are based on the comprehensive meta-analysis in {cite:p}`degregorioEntropyEstimatorsMarkovian2024`, which evaluated the performance of discrete entropy estimators which have been added version `0.5.0`.
 This study provides the empirical foundation for our recommendations on discrete entropy estimators.
 
-The Bonachela and Zhang estimators are also available in `infomeasure` but were not included in the comprehensive meta-analysis in {cite:p}`degregorioEntropyEstimatorsMarkovian2024`. These estimators were added based on their theoretical contributions and are described below with recommendations based on their documented characteristics.
+The Bonachela, Zhang, and SENECA estimators are also available in `infomeasure` but were not included in the comprehensive meta-analysis in {cite:p}`degregorioEntropyEstimatorsMarkovian2024`. These estimators were added based on their theoretical contributions and are described below with recommendations based on their documented characteristics.
 ```
 
 Before continuing to the next question we want to note that all discrete estimators in `infomeasure` can calculate multiple information measures, not just entropy.
@@ -141,6 +141,10 @@ print(f"Bonachela Mutual Information: {mi_bonachela:.4f}")
 - **Why**: Accounts for unobserved species using coverage estimation
 - **When**: You believe there are states in your data that you haven't observed yet
 - **Reference**: {cite:p}`chaoNonparametricEstimationShannons2003`
+- **Alternative**: **SENECA** - `approach="seneca"`
+  - Employs a "self-consistent" missing mass estimate
+  - Intended for small-sample, under-sampled settings
+  - **Reference**: {cite:p}`mccabeSENECASmallSampleDiscrete2026`
 
 (medium-discrete-samples)=
 ### Medium Discrete Samples (100 ≤ N < 1000)
@@ -469,6 +473,7 @@ print(f"Ordinal TE: {te_ordinal:.4f}")
 | Zhang | O(N) | Fast | Moderate | Medium samples with bias correction         |
 | Chao-Shen | O(N) | Fast | Minimal  | Incomplete sampling                         |
 | Chao-Wang-Jost | O(N) | Moderate | Minimal  | Advanced bias correction                    |
+| SENECA | Unknown | Moderate | Minimal  | Small, incomplete samples                   |
 | Bayesian | O(N) | Fast | Minimal  | Prior knowledge                             |
 | NSB | O(N log N) | Slow | Moderate | Correlated data                             |
 | ANSB | O(N log N) | Moderate | Moderate | Undersampled regime                         |
@@ -481,7 +486,7 @@ print(f"Ordinal TE: {te_ordinal:.4f}")
 
 ### Statistical Properties for Discrete Entropy Estimators
 
-**Note**: These properties refer specifically to discrete entropy estimation based on {cite:p}`degregorioEntropyEstimatorsMarkovian2024`. The Bonachela and Zhang estimators were not included in this meta-analysis but are available based on their theoretical contributions. The continuous estimators and other measures offered by infomeasure are not covered in this analysis.
+**Note**: These properties refer specifically to discrete entropy estimation based on {cite:p}`degregorioEntropyEstimatorsMarkovian2024`. The Bonachela, Zhang, and SENECA estimators were not included in this meta-analysis but are available based on their theoretical contributions. The continuous estimators and other measures offered by infomeasure are not covered in this analysis.
 
 - **Lowest Bias**: NSB, Chao-Wang-Jost
 - **Lowest Variance**: MLE (Discrete), Miller-Madow
@@ -689,7 +694,7 @@ flowchart TD
 3. **For computational efficiency**: Discrete, Miller-Madow, or Grassberger
 4. **For theoretical rigor**: NSB, Grassberger, or Bayesian approaches
 5. **For continuous data**: KL/KSG for most cases, Kernel for specialized needs
-6. **For incomplete sampling**: Chao-Shen, Chao-Wang-Jost, or NSB
+6. **For incomplete sampling**: Chao-Shen, Chao-Wang-Jost, NSB, or SENECA
 7. **For time series analysis**: Ordinal approach converts continuous time series to ordinal patterns
 
 ## Time Lag Selection for Transfer Entropy and Mutual Information

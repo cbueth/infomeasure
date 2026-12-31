@@ -137,6 +137,14 @@ entropy_cwj = im.entropy(data_small, approach="chao_wang_jost", base=2)
 print(f"Chao-Wang-Jost: {entropy_cwj:.4f} bits")
 ```
 
+#### SENECA Estimator
+SENECA uses the same "Horvitz-Thompson-style" total entropy expression as the Chao-Shen estimator, but it replaces the coverage estimate with one based on a "self-consistent" missing mass estimate {cite:p}`mccabeSENECASmallSampleDiscrete2026`.
+
+```{code-cell}
+entropy_seneca = im.entropy(data_small, approach="seneca", base=2)
+print(f"SENECA: {entropy_seneca:.4f} bits")
+```
+
 ### Bayesian Estimators
 
 #### Bayesian Estimator
@@ -224,7 +232,7 @@ print(f"Bonachela: {entropy_bonachela:.4f} bits")
 
 ```{code-cell}
 # Compare multiple estimators on the same data
-estimators = ["discrete", "miller_madow", "grassberger", "shrink", "chao_shen", "nsb"]
+estimators = ["discrete", "miller_madow", "grassberger", "shrink", "chao_shen", "seneca", "nsb"]
 results = {}
 
 for estimator in estimators:
@@ -240,7 +248,7 @@ for estimator in estimators:
 - **NSB**: Best for correlated/Markovian data and small samples
 - **Shrinkage**: Good for independent data with small samples
 - **Grassberger**: Finite sample corrections with mathematical rigor
-- **Chao-Shen/Chao-Wang-Jost**: When unobserved species are suspected
+- **Chao-Shen/Chao-Wang-Jost/SENECA**: When unobserved species are suspected
 - **Bayesian**: When prior knowledge about the distribution is available
 - **ANSB**: Extremely undersampled data
 - **Zhang/Bonachela**: Specialized scenarios with specific bias-variance requirements
@@ -289,6 +297,7 @@ The discrete entropy estimators are implemented in the following classes:
 - {py:class}`ShrinkEntropyEstimator <infomeasure.estimators.entropy.shrink.ShrinkEntropyEstimator>` - James-Stein shrinkage
 - {py:class}`ChaoShenEntropyEstimator <infomeasure.estimators.entropy.chao_shen.ChaoShenEntropyEstimator>` - Chao-Shen coverage estimation
 - {py:class}`ChaoWangJostEntropyEstimator <infomeasure.estimators.entropy.chao_wang_jost.ChaoWangJostEntropyEstimator>` - Advanced coverage estimation
+- {py:class}`SenecaEntropyEstimator <infomeasure.estimators.entropy.seneca.SenecaEntropyEstimator>` - "Self-consistent" missing mass estimation
 - {py:class}`BayesEntropyEstimator <infomeasure.estimators.entropy.bayes.BayesEntropyEstimator>` - Bayesian estimation
 - {py:class}`NsbEntropyEstimator <infomeasure.estimators.entropy.nsb.NsbEntropyEstimator>` - NSB Bayesian estimation
 - {py:class}`AnsbEntropyEstimator <infomeasure.estimators.entropy.ansb.AnsbEntropyEstimator>` - Asymptotic NSB
