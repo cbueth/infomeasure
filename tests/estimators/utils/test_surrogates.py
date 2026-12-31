@@ -127,3 +127,24 @@ def test_block_bootstrap_indices_n_minus_one_resamples():
         block_bootstrap_indices(8, 7, np.random.default_rng(seed)) for seed in range(10)
     ]
     assert any(not np.array_equal(draw, np.arange(8)) for draw in draws)
+
+
+@pytest.mark.parametrize("block_len", [9, 10, 11])
+def test_block_permutation_indices_boundary(block_len):
+    """Block lengths around the series length preserve permutation properties."""
+    n = 10
+    rng = np.random.default_rng(42)
+    draws = [block_permutation_indices(n, block_len, rng) for _ in range(20)]
+
+    for idx in draws:
+        np.testing.assert_array_equal(np.sort(idx), np.arange(n))
+
+        if block_len >= n:
+            np.testing.assert_array_equal(idx, np.arange(n))
+        else:
+            identity = np.arange(n)
+            reordered = np.concatenate(([n - 1], np.arange(n - 1)))
+            assert np.array_equal(idx, identity) or np.array_equal(idx, reordered)
+
+    if block_len == n - 1:
+        assert any(not np.array_equal(idx, np.arange(n)) for idx in draws)

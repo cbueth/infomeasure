@@ -17,10 +17,11 @@ Statistical tests in `infomeasure` help answer the critical question: *Is the ob
 - **Quantifying uncertainty**: Providing confidence intervals and effect sizes
 - **Comparing different estimation methods**: Evaluating the statistical properties of various estimators
 
-The package implements three primary statistical testing approaches:
+The package implements four primary statistical testing approaches:
 1. **Permutation tests** (default): Non-parametric tests that shuffle data embeddings to break up temporal patterns
 2. **Bootstrap tests**: Resampling methods that generate null distributions through sampling with replacement
 3. **Block bootstrap tests**: Time-series-aware resampling of contiguous source blocks with replacement
+4. **Block permutation tests**: Time-series-aware permutation of non-overlapping source blocks without replacement
 
 ## Theoretical Background
 
@@ -70,9 +71,9 @@ Block permutation (`method="block_permutation"`) divides the source into non-ove
 result = est.statistical_test(n_tests=200, method="block_permutation", block_len=10)
 ```
 
-Unlike block bootstrap, block permutation uses every source observation exactly once in each surrogate rather than sampling blocks with replacement. For transfer and conditional transfer entropy, blocks are counted in rows of the embedded source history. Only the source history is permuted.
+Unlike block bootstrap, block permutation uses every source row exactly once in each surrogate rather than sampling blocks with replacement. For MI, blocks contain raw source samples. For TE and CTE, blocks are counted in rows of the embedded source history, not raw samples when `step_size > 1`. Only the source is permuted; destination and conditioning data remain unchanged.
 
-`block_len` must be a positive integer. Values greater than or equal to the number of available samples or embedded rows return the original order.
+`block_len` must be a positive integer and is required per call, including when block permutation is the Config default. A value of `1` permutes individual rows. Values greater than or equal to the number of available source rows return the identity order, producing a degenerate null distribution with `p_value=0.0` and `t_score=nan` for deterministic estimates. The apparent significance is not meaningful. Choose a block length smaller than the number of available rows. Within-block ordering is preserved, but temporal relationships across block boundaries can change. Block permutation is also available through `effective_val(method="block_permutation", block_len=...)`.
 
 ## Statistical Test Results
 
@@ -219,7 +220,7 @@ print(f"Significance: {'Yes' if te_result_reverse.p_value < 0.05 else 'No'} (α 
 
 ## Supported Measures
 
-Statistical testing is available for mutual information, conditional mutual information, transfer entropy, and conditional transfer entropy estimators. All estimators support permutation tests, the bootstrap with resampling, and the block bootstrap for time-series-aware resampling. The tests evaluate independence hypotheses for mutual information measures and causal influence hypotheses for transfer entropy measures, requiring exactly two variables for mutual information and supporting effective value calculations for transfer entropy.
+Statistical testing is available for mutual information, conditional mutual information, transfer entropy, and conditional transfer entropy estimators. All estimators support permutation tests, the bootstrap with resampling, and block bootstrap and block permutation for time-series-aware resampling. The tests evaluate independence hypotheses for mutual information measures and causal influence hypotheses for transfer entropy measures, requiring exactly two variables for mutual information and supporting effective value calculations for transfer entropy.
 
 ## Error Handling and Limitations
 
@@ -229,7 +230,7 @@ Statistical testing is available for mutual information, conditional mutual info
 2. **Sample Size Dependency**: Very small samples may not provide reliable statistical inference
 3. **Multiple Comparisons**: Testing many relationships requires correction for multiple comparisons
 4. **Assumption Violations**: Permutation tests assume exchangeability under the null hypothesis
-5. **Block Bootstrap Length**: `block_len` must be chosen per call and is not stored in `Config`; a `block_len` at least as large as the number of embedded source rows returns the identity and makes the null distribution degenerate, reporting `p_value=0.0` and `t_score=nan`
+5. **Block Resampling Length**: `block_len` must be chosen per call and is not stored in `Config`; a `block_len` at least as large as the number of embedded source rows returns the identity and makes the null distribution degenerate, reporting `p_value=0.0` and `t_score=nan`
 
 ### Performance Considerations
 
