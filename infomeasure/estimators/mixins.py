@@ -20,6 +20,7 @@ from infomeasure.utils.config import logger
 from infomeasure.utils.data import StatisticalTestResult
 from infomeasure.estimators.utils.surrogates import (
     block_bootstrap_indices,
+    block_permutation_indices,
     validate_block_len,
 )
 
@@ -43,7 +44,7 @@ class StatisticalTestingMixin(RandomGeneratorMixin):
     """Mixin for comprehensive statistical testing including *p*-values, *t*-scores,
     and confidence intervals.
 
-    There are three methods to perform statistical tests:
+    There are four methods to perform statistical tests:
 
     - Permutation test: shuffle the data and calculate the measure.
     - Bootstrap: resample the data and calculate the measure.
@@ -57,6 +58,12 @@ class StatisticalTestingMixin(RandomGeneratorMixin):
       Values greater than or equal to the number of rows return the identity
       order, producing a degenerate null distribution where ``p_value`` is
       ``0.0`` and ``t_score`` is ``nan``.
+
+    - Block permutation: randomly permute non-overlapping contiguous
+      source blocks without replacement, preserving within-block order.
+      The final block may be shorter than the specified block length.
+      The block length requirements, embedded-row convention and identity
+      caveat described above also apply to block permutation.
 
     The :func:`statistical_test` method provides comprehensive statistical analysis
     including *p*-value, *t*-score, and confidence intervals in a single call.
@@ -103,7 +110,7 @@ class StatisticalTestingMixin(RandomGeneratorMixin):
         """Perform comprehensive statistical test including *p*-value, *t*-score,
         and confidence intervals.
 
-        Method can be "permutation_test", "bootstrap" or "block_bootstrap".
+        Method can be "permutation_test", "bootstrap", "block_bootstrap" or "block_permutation".
 
         - Permutation test: shuffle the data and calculate the measure.
         - Bootstrap: resample the data and calculate the measure.
@@ -111,24 +118,26 @@ class StatisticalTestingMixin(RandomGeneratorMixin):
           of the source with replacement, which keeps its short-range
           autocorrelation. Use it for autocorrelated time series.
 
+        - Block permutation: randomly permute non-overlapping source
+          blocks while preserving within-block ordering.
+
         Parameters
         ----------
         n_tests : int, optional
-            Number of resampling draws (permutations or bootstrap/block-bootstrap
-            samples). Needs to be a positive integer.
+            Number of resampling draws. Needs to be a positive integer.
             Default is the value set in the configuration.
         method : str, optional
             The method to calculate the statistical test.
-            Options are "permutation_test", "bootstrap" or "block_bootstrap".
+            Options are "permutation_test", "bootstrap", "block_bootstrap" or "block_permutation".
             Default is the value set in the configuration.
         block_len : int, optional
-            Block length for ``method="block_bootstrap"``. Required for that
-            method and ignored otherwise; it is a per-call argument and is not
+            Block length for block bootstrap and block permutation. Required for
+            both methods and ignored otherwise. It is passed per call and is not
             stored in :class:`~infomeasure.utils.config.Config`. Must be a
             positive integer. For transfer and conditional transfer entropy,
             blocks are counted in rows of the embedded source history (not raw
-            samples when ``step_size > 1``). Block starts are drawn independently
-            and uniformly from all valid starts, so sampled blocks can overlap or
+            samples when ``step_size > 1``). For block bootstrap, block starts
+            are drawn independently and uniformly, so sampled blocks can overlap or
             leave gaps. Values greater than or equal to the number of rows give
             the identity order, yielding a degenerate null distribution with
             ``p_value=0.0`` and ``t_score=nan``.
@@ -175,10 +184,10 @@ class StatisticalTestingMixin(RandomGeneratorMixin):
                 "Number of tests must be a positive integer, "
                 f"not {n_tests} ({type(n_tests)})."
             )
-        if method == "block_bootstrap":
+        if method in ("block_bootstrap", "block_permutation"):
             if block_len is None:
                 raise ValueError(
-                    "block_len is required for the block_bootstrap method; "
+                    f"block_len is required for the {method} method; "
                     "pass it per call (Config only stores the default method)."
                 )
             block_len = validate_block_len(block_len)
@@ -228,12 +237,12 @@ class StatisticalTestingMixin(RandomGeneratorMixin):
         observed_value : float
             The observed value.
         test_values : array-like
-            The test values from permutation/bootstrap/block-bootstrap resampling.
+            The test values generated by the selected resampling method.
         n_tests : int
             Number of resampling draws performed.
         method : str
-            The statistical test method used ("permutation_test", "bootstrap"
-            or "block_bootstrap").
+            The statistical test method used ("permutation_test", "bootstrap",
+            "block_bootstrap" or "block_permutation").
 
         Returns
         -------
@@ -297,17 +306,17 @@ class StatisticalTestingMixin(RandomGeneratorMixin):
 
     def _test_mi(self, n_tests: int, method: str, block_len: int = None) -> ndarray:
         """Generate test values for mutual information using permutation test,
-        bootstrap or block bootstrap.
+        bootstrap, block bootstrap or block permutation.
 
         Parameters
         ----------
         n_tests : int
             The number of resampling draws.
         method : str
-            The method to use ("permutation_test", "bootstrap" or
-            "block_bootstrap").
+            The method to use ("permutation_test", "bootstrap",
+            "block_bootstrap" or "block_permutation").
         block_len : int, optional
-            Block length, used only by "block_bootstrap".
+            Block length, required for block bootstrap and block permutation.
 
         Returns
         -------
@@ -331,6 +340,10 @@ class StatisticalTestingMixin(RandomGeneratorMixin):
         elif method == "block_bootstrap":
             method_resample_src = lambda data_src: data_src[
                 block_bootstrap_indices(data_src.shape[0], block_len, self.rng)
+            ]
+        elif method == "block_permutation":
+            method_resample_src = lambda data_src: data_src[
+                block_permutation_indices(data_src.shape[0], block_len, self.rng)
             ]
         else:
             raise ValueError(f"Invalid statistical test method: {method}.")
@@ -366,18 +379,18 @@ class StatisticalTestingMixin(RandomGeneratorMixin):
 
     def _test_te(self, n_tests: int, method: str, block_len: int = None) -> ndarray:
         """Generate test values for transfer entropy using permutation test,
-        bootstrap or block bootstrap.
+        bootstrap, block bootstrap or block permutation.
 
         Parameters
         ----------
         n_tests : int
             The number of resampling draws.
         method : str
-            The method to use ("permutation_test", "bootstrap" or
-            "block_bootstrap").
+            The method to use ("permutation_test", "bootstrap",
+            "block_bootstrap" or "block_permutation").
         block_len : int, optional
-            Block length, used only by "block_bootstrap". Blocks are counted in
-            rows of the embedded source history (one row per time step used).
+            Block length, required for block bootstrap and block permutation.
+            Blocks are counted in rows of the embedded source history.
 
         Returns
         -------
@@ -407,6 +420,11 @@ class StatisticalTestingMixin(RandomGeneratorMixin):
         elif method == "block_bootstrap":
             self.permute_src = False
             self.resample_src = lambda n: block_bootstrap_indices(
+                n, block_len, self.rng
+            )
+        elif method == "block_permutation":
+            self.permute_src = False
+            self.resample_src = lambda n: block_permutation_indices(
                 n, block_len, self.rng
             )
         else:
@@ -603,8 +621,8 @@ class EffectiveValueMixin(StatisticalTestingMixin):
         method : str, optional
             Resampling method, see :meth:`statistical_test`.
         block_len : int, optional
-            Block length, required for ``method="block_bootstrap"``. Passed per
-            call; it is not stored in :class:`~infomeasure.utils.config.Config`.
+            Block length, required for block bootstrap and block permutation.
+            Passed per call; it is not stored in :class:`~infomeasure.utils.config.Config`.
             For transfer and conditional transfer entropy, blocks are counted in
             rows of the embedded source history; values greater than or equal to
             the number of rows yield the identity (a degenerate null with

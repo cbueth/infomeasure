@@ -17,10 +17,11 @@ Statistical tests in `infomeasure` help answer the critical question: *Is the ob
 - **Quantifying uncertainty**: Providing confidence intervals and effect sizes
 - **Comparing different estimation methods**: Evaluating the statistical properties of various estimators
 
-The package implements three primary statistical testing approaches:
+The package implements four primary statistical testing approaches:
 1. **Permutation tests** (default): Non-parametric tests that shuffle data embeddings to break up temporal patterns
 2. **Bootstrap tests**: Resampling methods that generate null distributions through sampling with replacement
 3. **Block bootstrap tests**: Time-series-aware resampling of contiguous source blocks with replacement
+4. **Block permutation tests**: Time-series-aware permutation of non-overlapping source blocks without replacement
 
 ## Theoretical Background
 
@@ -62,6 +63,18 @@ result = est.statistical_test(n_tests=200, method="block_bootstrap", block_len=1
 
 `block_len` is required for this method and must be a positive integer; it is passed per call and is not stored in `Config`, even when `Config` sets `"block_bootstrap"` as the default method. A value of `1` behaves like the ordinary bootstrap. Choose `block_len` from the autocorrelation time of the source. For transfer and conditional transfer entropy, blocks are counted in rows of the embedded source history (not raw samples when `step_size > 1`). Values greater than or equal to the number of rows return the identity order, which makes the null distribution degenerate (equal to the observed value) and the test meaningless. In that case `p_value` is reported as `0.0` and `t_score` as `nan`, which looks like a significant result, so use a `block_len` smaller than the number of rows. Only the source is resampled; this is a null distribution, not a joint bootstrap or confidence interval for the measure. The same method is available for {func}`~infomeasure.estimators.mixins.EffectiveValueMixin.effective_val` with `effective_val(method="block_bootstrap", block_len=...)`.
 
+### Block Permutation Tests
+
+Block permutation (`method="block_permutation"`) divides the source into non-overlapping contiguous blocks of `block_len`, randomly permutes the order of those blocks, and preserves the ordering of samples within each block. The final block may be shorter than `block_len`.
+
+```python
+result = est.statistical_test(n_tests=200, method="block_permutation", block_len=10)
+```
+
+Unlike block bootstrap, block permutation uses every source row exactly once in each surrogate rather than sampling blocks with replacement. For MI, blocks contain raw source samples. For TE and CTE, blocks are counted in rows of the embedded source history, not raw samples when `step_size > 1`. Only the source is permuted; destination and conditioning data remain unchanged.
+
+`block_len` must be a positive integer and is required per call, including when block permutation is the Config default. A value of `1` permutes individual rows. Values greater than or equal to the number of available source rows return the identity order, producing a degenerate null distribution with `p_value=0.0` and `t_score=nan` for deterministic estimates. The apparent significance is not meaningful. Choose a block length smaller than the number of available rows. Within-block ordering is preserved, but temporal relationships across block boundaries can change. Block permutation is also available through `effective_val(method="block_permutation", block_len=...)`.
+
 ## Statistical Test Results
 
 The {func}`~infomeasure.estimators.mixins.StatisticalTestingMixin.statistical_test` method returns a comprehensive {class}`~infomeasure.utils.data.StatisticalTestResult` object containing:
@@ -72,7 +85,7 @@ The result object provides essential statistical measures including the `p-value
 
 ### Additional Information
 
-The result also contains comprehensive metadata about the statistical test procedure. The `test_values` array holds all values from the resampling procedure, `n_tests` records the number of resampling draws performed, and `method` indicates the statistical test method used ("permutation_test", "bootstrap" or "block_bootstrap").
+The result also contains comprehensive metadata about the statistical test procedure. The `test_values` array holds all values from the resampling procedure, `n_tests` records the number of resampling draws performed, and `method` indicates the statistical test method used ("permutation_test", "bootstrap", "block_bootstrap" or "block_permutation").
 
 ### Advanced Analysis Methods
 
@@ -207,7 +220,7 @@ print(f"Significance: {'Yes' if te_result_reverse.p_value < 0.05 else 'No'} (α 
 
 ## Supported Measures
 
-Statistical testing is available for mutual information, conditional mutual information, transfer entropy, and conditional transfer entropy estimators. All estimators support permutation tests, the bootstrap with resampling, and the block bootstrap for time-series-aware resampling. The tests evaluate independence hypotheses for mutual information measures and causal influence hypotheses for transfer entropy measures, requiring exactly two variables for mutual information and supporting effective value calculations for transfer entropy.
+Statistical testing is available for mutual information, conditional mutual information, transfer entropy, and conditional transfer entropy estimators. All estimators support permutation tests, the bootstrap with resampling, and block bootstrap and block permutation for time-series-aware resampling. The tests evaluate independence hypotheses for mutual information measures and causal influence hypotheses for transfer entropy measures, requiring exactly two variables for mutual information and supporting effective value calculations for transfer entropy.
 
 ## Error Handling and Limitations
 
@@ -217,7 +230,7 @@ Statistical testing is available for mutual information, conditional mutual info
 2. **Sample Size Dependency**: Very small samples may not provide reliable statistical inference
 3. **Multiple Comparisons**: Testing many relationships requires correction for multiple comparisons
 4. **Assumption Violations**: Permutation tests assume exchangeability under the null hypothesis
-5. **Block Bootstrap Length**: `block_len` must be chosen per call and is not stored in `Config`; a `block_len` at least as large as the number of embedded source rows returns the identity and makes the null distribution degenerate, reporting `p_value=0.0` and `t_score=nan`
+5. **Block Resampling Length**: `block_len` must be chosen per call and is not stored in `Config`; a `block_len` at least as large as the number of embedded source rows returns the identity and makes the null distribution degenerate, reporting `p_value=0.0` and `t_score=nan`
 
 ### Performance Considerations
 
