@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.7.0](https://github.com/cbueth/infomeasure/compare/v0.6.4...v0.7.0) (2026-12-31)
+
+
+### Features
+
+* **entropy:** add the SENECA discrete entropy estimator ([#103](https://github.com/cbueth/infomeasure/issues/103)) ([44802fa](https://github.com/cbueth/infomeasure/commit/44802fa5d942d27bd7729401b9e3167bb5e41dc2))
+* **stats:** add block bootstrap tests and fix CTE resampling ([#60](https://github.com/cbueth/infomeasure/issues/60)) ([c786bcc](https://github.com/cbueth/infomeasure/commit/c786bcc62a3cfc89404489f8a66e819c2ee06a0f))
+
+
+### Documentation
+
+* **demos:** add climate conditional mutual information demo ([#80](https://github.com/cbueth/infomeasure/issues/80)) ([e1c8f53](https://github.com/cbueth/infomeasure/commit/e1c8f539084841f44dd9d725dbfc6112638655d1))
+
 ## [0.6.4](https://github.com/cbueth/infomeasure/compare/v0.6.3...v0.6.4) (2026-12-18)
 
 
