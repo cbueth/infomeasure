@@ -65,6 +65,7 @@ mi_estimators = {
     "MillerMadowMIEstimator",
     "mm": "infomeasure.estimators.mutual_information.miller_madow."
     "MillerMadowMIEstimator",
+    "mixed": "infomeasure.estimators.mutual_information.mixed.MixedMIEstimator",
     "nsb": "infomeasure.estimators.mutual_information.nsb.NsbMIEstimator",
     "ordinal": "infomeasure.estimators.mutual_information.ordinal.OrdinalMIEstimator",
     "symbolic": "infomeasure.estimators.mutual_information.ordinal.OrdinalMIEstimator",
@@ -427,12 +428,13 @@ def mutual_information(
     8. ``kernel``: :func:`Kernel mutual information estimator. <infomeasure.estimators.mutual_information.kernel.KernelMIEstimator>`
     9. [``metric``, ``ksg``]: :func:`Kraskov-Stoegbauer-Grassberger mutual information estimator. <infomeasure.estimators.mutual_information.kraskov_stoegbauer_grassberger.KSGMIEstimator>`
     10. [``miller_madow``, ``mm``]: :func:`Miller-Madow mutual information estimator. <infomeasure.estimators.mutual_information.miller_madow.MillerMadowMIEstimator>`
-    11. ``nsb``: :func:`NSB (Nemenman-Shafee-Bialek) mutual information estimator. <infomeasure.estimators.mutual_information.nsb.NsbMIEstimator>`
-    12. [``ordinal``, ``symbolic``, ``permutation``]: :func:`Ordinal mutual information estimator. <infomeasure.estimators.mutual_information.ordinal.OrdinalMIEstimator>`
-    13. ``renyi``: :func:`Renyi mutual information estimator. <infomeasure.estimators.mutual_information.renyi.RenyiMIEstimator>`
-    14. ``shrink``: :func:`Shrinkage (James-Stein) mutual information estimator. <infomeasure.estimators.mutual_information.shrink.ShrinkMIEstimator>`
-    15. ``tsallis``: :func:`Tsallis mutual information estimator. <infomeasure.estimators.mutual_information.tsallis.TsallisMIEstimator>`
-    16. ``zhang``: :func:`Zhang mutual information estimator. <infomeasure.estimators.mutual_information.zhang.ZhangMIEstimator>`
+    11. ``mixed``: :func:`Mixed discrete/continuous mutual information estimator. <infomeasure.estimators.mutual_information.mixed.MixedMIEstimator>`
+    12. ``nsb``: :func:`NSB (Nemenman-Shafee-Bialek) mutual information estimator. <infomeasure.estimators.mutual_information.nsb.NsbMIEstimator>`
+    13. [``ordinal``, ``symbolic``, ``permutation``]: :func:`Ordinal mutual information estimator. <infomeasure.estimators.mutual_information.ordinal.OrdinalMIEstimator>`
+    14. ``renyi``: :func:`Renyi mutual information estimator. <infomeasure.estimators.mutual_information.renyi.RenyiMIEstimator>`
+    15. ``shrink``: :func:`Shrinkage (James-Stein) mutual information estimator. <infomeasure.estimators.mutual_information.shrink.ShrinkMIEstimator>`
+    16. ``tsallis``: :func:`Tsallis mutual information estimator. <infomeasure.estimators.mutual_information.tsallis.TsallisMIEstimator>`
+    17. ``zhang``: :func:`Zhang mutual information estimator. <infomeasure.estimators.mutual_information.zhang.ZhangMIEstimator>`
 
     Parameters
     ----------
@@ -636,6 +638,7 @@ def estimator(
         - ``kernel``: :func:`Kernel mutual information estimator. <infomeasure.estimators.mutual_information.kernel.KernelMIEstimator>`
         - [``metric``, ``ksg``]: :func:`Kraskov-Stoegbauer-Grassberger mutual information estimator. <infomeasure.estimators.mutual_information.kraskov_stoegbauer_grassberger.KSGMIEstimator>`
         - [``miller_madow``, ``mm``]: :func:`Miller-Madow mutual information estimator. <infomeasure.estimators.mutual_information.miller_madow.MillerMadowMIEstimator>`
+        - ``mixed``: :func:`Mixed discrete/continuous mutual information estimator. <infomeasure.estimators.mutual_information.mixed.MixedMIEstimator>`
         - ``nsb``: :func:`NSB (Nemenman-Shafee-Bialek) mutual information estimator. <infomeasure.estimators.mutual_information.nsb.NsbMIEstimator>`
         - [``ordinal``, ``symbolic``, ``permutation``]: :func:`Ordinal mutual information estimator. <infomeasure.estimators.mutual_information.ordinal.OrdinalMIEstimator>`
         - ``renyi``: :func:`Renyi mutual information estimator. <infomeasure.estimators.mutual_information.renyi.RenyiMIEstimator>`

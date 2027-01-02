@@ -10,6 +10,7 @@ from .grassberger import GrassbergerMIEstimator, GrassbergerCMIEstimator
 from .kernel import KernelMIEstimator, KernelCMIEstimator
 from .kraskov_stoegbauer_grassberger import KSGMIEstimator, KSGCMIEstimator
 from .miller_madow import MillerMadowMIEstimator, MillerMadowCMIEstimator
+from .mixed import MixedMIEstimator
 from .nsb import NsbMIEstimator, NsbCMIEstimator
 from .ordinal import OrdinalMIEstimator, OrdinalCMIEstimator
 from .renyi import RenyiMIEstimator, RenyiCMIEstimator
@@ -38,6 +39,7 @@ __all__ = [
     "KSGCMIEstimator",
     "MillerMadowMIEstimator",
     "MillerMadowCMIEstimator",
+    "MixedMIEstimator",
     "NsbMIEstimator",
     "NsbCMIEstimator",
     "OrdinalMIEstimator",
